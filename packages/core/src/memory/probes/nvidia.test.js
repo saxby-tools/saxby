@@ -462,6 +462,10 @@ Deno.test("nvidia — not picked when it could not look", () => {
     assertEquals(supported("linux", DRIVER_UNSEEN), false);
 });
 
+Deno.test("nvidia — the config may lower its ceiling", () => {
+    assertEquals(NvidiaMemoryProbe.configLowersCeiling, true);
+});
+
 Deno.test("nvidia — never picked off Linux, driver unasked", () => {
     let asked = false;
 

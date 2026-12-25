@@ -519,6 +519,15 @@ export class NvidiaMemoryProbe {
     static displayName = "Linux (NVIDIA)";
 
     /**
+     * memory.ceiling_gib may lower this probe's ceiling: the broker
+     * counts the smaller of the two. A card's total is the hardware's
+     * own number and nothing else reads it from here, so whoever
+     * wants the broker to count less of the card can say so
+     * (MemoryProbe in probes/index.js).
+     */
+    static configLowersCeiling = true;
+
+    /**
      * Whether this is the probe for this machine: Linux, with the
      * NVIDIA driver loaded. A file check, so nothing is started. A
      * look that could not be made is a no here; the fallback probe
