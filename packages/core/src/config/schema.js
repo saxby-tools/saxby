@@ -661,8 +661,22 @@ function describeIssue(issue) {
 
 /**
  * Validates a raw config object against schema and integrity rules.
- * Prints nothing; throws one Error listing every problem, one per
+ * Prints nothing; throws one Error with its problems listed, one per
  * line, for the loader to attach the file path to.
+ *
+ * It is not always the whole list. The checks run in three rounds,
+ * and a round that finds a problem throws before the next one runs:
+ *
+ *   shape        every wrong value, each with its path, and one
+ *                unknown field for each object that has any: valibot
+ *                names the first it meets in an object and no more
+ *   names        every key the validator would leave out
+ *                (findUntakenKeys)
+ *   references   the first name that points at something missing,
+ *                such as a model the catalog does not hold
+ *                (validateReferentialIntegrity)
+ *
+ * So fixing one message can bring up the next.
  */
 export function validateConfig(rawConfig) {
     const result = v.safeParse(SaxbyConfigSchema, rawConfig);
