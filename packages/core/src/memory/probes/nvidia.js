@@ -41,6 +41,12 @@
 //  "driver not loaded"), no card listed, "[N/A]" where a number
 //  belongs, a total of 0. Never a zero ceiling, never free memory.
 //
+//  So is a number too large to be a card: one JavaScript cannot hold
+//  exactly, such as a -1 printed as an unsigned 64-bit number, or one
+//  past the 1 TiB a card is taken to hold (probes/count.js). Too high
+//  is the error that cannot be undone, since a measured ceiling wins
+//  over memory.ceiling_gib.
+//
 //  The probe is picked only where the driver is loaded, by a file
 //  check on /proc/driver/nvidia, so a machine without the driver
 //  never starts nvidia-smi. The check runs once, when the probe is
@@ -52,6 +58,7 @@
 //  path, and memory.ceiling_gib fills the gap.
 
 import { BYTES_PER_MIB, formatGib } from "../units.js";
+import { MAX_CARD_BYTES, parseCount, quote } from "./count.js";
 
 const NVIDIA_SMI_PATH = "/usr/bin/nvidia-smi";
 
@@ -73,11 +80,6 @@ const TIMEOUT_MS = 5000;
 const MS_PER_S = 1000;
 
 const FIELDS_PER_CARD = 2;
-
-const WHOLE_NUMBER_PATTERN = /^\d+$/;
-
-//  Enough of a line to recognise it in a log, and no more.
-const QUOTE_MAX_LENGTH = 80;
 
 const TOTAL_SOURCE = "nvidia-smi memory.total";
 const USED_SOURCE = "nvidia-smi memory.used";
@@ -101,14 +103,6 @@ function isDriverLoaded() {
     }
 }
 
-function parseMib(text) {
-    if (!WHOLE_NUMBER_PATTERN.test(text)) {
-        return null;
-    }
-
-    return Number(text) * BYTES_PER_MIB;
-}
-
 function parseCard(line) {
     const fields = line.split(",").map((field) => field.trim());
 
@@ -118,15 +112,16 @@ function parseCard(line) {
 
     return {
         line,
-        totalBytes: parseMib(fields[0]),
-        usedBytes: parseMib(fields[1]),
+        totalBytes: parseCount(fields[0], BYTES_PER_MIB),
+        usedBytes: parseCount(fields[1], BYTES_PER_MIB),
     };
 }
 
 /**
  * Reads the query's output: one line per card, total then used, in
  * MiB. A field that is not a whole number, such as "[N/A]", reads as
- * null, and so does every field of a line with the wrong shape.
+ * null. So does one too large for JavaScript to hold exactly, and
+ * every field of a line with the wrong shape.
  * @param {string} text
  * @returns {{ line: string, totalBytes: number | null,
  *     usedBytes: number | null }[]}
@@ -145,14 +140,6 @@ export function parseCards(text) {
     }
 
     return cards;
-}
-
-function quote(text) {
-    if (text.length <= QUOTE_MAX_LENGTH) {
-        return `"${text}"`;
-    }
-
-    return `"${text.slice(0, QUOTE_MAX_LENGTH)}…"`;
 }
 
 function firstLine(text) {
@@ -280,6 +267,17 @@ function readCeiling(cards) {
         };
     }
 
+    const tooLarge = cards.find((card) => card.totalBytes > MAX_CARD_BYTES);
+
+    if (tooLarge) {
+        return {
+            ceilingBytes: null,
+            ceilingSource: `nvidia-smi gave ${quote(tooLarge.line)}, a ` +
+                `total past the ${formatGib(MAX_CARD_BYTES)} one card ` +
+                `is taken to hold`,
+        };
+    }
+
     if (cards.length > 1) {
         const sizes = cards.map((card) => formatGib(card.totalBytes));
 
@@ -306,6 +304,17 @@ function readUsage(cards) {
             usedBytes: null,
             usedSource: `nvidia-smi gave ${quote(unread.line)} where a ` +
                 `card's total and used MiB belong`,
+        };
+    }
+
+    const tooLarge = cards.find((card) => card.usedBytes > MAX_CARD_BYTES);
+
+    if (tooLarge) {
+        return {
+            usedBytes: null,
+            usedSource: `nvidia-smi gave ${quote(tooLarge.line)}, more ` +
+                `in use than the ${formatGib(MAX_CARD_BYTES)} one card ` +
+                `is taken to hold`,
         };
     }
 

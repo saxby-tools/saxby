@@ -151,6 +151,68 @@ Deno.test("nvidia — a total of 0 is unknown, not a ceiling", async () => {
     assertStringIncludes(reading.ceilingSource, "memory.total of 0");
 });
 
+Deno.test("nvidia — a -1 printed as unsigned is no ceiling", async () => {
+    //  18446744073709551615 MiB once read as 1.9e25 bytes, and the
+    //  broker admitted a 500 GiB job against it.
+    const reading = await read(ran("18446744073709551615, 312\n"));
+
+    assertEquals(reading.ceilingBytes, null);
+    assertStringIncludes(reading.ceilingSource, "18446744073709551615");
+
+    //  The usage on that line was readable, and is still reported.
+    assertEquals(reading.usedBytes, 312 * MIB);
+});
+
+Deno.test("nvidia — 400 digits are no ceiling, not Infinity", async () => {
+    const reading = await read(ran(`${"9".repeat(400)}, 312\n`));
+
+    assertEquals(reading.ceilingBytes, null);
+    assertStringIncludes(reading.ceilingSource, "99999");
+    assertEquals(reading.ceilingSource.length < 200, true);
+});
+
+Deno.test("nvidia — a total past 1 TiB is not a card", async () => {
+    //  4294967295 MiB, a -1 in 32 bits, is 4 PiB: a number JavaScript
+    //  holds exactly, and still not one to trust.
+    const reading = await read(ran("4294967295, 312\n"));
+
+    assertEquals(reading.ceilingBytes, null);
+    assertStringIncludes(reading.ceilingSource, "4294967295, 312");
+    assertStringIncludes(reading.ceilingSource, "1024.0 GiB");
+    assertEquals(reading.usedBytes, 312 * MIB);
+});
+
+Deno.test("nvidia — a total of exactly 1 TiB is still a card", async () => {
+    const reading = await read(ran("1048576, 312\n"));
+
+    assertEquals(reading.ceilingBytes, 1048576 * MIB);
+});
+
+Deno.test("nvidia — a total 1 MiB past 1 TiB is not", async () => {
+    const reading = await read(ran("1048577, 312\n"));
+
+    assertEquals(reading.ceilingBytes, null);
+});
+
+Deno.test("nvidia — usage too large to be a card is unknown", async () => {
+    const huge = await read(ran("4096, 18446744073709551615\n"));
+    const past = await read(ran("4096, 4294967295\n"));
+
+    //  The total on each line was readable, and is still the ceiling.
+    assertEquals(huge.ceilingBytes, 4096 * MIB);
+    assertEquals(huge.usedBytes, null);
+    assertEquals(past.ceilingBytes, 4096 * MIB);
+    assertEquals(past.usedBytes, null);
+    assertStringIncludes(past.usedSource, "more in use than");
+});
+
+Deno.test("nvidia — one card too large leaves both unknown", async () => {
+    const reading = await read(ran("24576, 1024\n4294967295, 1024\n"));
+
+    assertEquals(reading.ceilingBytes, null);
+    assertStringIncludes(reading.ceilingSource, "4294967295");
+});
+
 Deno.test("nvidia — a driver that is not loaded says so", async () => {
     const reading = await read(
         ran(DRIVER_NOT_LOADED, DRIVER_NOT_LOADED_CODE),
