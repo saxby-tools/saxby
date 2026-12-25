@@ -1,0 +1,22 @@
+import { assertEquals } from "@std/assert";
+import { MEMORY_PROBES } from "./index.js";
+
+//  Which probe findMemoryProbe() picks depends on the machine the
+//  tests run on, so only the order is checked here. Each probe's own
+//  test covers when it says yes.
+
+Deno.test("probes — the GPU probes are tried before the fallback", () => {
+    assertEquals(
+        MEMORY_PROBES.map((probe) => probe.id),
+        ["darwin", "nvidia", "amd", "linux"],
+    );
+});
+
+Deno.test("probes — every probe has the whole contract", () => {
+    for (const probe of MEMORY_PROBES) {
+        assertEquals(typeof probe.id, "string");
+        assertEquals(typeof probe.displayName, "string");
+        assertEquals(typeof probe.isSupported, "function");
+        assertEquals(typeof probe.read, "function");
+    }
+});
