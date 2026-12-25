@@ -577,7 +577,7 @@ Deno.test({
         const log = await openDecisionLog(path, { log_prompts: false });
 
         assertEquals(log.migration.from, 4);
-        assertEquals(log.migration.to, 9);
+        assertEquals(log.migration.to, 10);
 
         const old = log.db.prepare(
             "SELECT prompt_hash, prompt_hash_scheme FROM decision_log",
