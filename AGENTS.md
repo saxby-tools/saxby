@@ -608,8 +608,9 @@ can decide whether an audio model uses the audio. Text then audio got
 "I'm sorry, but I can't transcribe audio" at 392 prompt tokens;
 audio then text got the transcript at 393. Ollama's native
 `/api/chat` puts media ahead of the text on its own. Checked on
-0.40.25 with Voxtral Mini 3B, temperature 0, two runs each, Dec. 24,
-2026.
+build `0.40.25+saxby.7fd0400c`, a patched build, with Voxtral Mini
+3B, temperature 0, two runs each, Dec. 24, 2026; stock 0.40.25 was
+not tested.
 
 `OLLAMA_MAX_LOADED_MODELS` is a ceiling, not a reservation — models
 load concurrently only if they also fit in available memory.
