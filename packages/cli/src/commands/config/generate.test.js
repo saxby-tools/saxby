@@ -164,9 +164,10 @@ for (const value of REFUSED) {
 //  =====================================================================
 //  Models on the MLX runner get a comment, never a size
 //  =====================================================================
-//  The memory broker cannot size a model on Ollama's MLX runner from
-//  the backend, and generate cannot either. So it writes no size_gib
-//  and says which models need one, where the operator will set it.
+//  The memory broker does not take the backend's number for the size
+//  of a model on Ollama's MLX runner, and generate has no number of
+//  its own to give. So it writes no size_gib and says which models
+//  need one, where the operator will set it.
 
 const MLX_MODEL = "fixture-mlx:27b";
 const MLX_EMBEDDER = "fixture-embed";
