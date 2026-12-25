@@ -450,6 +450,34 @@ Deno.test("nvidia runner — no answer in time ends the wait", async () => {
     assertEquals(signal.aborted, true);
 });
 
+Deno.test("nvidia runner — with no limit given, it is 5 s", async () => {
+    //  The docs promise an answer or an unknown within five seconds.
+    //  The runner's own limit is caught here as it is asked for, and
+    //  a short one handed back in its place, so the test neither
+    //  waits five seconds nor can hang.
+    const realTimeout = AbortSignal.timeout;
+    const asked = [];
+
+    AbortSignal.timeout = (ms) => {
+        asked.push(ms);
+
+        return realTimeout.call(AbortSignal, SHORT_MS);
+    };
+
+    let result;
+
+    try {
+        result = await answerOf(
+            runProgram(SMI_PATH, [], () => new Promise(() => {})),
+        );
+    } finally {
+        AbortSignal.timeout = realTimeout;
+    }
+
+    assertEquals(asked, [5000]);
+    assertEquals(result.problem, "gave no answer in 5 s");
+});
+
 Deno.test("nvidia runner — a late failure is held", async () => {
     //  The program dies after the time ran out. Nobody is waiting for
     //  it by then, and that must not surface as an unhandled error,
