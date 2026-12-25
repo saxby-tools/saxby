@@ -74,7 +74,8 @@ deno install -g -n saxbyd \
     jsr:@saxby/llm-router
 ```
 
-On Linux, use `--allow-run=/usr/bin/kill` instead.
+On Linux, use `--allow-run=/usr/bin/kill,/usr/bin/nvidia-smi`
+instead.
 
 The daemon may start only the programs the
 [memory broker](memory-broker.md) needs, each by its full path, so a
