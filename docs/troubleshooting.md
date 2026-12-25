@@ -443,7 +443,7 @@ A log that cannot be written can slow requests down, though. Writes
 are batched off the request path, but each flush runs on the same
 event loop that serves requests. While another program holds the
 file, a flush waits for it, and every request waits with the flush,
-for up to five seconds. "A whole batch was dropped", below, is that
+for about five seconds. "A whole batch was dropped", below, is that
 case.
 
 ### A row was dropped
@@ -475,7 +475,8 @@ last line is this one instead:
 ```
 
 The rows already stored are kept, and the rest of the batch is
-dropped. The words after the colon are SQLite's, and the next entry
+dropped. The twentieth row is the refused one, named on the line
+above. The words after the colon are SQLite's, and the next entry
 says what they mean.
 
 ### A whole batch was dropped
@@ -489,7 +490,7 @@ stored. The words after the colon are SQLite's.
 
 `database is locked` means another program held the file for writing
 for more than five seconds, as a `VACUUM` or a write left open in
-`sqlite3` does. saxbyd waited those five seconds before it gave up,
+`sqlite3` does. saxbyd waited about five seconds before it gave up,
 and while it waited it did nothing else: no request was routed and
 no response moved. Every flush waits again for as long as the file
 is held, and a flush starts half a second after a row is queued, or
