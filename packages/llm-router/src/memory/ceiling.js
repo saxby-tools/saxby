@@ -6,7 +6,9 @@
 //  measures it, and memory.ceiling_gib is a number a person wrote.
 //
 //    neither      unknown, and nothing is admitted.
-//    one          that one.
+//    one          that one. The config alone is held to what was last
+//                 measured, when anything was (WHAT THE CONFIG STANDS
+//                 IN FOR, below).
 //    both         depends on the probe:
 //
 //      a probe that lets the config lower it (configLowersCeiling,
@@ -86,9 +88,11 @@
 //  margin is sized for a large machine and does this to a card of
 //  8 GiB or less, so the refusal and the boot line name the setting.
 //
-//  Pure: numbers and sentences only. broker.js resolves the ceiling
-//  at each decision, budget.js writes the refusals and main.js prints
-//  the boot lines, all from here, so each says it the same way.
+//  Numbers and sentences only, and pure but for one thing a broker's
+//  resolver remembers: the last ceiling measured. broker.js resolves
+//  the ceiling at each decision, budget.js writes the refusals and
+//  main.js prints the boot lines, all from here, so each says it the
+//  same way.
 
 import { formatGib, gibToBytes } from "@saxby/core";
 
