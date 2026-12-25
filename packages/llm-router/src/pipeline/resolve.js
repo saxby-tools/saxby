@@ -25,9 +25,17 @@
 //  that is not the global default is in the catalog to be asked for
 //  by name. No tier proposes it, and the last resort does not either
 //  (mayRouteAutomatically).
+//
+//  The fit check weighs a request as each model would receive it.
+//  The estimate it is given is the request as it came, with the time
+//  note when that is on. A model's own `system_prefix` is sent to that
+//  model and no other, so each model is charged its own (neededFor).
+//  Through v0.9.10 no model was: a request passed for a model it
+//  would overflow by the length of that model's prefix.
 
 import { bestMatch, normalize } from "../semantic/vector.js";
 import { embedOne } from "../semantic/embed.js";
+import { estimatePrefixTokens } from "./added-weight.js";
 
 //  Requirements are filters, not scores: a model that cannot see is
 //  not a worse choice for an image, it is a broken one.
@@ -482,11 +490,37 @@ async function resolveSemantic(extracted, semantic) {
  * Phase 2 — which concrete model fits this prompt's weight?
  */
 /**
- * True when a model can take the request at all: it fits the payload
- * and meets every requirement.
+ * The size of a request as one model would receive it: the estimate,
+ * plus that model's own `system_prefix`. Every place a context window
+ * is compared with a size compares it with this.
+ *
+ * The prefix is sized by the function the chat and explain routes
+ * use to add the picked model's prefix to the estimate the row
+ * holds, so for the model that is picked this is the row's number.
+ * Those routes hand in an estimate with no prefix on it. One that
+ * came in with a prefix already added would be charged it twice.
+ *
+ * @param {string} modelId - a catalog key
+ * @param {number} estimatedTokens - the request, before any prefix
+ * @param {Object} config
+ * @returns {number} whole tokens
  */
-function canServe(model, estimatedTokens, required) {
-    if (model.max_context < estimatedTokens) {
+function neededFor(modelId, estimatedTokens, config) {
+    return estimatedTokens + estimatePrefixTokens(config, modelId);
+}
+
+/**
+ * True when a model can take the request at all: it fits the payload
+ * with the model's own prefix, and meets every requirement.
+ */
+function canServe(modelId, estimatedTokens, required, config) {
+    const model = findModel(modelId, config);
+
+    if (model === null) {
+        return false;
+    }
+
+    if (model.max_context < neededFor(modelId, estimatedTokens, config)) {
         return false;
     }
 
@@ -546,15 +580,17 @@ function mayRouteAutomatically(modelId, config) {
  * candidates reached a model the config kept out of routing.
  */
 function lastResort(estimatedTokens, required, config) {
-    const preferred = findModel(config.global_default_model, config);
+    const preferred = config.global_default_model;
 
-    if (preferred && canServe(preferred, estimatedTokens, required)) {
-        return config.global_default_model;
+    if (canServe(preferred, estimatedTokens, required, config)) {
+        return preferred;
     }
 
     const usable = Object.entries(config.catalog)
         .filter(([modelId]) => mayRouteAutomatically(modelId, config))
-        .filter(([, model]) => canServe(model, estimatedTokens, required))
+        .filter(([modelId]) =>
+            canServe(modelId, estimatedTokens, required, config)
+        )
         .sort(([aId, a], [bId, b]) =>
             b.max_context - a.max_context || aId.localeCompare(bId)
         );
@@ -576,9 +612,70 @@ function lastResort(estimatedTokens, required, config) {
 function listHeldBack(estimatedTokens, required, config) {
     return Object.entries(config.catalog)
         .filter(([modelId]) => !mayRouteAutomatically(modelId, config))
-        .filter(([, model]) => canServe(model, estimatedTokens, required))
+        .filter(([modelId]) =>
+            canServe(modelId, estimatedTokens, required, config)
+        )
         .map(([modelId]) => modelId)
         .sort((a, b) => a.localeCompare(b));
+}
+
+/**
+ * The models that only their own `system_prefix` rules out: each has
+ * room for the request as it came and meets every requirement, and
+ * is too small once its prefix is counted. Each comes with the size
+ * it was weighed at, by name.
+ * @returns {Array<{ modelId: string, needed: number }>}
+ */
+function listOverByPrefix(estimatedTokens, required, config) {
+    const found = [];
+
+    for (const [modelId, model] of Object.entries(config.catalog)) {
+        const needed = neededFor(modelId, estimatedTokens, config);
+
+        //  The two comparisons the fit check itself makes, so a model
+        //  is named here only when the check turned it down.
+        const tooSmallAsItCame = model.max_context < estimatedTokens;
+        const tooSmallWithPrefix = model.max_context < needed;
+
+        if (tooSmallAsItCame) {
+            continue;
+        }
+
+        if (!tooSmallWithPrefix) {
+            continue;
+        }
+
+        if (!meetsRequirements(model.capabilities || [], required)) {
+            continue;
+        }
+
+        found.push({ modelId, needed });
+    }
+
+    found.sort((a, b) => a.modelId.localeCompare(b.modelId));
+
+    return found;
+}
+
+/**
+ * The sentence a refusal ends with when a prefix ruled a model out,
+ * or nothing. Without it the refusal gives the request's size beside
+ * a window that is larger, and reads as a mistake.
+ * @returns {string}
+ */
+function describeOverByPrefix(estimatedTokens, required, config) {
+    const over = listOverByPrefix(estimatedTokens, required, config);
+
+    if (over.length === 0) {
+        return "";
+    }
+
+    const sizes = over
+        .map((entry) => `about ${entry.needed} tokens for '${entry.modelId}'`)
+        .join(", ");
+
+    return ` A model's own system_prefix is counted with the request, ` +
+        `which makes it ${sizes}.`;
 }
 
 /**
@@ -592,6 +689,15 @@ function describeNoFit(estimatedTokens, required, config, heldBack) {
         ? ` and claims ${required.join(" and ")}`
         : "";
 
+    //  The size named is the request before any prefix: there is no
+    //  one model here to name a prefix of. A model its prefix alone
+    //  ruled out is named after, with the size it was weighed at.
+    const overByPrefix = describeOverByPrefix(
+        estimatedTokens,
+        required,
+        config,
+    );
+
     if (heldBack.length > 0) {
         const names = heldBack.map((modelId) => `'${modelId}'`).join(", ");
 
@@ -599,7 +705,7 @@ function describeNoFit(estimatedTokens, required, config, heldBack) {
             `request of about ${estimatedTokens} tokens${needs}. Large ` +
             `enough, but reachable by name only: ${names}. A model ` +
             `with no capabilities that is not a default model is kept ` +
-            `out of automatic routing.`;
+            `out of automatic routing.${overByPrefix}`;
     }
 
     const largest = Math.max(
@@ -608,7 +714,7 @@ function describeNoFit(estimatedTokens, required, config, heldBack) {
 
     return `No model in this Saxby catalog fits a request of about ` +
         `${estimatedTokens} tokens${needs}. The largest context ` +
-        `window in the catalog is ${largest}.`;
+        `window in the catalog is ${largest}.${overByPrefix}`;
 }
 
 /**
@@ -618,7 +724,11 @@ function describeNoFit(estimatedTokens, required, config, heldBack) {
  *
  * `skipped` names every model that was considered and turned down,
  * each with its reason: the candidates, and on a refusal any model
- * with room that the last resort may not pick.
+ * with room that the last resort may not pick. A reason for size
+ * gives the size that candidate was weighed at, its own prefix
+ * included.
+ * @param {number} estimatedTokens - The request, with no model's
+ *     `system_prefix` on it. Each model is charged its own here.
  * @param {string[]} required - Requirement tags the model must meet.
  */
 export function selectModel(intent, estimatedTokens, config, required = []) {
@@ -632,11 +742,12 @@ export function selectModel(intent, estimatedTokens, config, required = []) {
             continue;
         }
 
-        if (model.max_context < estimatedTokens) {
+        const needed = neededFor(modelId, estimatedTokens, config);
+
+        if (model.max_context < needed) {
             skipped.push({
                 modelId,
-                reason:
-                    `context ${model.max_context} < needed ${estimatedTokens}`,
+                reason: `context ${model.max_context} < needed ${needed}`,
             });
             continue;
         }
@@ -717,11 +828,17 @@ function refuse(intent, extracted, route, refusal, skipped = []) {
  * records, `sentences` the same facts for the client to read, and
  * both are empty when the model can take it.
  *
+ * The size is the request with this model's own `system_prefix`, and
+ * the sentence says so when the model has one: the route has one
+ * model, so there is one prefix to name.
+ *
  * validateConfig refuses a route to a model outside the catalog. The
  * first guard is for a config built some other way, so it is refused
  * here instead of crashing the request.
  */
-function describeClientRouteProblems(modelId, model, tokens, required) {
+function describeClientRouteProblems(modelId, tokens, required, config) {
+    const model = findModel(modelId, config);
+
     if (!model) {
         return {
             reasons: ["not in catalog"],
@@ -733,14 +850,19 @@ function describeClientRouteProblems(modelId, model, tokens, required) {
     const reasons = [];
     const sentences = [];
 
-    const tooSmall = model.max_context < tokens;
+    const needed = neededFor(modelId, tokens, config);
+    const tooSmall = model.max_context < needed;
 
     if (tooSmall) {
-        reasons.push(`context ${model.max_context} < needed ${tokens}`);
+        const withPrefix = needed > tokens
+            ? " with that model's system_prefix"
+            : "";
+
+        reasons.push(`context ${model.max_context} < needed ${needed}`);
 
         sentences.push(
-            `This request is about ${tokens} tokens, and that model's ` +
-                `context window is ${model.max_context}.`,
+            `This request is about ${needed} tokens${withPrefix}, and ` +
+                `that model's context window is ${model.max_context}.`,
         );
     }
 
@@ -775,9 +897,9 @@ function resolveClientRoute(intent, extracted, config, client) {
 
     const problems = describeClientRouteProblems(
         modelId,
-        findModel(modelId, config),
         extracted.metrics.estimatedTokens,
         requiredTags(extracted.tags),
+        config,
     );
 
     if (problems.reasons.length === 0) {
