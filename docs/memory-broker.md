@@ -560,7 +560,8 @@ the hold ends. The same goes for a model on the MLX runner with no
 A second request for the same model, while it is still loading,
 joins that hold rather than adding one: the backend loads the model
 once, so its size counts once. The hold stays until the last request
-sharing it has its first byte.
+sharing it has let go
+([How long a load is counted](#how-long-a-load-is-counted)).
 
 A hold can end while the backend is being asked what it has loaded.
 The answer may then be from before the model was listed, and the
@@ -568,6 +569,73 @@ model would count nowhere. The broker notes how many holds have
 ended before each read and, when the count moved during it, reads
 again before deciding. After three such reads in a row the answer is
 treated as unknown for that poll, which makes the job or load wait.
+
+### How long a load is counted
+
+**A hold lasts as long as its request waits on the load.** It has no
+time limit. A request lets go of its hold when:
+
+- the first byte of the response arrives, however long the response
+  then runs. A reply that streams for an hour holds nothing after its
+  first byte.
+- the backend answers with an error, or cannot be reached
+- the client leaves before the backend has answered. On the chat
+  route that ends Saxby's call to the backend, and the hold with it.
+  On the catch-all paths Saxby's call goes on until the backend
+  answers, and the hold goes on with it.
+
+A request can wait a long time for its first byte. On the reference
+machine, 164 requests for one model each waited more than 10 minutes
+for theirs, the longest for 2.8 hours. The load a hold stands for is
+still coming for all of that time.
+
+Through v0.9.10 a hold was dropped once it was 10 minutes old,
+whether or not its request still waited. After that the model's space
+read as free until the backend listed it, so a job could have been
+admitted into memory a load was about to take. In six weeks on the
+reference machine that happened 18 times, each time with 1 to 27
+requests still waiting on the hold. No job asked for memory in those
+windows, so no job was let in.
+
+**The backend's list decides whether a hold counts.** While the
+backend lists the model, it counts as loaded and the hold adds
+nothing. If the backend drops the model while a request still waits
+on it, the hold is what counts it until it is listed again.
+
+**A shared hold counts at the largest size of its requests.** Each
+request that joins is sized as if it had opened the hold itself. If
+more is known by then, such as a larger load that was measured or a
+`size_gib` that a saved config raised, the hold counts at the larger
+size from then on. If the joining request's model has no known size,
+the hold's size is unknown from then on. A hold never counts less
+because of a later request.
+
+**While a job holds memory, a request joins a hold with no check only
+in the hold's first 10 minutes.** After that it is checked against the
+budget like a first request for the model, and it waits, or gets the
+503, when the model does not fit. The model's own hold is left out of
+that one sum, since it is the same load and not a second one. When
+the model fits, the request joins the hold, and the `memory_events`
+row says whose hold it is. That is the check such a request met
+through v0.9.10, when a hold that old was gone, so a hold that lives
+longer lets nothing through that was refused before. With no job
+held, nothing is checked, as always.
+
+**saxbyd sweeps for a hold that was left behind.** Every route frees
+its hold itself. In case some path does not, each heartbeat interval
+saxbyd looks for a hold that no request is waiting on. It drops a
+hold only when both are true of every request sharing it:
+
+- the request is over. saxbyd's HTTP server says when it is done
+  with a request, however it ended.
+- the request took its share of the hold at least 10 minutes ago, so
+  no hold ends sooner than it did through v0.9.10.
+
+One request that still waits keeps the hold for all of them. A drop
+is logged as a `reap` ([The log](#the-log)) and should never happen:
+it means a path forgot to free a hold. The holds in the ledger now,
+each with the time it was opened, are in
+`GET /saxby/v1/reservations`.
 
 The decision-log row of a refused request has the outcome
 `memory_refused`. Its `request_id` matches a row in `memory_events`
@@ -832,6 +900,16 @@ sqlite3 -header -column ~/.config/saxby/decision-log.db \
 to read the probe and the backend. On an M5 Max that is about 50 ms,
 so an admission with no wait still shows a small number.
 
+A `reap` row for a load is a hold that was left behind: every request
+sharing it had ended without freeing it
+([How long a load is counted](#how-long-a-load-is-counted)). Its
+`request_id` is the oldest of those requests. Rows written through
+v0.9.10 mean something else. Their reason is "the load hold outlived
+600 s without being released", and each was written when a hold
+turned 10 minutes old, with a request still waiting on it. Such a row
+names the request that opened the hold, which may have been answered
+long before: other requests had joined the hold since.
+
 Chat requests that were refused, with their reasons:
 
 ```bash
@@ -947,6 +1025,10 @@ the environment, so an MLX job sets it from `SAXBY_RESERVED_BYTES`
   - A pinned model and its own loaded row are both counted.
   - A request under the config's spelling is checked as a new load
     while the model is already loaded.
+  - A load forwarded under one spelling while the backend lists the
+    model under the other is counted twice, as held and as loaded,
+    until the request has its first byte. Through v0.9.10 that ended
+    after 10 minutes at most.
   - A model on the MLX runner with a `size_gib` only under the other
     spelling stays unknown. The reason names that spelling.
   - A size the backend reported is kept under the backend's spelling
@@ -954,9 +1036,9 @@ the environment, so an MLX job sets it from `SAXBY_RESERVED_BYTES`
     then counts at its `size_gib` alone, even where a larger load was
     measured, and with no `size_gib` its size is unknown.
 
-  The first three err toward refusing. The last can count a model
+  The first four err toward refusing. The last can count a model
   that is not loaded below what it measured at, as it did before.
-  Treating the two spellings as one would fix all four. It would
+  Treating the two spellings as one would fix all five. It would
   also let in jobs that are refused today, so it waits on a decision.
   Spell each name the way `ollama list` shows it.
 - **Waiters are not in line.** Each waiting job or load checks again
