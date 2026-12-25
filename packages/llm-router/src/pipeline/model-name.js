@@ -5,7 +5,7 @@
 //
 //    saxby          -> route   run the tiers and pick a model
 //    saxby/<model>  -> bypass  send straight to <model>
-//    anything else  -> raw     pass through unchanged
+//    anything else  -> raw     forward under that name
 //
 //  The chat route, the explain endpoint and /v1/models all read this
 //  one rule. explain once carried no copy of it and routed everything,
