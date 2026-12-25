@@ -30,7 +30,7 @@
  * The schema version a fully migrated file carries in its meta table.
  * Equals the number of migrations.
  */
-export const SCHEMA_VERSION = 8;
+export const SCHEMA_VERSION = 9;
 
 /**
  * The migrations, applied in order; the index plus one is the version
@@ -320,6 +320,28 @@ export const MIGRATIONS = [
     ALTER TABLE decision_log ADD COLUMN proxy_kind TEXT;
     ALTER TABLE decision_log ADD COLUMN proxy_user TEXT;
     ALTER TABLE decision_log ADD COLUMN proxy_addr TEXT;
+    `,
+    //  ---- v9 --------------------------------------------------------
+    //  Audio first (pipeline/audio-first.js). Saxby moves a message's
+    //  audio parts ahead of its other parts, because a model may use
+    //  a clip only when it comes before the text. A reordered message
+    //  is a request the client did not write, so the row has to show
+    //  it, as it shows an injected prompt.
+    //
+    //  audio_moved is how many of the request's messages were
+    //  reordered: a count, nothing from a message. 0 means none was.
+    //  NULL is a row from before this column, when nothing was moved
+    //  and a clip behind its text went upstream that way.
+    //
+    //  The count describes the body Saxby built, and outcome says
+    //  whether that body was sent: the move runs before routing can
+    //  refuse and before the memory gate, so a refused row carries a
+    //  count too. Nor does it count only what the client put out of
+    //  order. With the time note on, a message that is audio alone
+    //  counts, because its note is a text part and the clip is moved
+    //  ahead of it.
+    `
+    ALTER TABLE decision_log ADD COLUMN audio_moved INTEGER;
     `,
 ];
 

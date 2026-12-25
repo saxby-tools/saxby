@@ -140,6 +140,17 @@ export function startTrace(label) {
             emit(id, "NOTE", detail);
         },
 
+        //  How many messages had their audio parts moved ahead of
+        //  the rest (pipeline/audio-first.js). A count, like the
+        //  log's: nothing from a message.
+        audio(moved) {
+            if (currentLevel < LEVEL_VERBOSE) {
+                return;
+            }
+
+            emit(id, "AUDIO", `moved first messages=${moved}`);
+        },
+
         extract(extracted) {
             if (currentLevel < LEVEL_VERBOSE) {
                 return;

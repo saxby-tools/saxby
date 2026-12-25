@@ -101,6 +101,7 @@ const INSERT_COLUMNS = [
     "client_defaults",
     "message_prefix",
     "message_prefix_gap_hours",
+    "audio_moved",
     "proxy_kind",
     "proxy_user",
     "proxy_addr",
@@ -608,6 +609,11 @@ export async function openDecisionLog(path, config, keyPath = null) {
             //  latest note named. NULL gap means no sentence.
             message_prefix: toBool(Boolean(entry.messagePrefix)),
             message_prefix_gap_hours: entry.messagePrefix?.gapHours ?? null,
+
+            //  How many messages had their audio moved ahead of the
+            //  rest (pipeline/audio-first.js). 0, never NULL, when
+            //  none was: NULL is a row older than the column.
+            audio_moved: entry.audioMoved ?? 0,
 
             proxy_kind: caller?.kind ?? null,
             proxy_user: identified?.user ?? null,

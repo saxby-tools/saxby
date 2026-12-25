@@ -786,3 +786,329 @@ Deno.test("note — the decision log is told the note was on", async () => {
 
     assertEquals(entries[0].messagePrefix, { gapHours: null });
 });
+
+//  =====================================================================
+//  Audio first
+//  =====================================================================
+//  pipeline/audio-first.test.js pins the move itself. These pin the
+//  route's side, as the backend receives it: every mode sends a clip
+//  ahead of its text, a message with nothing to move goes as it came,
+//  no other rewrite can put text back in front, and the decision log
+//  is told how many messages changed.
+//
+//  A routed request with audio needs a model that claims TAG_AUDIO,
+//  or it is refused before anything is sent. The fixture model claims
+//  both requirements so an image can be routed too.
+
+const AUDIO_CONFIG = {
+    ...PERSONA_CONFIG,
+    catalog: {
+        "voxtral:32k": {
+            name: "voxtral:32k",
+            max_context: 32768,
+            capabilities: ["TAG_AUDIO", "TAG_VISION"],
+        },
+    },
+};
+
+//  Routed, bypass and raw: the three ways a request names a model.
+const EVERY_MODE = ["saxby", "saxby/voxtral:32k", "voxtral:32k"];
+
+const CLIP_A = {
+    type: "input_audio",
+    input_audio: { data: "a", format: "wav" },
+};
+
+const CLIP_B = {
+    type: "input_audio",
+    input_audio: { data: "b", format: "wav" },
+};
+
+const PICTURE = { type: "image_url", image_url: { url: "data:x" } };
+
+//  The note on a message with no text of its own: nothing follows it.
+const NOTE_ALONE_UTC = /^\[It is .+ \(UTC\)\.\]$/;
+
+function words(text) {
+    return { type: "text", text };
+}
+
+Deno.test("audio — text then audio goes upstream audio first", async () => {
+    for (const model of EVERY_MODE) {
+        const sent = await sentWithNotes(AUDIO_CONFIG, {
+            model,
+            messages: [{
+                role: "user",
+                content: [words("transcribe this"), CLIP_A],
+            }],
+        });
+
+        assertEquals(sent.model, "voxtral:32k", model);
+        assertEquals(
+            sent.messages,
+            [{ role: "user", content: [CLIP_A, words("transcribe this")] }],
+            model,
+        );
+    }
+});
+
+Deno.test("audio — nothing to move goes upstream as it came", async () => {
+    const cases = {
+        "audio already first": [CLIP_A, words("transcribe this")],
+        "a string": "hello",
+        "an image alone": [PICTURE],
+        "text and an image": [words("what is this"), PICTURE],
+    };
+
+    for (const [name, content] of Object.entries(cases)) {
+        for (const model of EVERY_MODE) {
+            const messages = [{ role: "user", content }];
+            const sent = await sentWithNotes(AUDIO_CONFIG, { model, messages });
+
+            assertEquals(sent.messages, messages, `${name}, ${model}`);
+        }
+    }
+});
+
+Deno.test("audio — clips keep their order, an image its place", async () => {
+    const sent = await sentWithNotes(AUDIO_CONFIG, {
+        model: "saxby",
+        messages: [{
+            role: "user",
+            content: [
+                words("first"),
+                PICTURE,
+                CLIP_A,
+                words("second"),
+                CLIP_B,
+            ],
+        }],
+    });
+
+    assertEquals(sent.messages[0].content, [
+        CLIP_A,
+        CLIP_B,
+        words("first"),
+        PICTURE,
+        words("second"),
+    ]);
+});
+
+//  The client keeps its own copy and sends the first turn back text
+//  first. It has to reach the backend as it did a turn ago, or the
+//  backend's cached prefix stops matching at that message and the
+//  clip, and all that follows it, is read again on every turn.
+Deno.test("audio — an earlier turn goes upstream as before", async () => {
+    const opening = {
+        role: "user",
+        content: [words("transcribe this"), CLIP_A],
+    };
+
+    const firstTurn = await sentWithNotes(AUDIO_CONFIG, {
+        model: "saxby",
+        messages: [opening],
+    });
+
+    const secondTurn = await sentWithNotes(AUDIO_CONFIG, {
+        model: "saxby",
+        messages: [
+            opening,
+            { role: "assistant", content: "the quick brown fox" },
+            { role: "user", content: [words("and this"), CLIP_B] },
+        ],
+    });
+
+    assertEquals(secondTurn.messages[0], firstTurn.messages[0]);
+    assertEquals(secondTurn.messages[2].content, [CLIP_B, words("and this")]);
+});
+
+Deno.test("audio — a /command is stripped and the clip leads", async () => {
+    const sent = await sentWithNotes(AUDIO_CONFIG, {
+        model: "saxby",
+        messages: [{
+            role: "user",
+            content: [words("/coder transcribe this"), CLIP_A],
+        }],
+    });
+
+    assertEquals(sent.messages[0].content, [
+        CLIP_A,
+        words("transcribe this"),
+    ]);
+});
+
+//  The note goes on before the move. On a message that is audio alone
+//  it is a new text part at the front, so text would lead the clip.
+//  What was measured failing was a request's own text ahead of its
+//  clip. A note ahead of a clip was never measured, and neither was
+//  what goes out here for such a message, the clip and then a part
+//  holding only the note. The move comes after the note so that one
+//  rule holds for every message: the clip leads.
+Deno.test("audio — the time note stays behind the clip", async () => {
+    for (const model of EVERY_MODE) {
+        const sent = await sentWithNotes(noteConfig(AUDIO_CONFIG), {
+            model,
+            messages: [
+                { role: "user", content: [words("transcribe this"), CLIP_A] },
+                { role: "assistant", content: "the quick brown fox" },
+                { role: "user", content: [CLIP_B] },
+            ],
+        });
+
+        const [, opening, , spoken] = sent.messages;
+
+        assertEquals(opening.content.length, 2, model);
+        assertEquals(opening.content[0], CLIP_A, model);
+        assertMatch(opening.content[1].text, NOTE_UTC);
+        assertEquals(
+            opening.content[1].text.endsWith("] transcribe this"),
+            true,
+            model,
+        );
+
+        assertEquals(spoken.content.length, 2, model);
+        assertEquals(spoken.content[0], CLIP_B, model);
+        assertMatch(spoken.content[1].text, NOTE_ALONE_UTC);
+    }
+});
+
+Deno.test("audio — the decision log is told how many moved", async () => {
+    for (const model of EVERY_MODE) {
+        const { log, entries } = fakeLog();
+
+        await sentWithNotes(AUDIO_CONFIG, {
+            model,
+            messages: [
+                { role: "user", content: [words("transcribe this"), CLIP_A] },
+                { role: "assistant", content: "the quick brown fox" },
+                { role: "user", content: [words("and this"), CLIP_B] },
+            ],
+        }, log);
+
+        assertEquals(entries[0].audioMoved, 2, model);
+    }
+});
+
+//  docs/routing.md says so: with the note on, a message that is audio
+//  alone has the note's text put in front of it, and moving the clip
+//  ahead of that counts like any other move.
+Deno.test("audio — a clip moved ahead of its note is counted", async () => {
+    for (const model of EVERY_MODE) {
+        const { log, entries } = fakeLog();
+
+        await sentWithNotes(noteConfig(AUDIO_CONFIG), {
+            model,
+            messages: [{ role: "user", content: [CLIP_A] }],
+        }, log);
+
+        assertEquals(entries[0].audioMoved, 1, model);
+    }
+});
+
+Deno.test("audio — nothing moved is logged as none", async () => {
+    const cases = {
+        "audio already first": [CLIP_A, words("transcribe this")],
+        "a string": "hello",
+        "an image alone": [PICTURE],
+    };
+
+    for (const [name, content] of Object.entries(cases)) {
+        for (const model of EVERY_MODE) {
+            const { log, entries } = fakeLog();
+
+            await sentWithNotes(AUDIO_CONFIG, {
+                model,
+                messages: [{ role: "user", content }],
+            }, log);
+
+            assertEquals(entries[0].audioMoved, 0, `${name}, ${model}`);
+        }
+    }
+});
+
+//  The move runs before routing can refuse and before the memory gate,
+//  as the time note does, so the row of a request that never left
+//  Saxby still carries a count. Kept on purpose, and pinned here so it
+//  stays a choice: the count describes the body Saxby built, and the
+//  row's outcome says whether that body was sent.
+
+const TEXT_THEN_CLIP = [{
+    role: "user",
+    content: [words("transcribe this"), CLIP_A],
+}];
+
+async function stoppedAtSaxby(config, broker, body) {
+    const upstream = stubUpstream();
+    const { log, entries } = fakeLog();
+    const server = new Hono();
+
+    server.use("*", async (c, next) => {
+        c.set("config", config);
+        c.set("log", log);
+        c.set("semantic", null);
+        c.set("broker", broker);
+        await next();
+    });
+
+    registerChatRoutes(server);
+
+    try {
+        const res = await quietly(() =>
+            server.request("/v1/chat/completions", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(body),
+            })
+        );
+
+        const answer = await res.json();
+
+        return {
+            status: res.status,
+            code: answer.error.code,
+            sent: upstream.requests,
+            entry: entries[0],
+        };
+    } finally {
+        upstream.restore();
+    }
+}
+
+Deno.test("audio — a request routing refuses keeps its count", async () => {
+    const { broker } = fakeBroker({ hasJobs: false });
+
+    //  No model in this catalog claims TAG_AUDIO.
+    const stopped = await stoppedAtSaxby(PERSONA_CONFIG, broker, {
+        model: "saxby",
+        messages: TEXT_THEN_CLIP,
+    });
+
+    assertEquals(stopped.status, 400);
+    assertEquals(stopped.code, "unmet_requirement");
+    assertEquals(stopped.sent, []);
+    assertEquals(stopped.entry.decision.tier, "refused");
+    assertEquals(stopped.entry.audioMoved, 1);
+});
+
+Deno.test("audio — a request memory refuses keeps its count", async () => {
+    const { broker } = fakeBroker({
+        hasJobs: true,
+        verdict: {
+            admitted: false,
+            code: "memory_unavailable",
+            reason: "'voxtral:32k' needs 10.0 GiB; 2.0 GiB free",
+        },
+    });
+
+    for (const model of EVERY_MODE) {
+        const stopped = await stoppedAtSaxby(AUDIO_CONFIG, broker, {
+            model,
+            messages: TEXT_THEN_CLIP,
+        });
+
+        assertEquals(stopped.status, 503, model);
+        assertEquals(stopped.code, "memory_unavailable", model);
+        assertEquals(stopped.sent, [], model);
+        assertEquals(stopped.entry.audioMoved, 1, model);
+    }
+});

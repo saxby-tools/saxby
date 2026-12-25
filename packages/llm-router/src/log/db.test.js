@@ -576,7 +576,7 @@ Deno.test({
         const log = await openDecisionLog(path, { log_prompts: false });
 
         assertEquals(log.migration.from, 4);
-        assertEquals(log.migration.to, 8);
+        assertEquals(log.migration.to, 9);
 
         const old = log.db.prepare(
             "SELECT prompt_hash, prompt_hash_scheme FROM decision_log",
@@ -622,6 +622,67 @@ Deno.test({
         assertEquals(rows[1], null);
 
         log.close();
+    },
+});
+
+//  =====================================================================
+//  Audio first
+//  =====================================================================
+//  The chat route hands over how many messages had their audio moved
+//  ahead of the rest (pipeline/audio-first.js). The row keeps that
+//  number and nothing from a message. A row written with nothing
+//  moved says 0; only a row older than the column says nothing.
+
+const SELECT_AUDIO = "SELECT audio_moved AS m FROM decision_log ORDER BY id";
+
+Deno.test({
+    name: "log — the row counts the messages whose audio was moved",
+    sanitizeResources: false,
+    fn: async () => {
+        const log = await openLog();
+        const moved = await entryFor(log, "hello");
+        const asSent = await entryFor(log, "hello");
+        const unsaid = await entryFor(log, "hello");
+
+        moved.audioMoved = 2;
+        asSent.audioMoved = 0;
+
+        log.record(moved);
+        log.record(asSent);
+        log.record(unsaid);
+        log.flush();
+
+        assertEquals(log.db.prepare(SELECT_AUDIO).all(), [
+            { m: 2 },
+            { m: 0 },
+            { m: 0 },
+        ]);
+
+        log.close();
+    },
+});
+
+Deno.test({
+    name: "log — a row from before the column says nothing about audio",
+    sanitizeResources: false,
+    fn: async () => {
+        const dir = await Deno.makeTempDir();
+        const path = join(dir, "decision-log.db");
+
+        writeV4Log(path);
+
+        const log = await openDecisionLog(path, { log_prompts: false });
+
+        log.record(await entryFor(log, "hello"));
+        log.flush();
+
+        assertEquals(log.db.prepare(SELECT_AUDIO).all(), [
+            { m: null },
+            { m: 0 },
+        ]);
+
+        log.close();
+        await Deno.remove(dir, { recursive: true });
     },
 });
 

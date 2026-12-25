@@ -174,6 +174,28 @@ It must be normalised before anything reads it — collapsing it with
 `String()` yields `"[object Object]"`, which then gets
 feature-extracted, embedded and logged as if it were the prompt.
 
+**Audio parts go upstream ahead of the rest of their message, on
+every audio request.** On Dec. 24, 2026, an audio model sent text
+then audio answered "I can't transcribe audio", and sent audio then
+text gave the transcript; the clip arrived both times, one prompt
+token apart (Ecosystem facts). OpenAI's own examples put the text
+first, so a stock client sends the order that fails. The fix is
+Saxby's, not the backend's, with no per-model opt-in and no config
+switch: routed, bypass and raw requests are all moved
+([`pipeline/audio-first.js`](packages/llm-router/src/pipeline/audio-first.js)).
+Every message is moved, the same way on every request, never the
+latest alone: the client sends its own text-first copy back each
+turn, and an earlier turn that goes upstream in a new order discards
+the backend's prefix cache from that message on. The move runs LAST,
+after the `/command` strip, `system_prefix` and the time note,
+because the note on a message that is audio alone is a new text part
+at the front. Text parts keep their own order, so the prompt hash,
+the conversation key and `message_seen` do not change. The row
+stores a count, `audio_moved`, and nothing from a message: 0 is
+nothing moved, NULL a row older than the column. Two known costs:
+one audio model was measured, and a message that puts text between
+two clips on purpose loses that layout.
+
 **Intent comes from the last user message; weight comes from the whole
 payload.** Two different jobs, conflated once already. An agent sends
 twenty messages and a two-line question — estimating from the question
@@ -603,6 +625,15 @@ gets a 400, "does not support thinking", from a model with no
 reasoning. `think: false` is IGNORED on `/v1` — the model reasons
 anyway. Checked on 0.40.15 with a 31B reasoning model and a 3B model
 without.
+
+On Ollama's `/v1/chat/completions`, the order of a message's parts
+can decide whether an audio model uses the audio. Text then audio got
+"I'm sorry, but I can't transcribe audio" at 392 prompt tokens;
+audio then text got the transcript at 393. Ollama's native
+`/api/chat` puts media ahead of the text on its own. Checked on
+build `0.40.25+saxby.7fd0400c`, a patched build, with Voxtral Mini
+3B, temperature 0, two runs each, Dec. 24, 2026; stock 0.40.25 was
+not tested.
 
 `OLLAMA_MAX_LOADED_MODELS` is a ceiling, not a reservation — models
 load concurrently only if they also fit in available memory.
