@@ -1,0 +1,379 @@
+//  =====================================================================
+//  NVIDIA memory probe (Linux)
+//  =====================================================================
+//  NOT YET RUN ON A REAL CARD. Written from nvidia-smi's documented
+//  output and checked against fixtures only. The run on hardware is
+//  still owed (issue #36).
+//
+//  A GPU card's memory is its own: fixed, and separate from system
+//  RAM. No file under /proc or /sys reports an NVIDIA card's size;
+//  the driver answers through nvidia-smi, so saxbyd starts it:
+//
+//    nvidia-smi --query-gpu=memory.total,memory.used
+//        --format=csv,noheader,nounits
+//
+//  One line per card, two whole numbers in MiB: "4096, 312".
+//
+//  Ceiling: memory.total, when there is ONE card. The number includes
+//  what the driver keeps for itself (memory.reserved), which the
+//  broker's margin has to cover.
+//
+//  More than one card: the ceiling is UNKNOWN, and the reason lists
+//  each card's size. The broker keeps one budget, and no one number
+//  is true of two cards:
+//
+//    their sum       overstates free memory for any job or backend
+//                    that uses a single card.
+//    the smallest    cannot overstate. But a measured ceiling always
+//                    wins over memory.ceiling_gib, so a machine whose
+//                    backend spreads one model across its cards would
+//                    count more loaded than the ceiling, refuse every
+//                    job, and have no setting to change that.
+//
+//  An unknown admits nothing until memory.ceiling_gib is set, by
+//  someone who knows whether their jobs use one card or all of them.
+//
+//  Usage: memory.used, summed over every card, because the budget's
+//  own terms are sums over every card. Observed only, never budgeted.
+//
+//  Every failure is an unknown with a reason: the program missing or
+//  not on saxbyd's run list, no answer in time, a non-zero exit (9 is
+//  "driver not loaded"), no card listed, "[N/A]" where a number
+//  belongs, a total of 0. Never a zero ceiling, never free memory.
+//
+//  The probe is picked only where the driver is loaded, by a file
+//  check on /proc/driver/nvidia, so a machine without the driver
+//  never starts nvidia-smi. The check runs once, when the probe is
+//  picked: a driver loaded after that is seen at the next start.
+//
+//  Absolute path, matching saxbyd's --allow-run list exactly, so a
+//  changed PATH cannot swap in another program. A distribution that
+//  keeps nvidia-smi somewhere else gets an unknown that names this
+//  path, and memory.ceiling_gib fills the gap.
+
+import { BYTES_PER_MIB, formatGib } from "../units.js";
+
+const NVIDIA_SMI_PATH = "/usr/bin/nvidia-smi";
+
+//  The driver's own folder. It exists while the kernel module is
+//  loaded, whether or not a card is awake.
+const DRIVER_PATH = "/proc/driver/nvidia";
+
+const QUERY_ARGS = [
+    "--query-gpu=memory.total,memory.used",
+    "--format=csv,noheader,nounits",
+];
+
+//  nvidia-smi answers in well under a second, or in a few when it has
+//  to wake a sleeping card. It is also known to hang when a card has
+//  dropped off the bus, and a probe that never answers would hold
+//  every budget decision, and the boot, with it.
+const TIMEOUT_MS = 5000;
+
+const MS_PER_S = 1000;
+
+const FIELDS_PER_CARD = 2;
+
+const WHOLE_NUMBER_PATTERN = /^\d+$/;
+
+//  Enough of a line to recognise it in a log, and no more.
+const QUOTE_MAX_LENGTH = 80;
+
+const TOTAL_SOURCE = "nvidia-smi memory.total";
+const USED_SOURCE = "nvidia-smi memory.used";
+
+const NO_CARD = "nvidia-smi listed no card";
+
+//  Why Deno could not start the program, by the error's name. Any
+//  other error is reported by that name.
+const START_PROBLEMS = {
+    NotFound: "is not there",
+    NotCapable: "is not on the --allow-run list",
+};
+
+function isDriverLoaded() {
+    try {
+        Deno.statSync(DRIVER_PATH);
+
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+function parseMib(text) {
+    if (!WHOLE_NUMBER_PATTERN.test(text)) {
+        return null;
+    }
+
+    return Number(text) * BYTES_PER_MIB;
+}
+
+function parseCard(line) {
+    const fields = line.split(",").map((field) => field.trim());
+
+    if (fields.length !== FIELDS_PER_CARD) {
+        return { line, totalBytes: null, usedBytes: null };
+    }
+
+    return {
+        line,
+        totalBytes: parseMib(fields[0]),
+        usedBytes: parseMib(fields[1]),
+    };
+}
+
+/**
+ * Reads the query's output: one line per card, total then used, in
+ * MiB. A field that is not a whole number, such as "[N/A]", reads as
+ * null, and so does every field of a line with the wrong shape.
+ * @param {string} text
+ * @returns {{ line: string, totalBytes: number | null,
+ *     usedBytes: number | null }[]}
+ */
+export function parseCards(text) {
+    const cards = [];
+
+    for (const line of text.split("\n")) {
+        const trimmed = line.trim();
+
+        if (trimmed === "") {
+            continue;
+        }
+
+        cards.push(parseCard(trimmed));
+    }
+
+    return cards;
+}
+
+function quote(text) {
+    if (text.length <= QUOTE_MAX_LENGTH) {
+        return `"${text}"`;
+    }
+
+    return `"${text.slice(0, QUOTE_MAX_LENGTH)}…"`;
+}
+
+function firstLine(text) {
+    for (const line of text.split("\n")) {
+        const trimmed = line.trim();
+
+        if (trimmed !== "") {
+            return trimmed;
+        }
+    }
+
+    return null;
+}
+
+function failedRun(problem) {
+    return { code: -1, stdout: "", stderr: "", problem };
+}
+
+function describeStartError(err) {
+    const known = START_PROBLEMS[err.name];
+
+    if (known) {
+        return known;
+    }
+
+    return `could not be started (${err.name})`;
+}
+
+/**
+ * Runs a program and returns its exit code and output. Never throws
+ * and never waits past TIMEOUT_MS: a program that cannot start, is
+ * not on the permission list or does not answer in time comes back
+ * with `problem` saying which, so one failed reading never stops a
+ * budget.
+ * @param {string} path
+ * @param {string[]} args
+ * @returns {Promise<{ code: number, stdout: string, stderr: string,
+ *     problem: string | null }>}
+ */
+async function runProgram(path, args) {
+    const timeout = AbortSignal.timeout(TIMEOUT_MS);
+
+    //  The signal also stops the program, but one stuck inside the
+    //  driver may not die. The wait ends at the timeout either way.
+    const expired = new Promise((resolve) => {
+        timeout.addEventListener("abort", () => resolve(null), {
+            once: true,
+        });
+    });
+
+    let output;
+
+    try {
+        const running = new Deno.Command(path, {
+            args,
+            stdout: "piped",
+            stderr: "piped",
+            signal: timeout,
+        }).output();
+
+        //  Its outcome is read through the race below. This keeps a
+        //  late failure, after the timeout won, from going unhandled.
+        running.catch(() => {});
+
+        output = await Promise.race([running, expired]);
+    } catch (err) {
+        return failedRun(describeStartError(err));
+    }
+
+    if (output === null) {
+        return failedRun(`gave no answer in ${TIMEOUT_MS / MS_PER_S} s`);
+    }
+
+    const decoder = new TextDecoder();
+
+    return {
+        code: output.code,
+        stdout: decoder.decode(output.stdout),
+        stderr: decoder.decode(output.stderr),
+        problem: null,
+    };
+}
+
+//  Why the run gave nothing to read, or null when it gave output.
+function describeFailure(result) {
+    if (result.problem !== null) {
+        return `${NVIDIA_SMI_PATH} ${result.problem}`;
+    }
+
+    if (result.code === 0) {
+        return null;
+    }
+
+    const said = firstLine(result.stdout) ?? firstLine(result.stderr);
+
+    if (said === null) {
+        return `${NVIDIA_SMI_PATH} exited ${result.code}`;
+    }
+
+    return `${NVIDIA_SMI_PATH} exited ${result.code}: ${quote(said)}`;
+}
+
+function readCeiling(cards) {
+    if (cards.length === 0) {
+        return { ceilingBytes: null, ceilingSource: NO_CARD };
+    }
+
+    const unread = cards.find((card) => card.totalBytes === null);
+
+    if (unread) {
+        return {
+            ceilingBytes: null,
+            ceilingSource: `nvidia-smi gave ${quote(unread.line)} where ` +
+                `a card's total and used MiB belong`,
+        };
+    }
+
+    const empty = cards.find((card) => card.totalBytes === 0);
+
+    if (empty) {
+        return {
+            ceilingBytes: null,
+            ceilingSource: `nvidia-smi reports a card with a ` +
+                `memory.total of 0`,
+        };
+    }
+
+    if (cards.length > 1) {
+        const sizes = cards.map((card) => formatGib(card.totalBytes));
+
+        return {
+            ceilingBytes: null,
+            ceilingSource: `nvidia-smi lists ${cards.length} cards ` +
+                `(${sizes.join(", ")}), and one budget cannot stand ` +
+                `for all of them`,
+        };
+    }
+
+    return { ceilingBytes: cards[0].totalBytes, ceilingSource: TOTAL_SOURCE };
+}
+
+function readUsage(cards) {
+    if (cards.length === 0) {
+        return { usedBytes: null, usedSource: NO_CARD };
+    }
+
+    const unread = cards.find((card) => card.usedBytes === null);
+
+    if (unread) {
+        return {
+            usedBytes: null,
+            usedSource: `nvidia-smi gave ${quote(unread.line)} where a ` +
+                `card's total and used MiB belong`,
+        };
+    }
+
+    const usedBytes = cards.reduce((sum, card) => sum + card.usedBytes, 0);
+
+    if (cards.length > 1) {
+        return {
+            usedBytes,
+            usedSource: `${USED_SOURCE}, summed over ${cards.length} cards`,
+        };
+    }
+
+    return { usedBytes, usedSource: USED_SOURCE };
+}
+
+/**
+ * The NVIDIA probe: one card's total and used memory from nvidia-smi,
+ * run by absolute path. Static only, so MEMORY_PROBES holds the class
+ * itself and nothing is constructed.
+ */
+export class NvidiaMemoryProbe {
+    /** The short name code picks this probe by. */
+    static id = "nvidia";
+
+    /** The name shown to people. */
+    static displayName = "Linux (NVIDIA)";
+
+    /**
+     * Whether this is the probe for this machine: Linux, with the
+     * NVIDIA driver loaded. A file check, so nothing is started.
+     * @param {string} [os] - Injected by tests.
+     * @param {() => boolean} [driverLoaded] - Injected by tests.
+     * @returns {boolean}
+     */
+    static isSupported(os = Deno.build.os, driverLoaded = isDriverLoaded) {
+        if (os !== "linux") {
+            return false;
+        }
+
+        return driverLoaded();
+    }
+
+    /**
+     * One reading of the card's total and used memory. Never throws:
+     * a run that fails leaves both halves null, and output that
+     * cannot be read leaves that half null, each with the reason in
+     * its source field.
+     * @param {typeof runProgram} [run] - Injected by tests.
+     * @returns {Promise<import("./index.js").MemoryReading>}
+     */
+    static async read(run = runProgram) {
+        const result = await run(NVIDIA_SMI_PATH, QUERY_ARGS);
+        const failure = describeFailure(result);
+
+        if (failure !== null) {
+            return {
+                ceilingBytes: null,
+                ceilingSource: failure,
+                usedBytes: null,
+                usedSource: failure,
+            };
+        }
+
+        const cards = parseCards(result.stdout);
+
+        return {
+            ...readCeiling(cards),
+            ...readUsage(cards),
+        };
+    }
+}
