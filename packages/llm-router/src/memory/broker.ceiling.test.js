@@ -1,5 +1,5 @@
 import { assertEquals, assertStringIncludes } from "@std/assert";
-import { gibToBytes, WIRED_LIMIT_KEY } from "@saxby/core";
+import { gibToBytes, NvidiaMemoryProbe, WIRED_LIMIT_KEY } from "@saxby/core";
 import { createBroker } from "./broker.js";
 import { createSizeCache } from "./sizes.js";
 
@@ -30,18 +30,35 @@ const MAC = {
     usedSource: "vm_stat wired",
 };
 
+//  The broker uses one reading for a second. A test that needs a
+//  fresh one moves the clock on by more than that.
+const PAST_REUSE_MS = 2000;
+
 /**
- * A broker over one reading. `lowers` is what a Linux GPU probe says
- * of itself: memory.ceiling_gib may lower its ceiling.
+ * A broker over one reading, or over `readings`, one per look, the
+ * last repeated. `lowers` is what a Linux GPU probe says of itself:
+ * memory.ceiling_gib may lower its ceiling. `probe` replaces all of
+ * that with a probe of the test's own.
  */
-function harness({ reading, memory = {}, lowers = false }) {
+function harness({ reading, readings, probe, memory = {}, lowers = false }) {
     let ms = 0;
+    let looks = 0;
 
     const sleeps = [];
-    const probe = { read: () => Promise.resolve(reading) };
+    const sequence = readings ?? [reading];
+
+    const fixtureProbe = {
+        read: () => {
+            const next = sequence[Math.min(looks, sequence.length - 1)];
+
+            looks += 1;
+
+            return Promise.resolve(next);
+        },
+    };
 
     if (lowers) {
-        probe.configLowersCeiling = true;
+        fixtureProbe.configLowersCeiling = true;
     }
 
     const broker = createBroker({
@@ -54,7 +71,7 @@ function harness({ reading, memory = {}, lowers = false }) {
                 ...memory,
             },
         },
-        probe,
+        probe: probe ?? fixtureProbe,
         //  A backend with nothing loaded, which names no runner.
         backend: {
             canonicalName: (name) => name,
@@ -72,7 +89,15 @@ function harness({ reading, memory = {}, lowers = false }) {
         },
     });
 
-    return { broker, sleeps };
+    return {
+        broker,
+        sleeps,
+        //  Moves the clock past the broker's reuse of a reading, so
+        //  the next decision looks again.
+        later: () => {
+            ms += PAST_REUSE_MS;
+        },
+    };
 }
 
 function reserve(broker, gib) {
@@ -259,4 +284,210 @@ Deno.test("broker — the default margin on a 4 GiB card is named", async () => 
     assertStringIncludes(got.reason, "memory.margin_gib (8.0 GiB)");
     assertStringIncludes(got.reason, "set memory.margin_gib");
     assertEquals(sleeps, []);
+});
+
+//  =====================================================================
+//  What the config stands in for when a reading gives no ceiling
+//  =====================================================================
+//  A 4 GiB card with 24 typed in the config. While readings work the
+//  card's 4 counts. These are the states where one does not.
+
+const TOO_HIGH = { ceiling_gib: 24 };
+
+Deno.test("broker — a failed reading is held to the last total", async () => {
+    const { broker, later } = harness({
+        readings: [CARD, FAILED_READING],
+        memory: TOO_HIGH,
+        lowers: true,
+    });
+
+    //  The first look works, as at boot.
+    assertEquals((await broker.snapshot()).budget.ceilingBytes, gibToBytes(4));
+
+    later();
+
+    //  The next fails. The config's 24 does not count in full.
+    const got = await reserve(broker, 8);
+
+    assertEquals(got.admitted, false);
+    assertEquals(got.budget.ceilingBytes, gibToBytes(4));
+    assertStringIncludes(got.reason, "can never fit");
+    assertEquals(
+        got.budget.ceilingSource,
+        `nvidia-smi memory.total as last read, 4.0 GiB, because ${SMI_FAILED}` +
+            "; memory.ceiling_gib is 24.0 GiB, and the config can only " +
+            "lower a measured ceiling",
+    );
+
+    //  A job the card can hold is still let in: held down, not shut.
+    assertEquals((await reserve(broker, 3)).admitted, true);
+});
+
+Deno.test("broker — never measured, the config stands in as set", async () => {
+    //  The part that is as it was before any total was kept: a card
+    //  Saxby has never read has only the config to go by, and a
+    //  config that is too high counts in full. The boot line names
+    //  the reason, and the first reading that works ends it.
+    const { broker } = harness({
+        reading: FAILED_READING,
+        memory: TOO_HIGH,
+        lowers: true,
+    });
+
+    const got = await reserve(broker, 8);
+
+    assertEquals(got.admitted, true);
+    assertEquals(got.budget.ceilingBytes, gibToBytes(24));
+});
+
+Deno.test("broker — with no config, a kept total admits nothing", async () => {
+    const { broker, later } = harness({
+        readings: [CARD, FAILED_READING],
+        lowers: true,
+    });
+
+    await broker.snapshot();
+    later();
+
+    //  The card read 4 GiB a moment ago, and that is not taken for
+    //  its size now: an unknown is never free memory.
+    const got = await reserve(broker, 1);
+
+    assertEquals(got.admitted, false);
+    assertEquals(got.budget.ceilingBytes, null);
+});
+
+//  ---------------------------------------------------------------------
+//  A stuck nvidia-smi: the case a review found
+//  ---------------------------------------------------------------------
+//  The real NVIDIA probe, handed what its runner gives back while a
+//  program is stuck past SIGKILL (nvidia.test.js pins those results
+//  against the runner). Before the one-at-a-time rule a fresh
+//  nvidia-smi was started at every reading, and here it would have
+//  answered "4096, 312". So counting the config's 24 while not
+//  looking admitted an 8 GiB job the old code refused.
+
+function runResult(fields) {
+    return {
+        code: -1,
+        stdout: "",
+        stderr: "",
+        problem: null,
+        transient: false,
+        stuck: false,
+        ...fields,
+    };
+}
+
+const ANSWERED = runResult({ code: 0, stdout: "4096, 312\n" });
+
+const GOT_STUCK = runResult({
+    problem: "gave no answer in 5 s and is still running after SIGKILL",
+    transient: true,
+    stuck: true,
+});
+
+const NOT_STARTED = runResult({
+    problem: "was not started: the one before it gave no answer and is " +
+        "still running after SIGKILL",
+    transient: true,
+    stuck: true,
+});
+
+//  The NVIDIA probe over a runner that gives `results`, one per run,
+//  the last repeated.
+function nvidiaProbe(results, runs = []) {
+    const run = () => {
+        const next = results[Math.min(runs.length, results.length - 1)];
+
+        runs.push(next);
+
+        return Promise.resolve(next);
+    };
+
+    return {
+        configLowersCeiling: NvidiaMemoryProbe.configLowersCeiling,
+        read: () => NvidiaMemoryProbe.read(run),
+    };
+}
+
+Deno.test("broker — a stuck nvidia-smi keeps the config out", async () => {
+    //  The reviewer's case: the very first nvidia-smi sticks, so
+    //  nothing was ever measured.
+    const runs = [];
+
+    const { broker, later, sleeps } = harness({
+        probe: nvidiaProbe([GOT_STUCK, NOT_STARTED], runs),
+        memory: TOO_HIGH,
+    });
+
+    for (const round of [1, 2, 3]) {
+        const got = await reserve(broker, 8);
+
+        assertEquals(got.admitted, false, `round ${round}`);
+        assertEquals(got.budget.ceilingBytes, null, `round ${round}`);
+        assertStringIncludes(
+            got.reason,
+            "cannot be read until a stuck program is gone or saxbyd restarts",
+        );
+        assertStringIncludes(
+            got.reason,
+            "memory.ceiling_gib does not stand in for a ceiling that was " +
+                "never measured",
+        );
+        assertEquals(got.reason.includes("try again"), false);
+
+        later();
+    }
+
+    //  Nothing at all is admitted against a card nobody looked at.
+    assertEquals((await reserve(broker, 1)).admitted, false);
+
+    //  Refused at once each time, and one run per reading: nothing is
+    //  started beside the stuck one, and nothing is "tried twice".
+    assertEquals(sleeps, []);
+    assertEquals(runs.length, 4);
+});
+
+Deno.test("broker — stuck after a good reading, its total holds", async () => {
+    const { broker, later } = harness({
+        probe: nvidiaProbe([ANSWERED, GOT_STUCK, NOT_STARTED]),
+        memory: TOO_HIGH,
+    });
+
+    //  The boot's reading works: 4 GiB, with the config's 24 named.
+    const boot = await broker.snapshot();
+
+    assertEquals(boot.budget.ceilingBytes, gibToBytes(4));
+
+    for (const round of [1, 2]) {
+        later();
+
+        const got = await reserve(broker, 8);
+
+        assertEquals(got.admitted, false, `round ${round}`);
+        assertEquals(got.budget.ceilingBytes, gibToBytes(4), `round ${round}`);
+        assertStringIncludes(got.reason, "leaves 3.5 GiB");
+        assertStringIncludes(
+            got.budget.ceilingSource,
+            "nvidia-smi memory.total as last read, 4.0 GiB, because",
+        );
+    }
+});
+
+Deno.test("broker — stuck with no config, nothing is admitted", async () => {
+    const { broker, later } = harness({
+        probe: nvidiaProbe([ANSWERED, GOT_STUCK, NOT_STARTED]),
+    });
+
+    assertEquals((await reserve(broker, 3)).admitted, true);
+
+    later();
+
+    //  The safe way round: the old code would have looked again and
+    //  admitted against a real 4 GiB.
+    const got = await reserve(broker, 1);
+
+    assertEquals(got.admitted, false);
+    assertStringIncludes(got.reason, "cannot be read until a stuck program");
 });
