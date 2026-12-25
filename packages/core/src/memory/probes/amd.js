@@ -129,6 +129,12 @@ const CARD_BOUND = `the ${formatGib(MAX_CARD_BYTES)} one card is taken ` +
 
 const NO_DEVICE = `no AMD device under ${DRM_PATH}`;
 
+//  What a device's VRAM total says the device is.
+const KIND_UNREAD = "unread";
+const KIND_SILENT = "silent";
+const KIND_CHIP = "chip";
+const KIND_CARD = "card";
+
 const NVIDIA_LOADED_LATE = "the NVIDIA driver is loaded now and was not " +
     "when saxbyd started, so this AMD device may not be where models " +
     "load; restart saxbyd to read the NVIDIA card";
@@ -346,29 +352,39 @@ function readChipUsage(device) {
     };
 }
 
-//  Whether a device reads as a shared-memory chip: its VRAM total was
-//  read, is not 0, and is under the line.
-function isChip(device) {
+//  The one place a device is told a card from a chip, by its VRAM
+//  total: unread, 0 (which says nothing), under the line or not.
+function kindOf(device) {
     if (device.vramTotal.problem !== null) {
-        return false;
+        return KIND_UNREAD;
     }
 
     if (device.vramTotal.bytes === 0) {
-        return false;
+        return KIND_SILENT;
     }
 
-    return device.vramTotal.bytes < SHARED_MEMORY_VRAM_LIMIT;
+    if (device.vramTotal.bytes < SHARED_MEMORY_VRAM_LIMIT) {
+        return KIND_CHIP;
+    }
+
+    return KIND_CARD;
 }
 
-//  One device's reading. Without its VRAM total the device cannot be
-//  told a card from a chip, so neither half is read. `ram` is read
-//  only when some device is a chip.
+function isChip(device) {
+    return kindOf(device) === KIND_CHIP;
+}
+
+//  One device's reading. Without a VRAM total that says something,
+//  the device cannot be told a card from a chip, so neither half is
+//  read. `ram` is read only when some device is a chip.
 function readingOf(device, ram) {
-    if (device.vramTotal.problem !== null) {
+    const kind = kindOf(device);
+
+    if (kind === KIND_UNREAD) {
         return { ...unknown(device.vramTotal.problem), shared: false };
     }
 
-    if (device.vramTotal.bytes === 0) {
+    if (kind === KIND_SILENT) {
         const path = devicePath(device.card, VRAM_TOTAL_FILE);
 
         return {
@@ -381,7 +397,7 @@ function readingOf(device, ram) {
         };
     }
 
-    if (isChip(device)) {
+    if (kind === KIND_CHIP) {
         return {
             ...readChipCeiling(device, ram),
             ...readChipUsage(device),
