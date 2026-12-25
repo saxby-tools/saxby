@@ -148,8 +148,8 @@ Deno.test("budget — an MLX pin with no size_gib says what to set", () => {
     assertEquals(budget.configGap, true);
     assertEquals(budget.unknowns, [
         `pinned model '${BARE}' is on Ollama's MLX runner and has no ` +
-        `size_gib: Ollama reports what that runner holds now, not ` +
-        `what it grows to; ${MLX_FIX}`,
+        `size_gib: what Ollama reports for that runner may be only ` +
+        `what it holds so far; ${MLX_FIX}`,
     ]);
 });
 

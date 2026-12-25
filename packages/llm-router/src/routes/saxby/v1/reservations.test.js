@@ -214,9 +214,9 @@ const MLX_RUNNERS = new Map([
 ]);
 
 const BARE_REASON = `'${BARE}' is on Ollama's MLX runner and has no ` +
-    `size_gib: Ollama reports what that runner holds now, not what it ` +
-    `grows to; give it size_gib in the config, sized at the context ` +
-    `length it is loaded with`;
+    `size_gib: what Ollama reports for that runner may be only what ` +
+    `it holds so far; give it size_gib in the config, sized at the ` +
+    `context length it is loaded with`;
 
 Deno.test("reservations — the list names what needs size_gib", async () => {
     const server = app({ catalog: MLX_CATALOG, runners: MLX_RUNNERS });

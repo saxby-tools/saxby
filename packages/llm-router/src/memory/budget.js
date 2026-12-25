@@ -28,12 +28,17 @@
 
 import { formatGib, RUNNER_MLX } from "@saxby/core";
 
-//  Why the backend's number cannot size a model on the MLX runner,
-//  and the one fix. Every sentence about such a model ends with it,
-//  so a refusal always says what to do.
-const MLX_GAP = `Ollama reports what that runner holds now, not what ` +
-    `it grows to; give it size_gib in the config, sized at the ` +
-    `context length it is loaded with`;
+//  Why the backend's number is not taken for the size of a model on
+//  the MLX runner, and the one fix. Every sentence about such a model
+//  ends with it, so a refusal always says what to do.
+//
+//  "May be" is on purpose. A stock Ollama reports only what the
+//  runner holds so far; a build that predicts reports the larger of
+//  that and its forecast, and nothing tells the broker which it is
+//  talking to (core, RUNNER_MLX). The sentence has to be true of both.
+const MLX_GAP = `what Ollama reports for that runner may be only ` +
+    `what it holds so far; give it size_gib in the config, sized at ` +
+    `the context length it is loaded with`;
 
 /**
  * One model as the budget counts it, pinned or loaded.

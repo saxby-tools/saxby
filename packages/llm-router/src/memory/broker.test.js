@@ -896,11 +896,12 @@ Deno.test("floor — a remembered size is floored, not the row", async () => {
 //  =====================================================================
 //  A model on the MLX runner
 //  =====================================================================
-//  For a model on Ollama's MLX runner the backend reports what the
-//  runner holds when asked: the weights right after a load, and more
-//  as its cache fills (issue #45). That is a reading, not a size, so
-//  such a model is sized by its size_gib alone, and with none its
-//  size is unknown wherever it would count.
+//  For a model on Ollama's MLX runner, a stock backend reports the
+//  runner's last reading of what it holds: the weights right after a
+//  load, and more as its cache fills (issue #45). That is a reading,
+//  not a size, and nothing says whether a backend reports more than
+//  that. So such a model is sized by its size_gib alone, and with
+//  none its size is unknown wherever it would count.
 //
 //  Two fixture models, both on the MLX runner: MLX has a size_gib of
 //  44, BARE has none. Nothing is pinned but the embedder, 1 GiB.
@@ -910,8 +911,8 @@ const EMBEDDER = "bge-m3:latest";
 
 const MLX_RUNNERS = new Map([[MLX, "mlx"], [BARE, "mlx"]]);
 
-const UNSIZED_WHY = "Ollama reports what that runner holds now, not " +
-    "what it grows to";
+const UNSIZED_WHY = "what Ollama reports for that runner may be only " +
+    "what it holds so far";
 
 const UNSIZED_FIX = "give it size_gib in the config, sized at the " +
     "context length it is loaded with";
