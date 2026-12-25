@@ -42,6 +42,41 @@ const TIER_CLIENT = "client";
 const ROUTE_CLIENT_PREFIX = "client:";
 
 /**
+ * The catalog's entry for a model, or null.
+ *
+ * Read as an own key only, like every lookup in this file.
+ * `constructor` and `toString` are keys every plain object answers
+ * to: read as a plain property, such a name passed for a model with
+ * no context limit and no capabilities. validateConfig refuses a
+ * config that names a model its catalog does not hold, and this
+ * holds for a config built another way.
+ */
+function findModel(modelId, config) {
+    if (!Object.hasOwn(config.catalog, modelId)) {
+        return null;
+    }
+
+    return config.catalog[modelId];
+}
+
+/**
+ * The config's persona of that name, or null. An own key only, for
+ * the reason findModel gives: the name is a /command's word, or a
+ * label from Tier 3's vector cache.
+ */
+function findPersona(name, config) {
+    if (!name) {
+        return null;
+    }
+
+    if (!Object.hasOwn(config.personas, name)) {
+        return null;
+    }
+
+    return config.personas[name];
+}
+
+/**
  * Every model named as a persona's default. Used to break scoring
  * ties toward the model the user explicitly chose for that role.
  */
@@ -161,7 +196,7 @@ function scorePersonasByTags(tags, config) {
             continue;
         }
 
-        const model = config.catalog[persona.default_model];
+        const model = findModel(persona.default_model, config);
         const capabilities = model?.capabilities || [];
 
         if (!meetsRequirements(capabilities, required)) {
@@ -221,6 +256,19 @@ function describeTier2Miss(tags) {
 }
 
 /**
+ * Why Tier 1 did not answer. extractIntent names an override only
+ * for a persona the config holds, so the second reason is for a
+ * caller that built `extracted` some other way.
+ */
+function describeTier1Miss(override) {
+    if (!override) {
+        return { tier: 1, reason: "no /command or explicit model" };
+    }
+
+    return { tier: 1, reason: `/${override} names no persona` };
+}
+
+/**
  * The catalog model the config routes this client to, or null.
  *
  * Read as an own key only. The signature comes from a header, and
@@ -271,19 +319,19 @@ export function resolveIntent(extracted, config, client = null) {
     const abstentions = [];
 
     //  ---- TIER 1: explicit override ---------------------------------
-    if (extracted.override) {
-        const persona = config.personas[extracted.override];
+    const overridden = findPersona(extracted.override, config);
 
+    if (overridden !== null) {
         return {
             tier: 1,
             route: `override:${extracted.override}`,
-            candidates: [persona.default_model],
+            candidates: [overridden.default_model],
             scores: [],
             abstentions,
         };
     }
 
-    abstentions.push({ tier: 1, reason: "no /command or explicit model" });
+    abstentions.push(describeTier1Miss(extracted.override));
 
     //  ---- CLIENT ROUTE: the config names this client's model --------
     //  After Tier 1, so what the request itself says still wins.
@@ -445,7 +493,7 @@ function canServe(model, estimatedTokens, required) {
  * or could not see the image the request carried.
  */
 function lastResort(estimatedTokens, required, config) {
-    const preferred = config.catalog[config.global_default_model];
+    const preferred = findModel(config.global_default_model, config);
 
     if (preferred && canServe(preferred, estimatedTokens, required)) {
         return config.global_default_model;
@@ -487,7 +535,7 @@ export function selectModel(intent, estimatedTokens, config, required = []) {
     const skipped = [];
 
     for (const modelId of intent.candidates) {
-        const model = config.catalog[modelId];
+        const model = findModel(modelId, config);
 
         if (!model) {
             skipped.push({ modelId, reason: "not in catalog" });
@@ -627,7 +675,7 @@ function resolveClientRoute(intent, extracted, config, client) {
 
     const problems = describeClientRouteProblems(
         modelId,
-        config.catalog[modelId],
+        findModel(modelId, config),
         extracted.metrics.estimatedTokens,
         requiredTags(extracted.tags),
     );
@@ -753,7 +801,7 @@ export async function resolvePipeline(
             }
 
             if (semanticResult.matched) {
-                const persona = config.personas[semanticResult.label];
+                const persona = findPersona(semanticResult.label, config);
 
                 //  A persona can be deleted while its vectors remain
                 //  cached until the next warm-up prunes them.
