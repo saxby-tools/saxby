@@ -204,7 +204,8 @@ How heavy GPU jobs and model loads share memory; the guide is
 [Memory broker](memory-broker.md).
 
 ```
-core/src/memory/probes/       ceiling and usage, one adapter per OS
+core/src/memory/probes/       ceiling and usage: macOS, and on Linux
+                              NVIDIA, AMD or neither
 core/src/backends/ollama.js   fetchResidency: what is loaded, how big
 llm-router/src/memory/
   budget.js                   the one formula, pure
@@ -214,7 +215,8 @@ llm-router/src/memory/
   sizes.js                    each model's last measured size
 llm-router/src/routes/saxby/v1/reservations.js
 cli/src/reserve/              the wrapper: client and run
-cli/src/limiters/             caps set in the job's environment
+cli/src/limiters/             caps: the job's environment, or a
+                              wrapper in front of its command
 ```
 
 The broker reads the machine, then decides and changes the ledger in
@@ -223,8 +225,8 @@ the same free memory. Every outside effect is passed in, so its tests
 need no backend, no processes and no real time.
 
 `saxbyd` may start exactly the programs the broker needs, by absolute
-path: `kill`, plus `sysctl` and `vm_stat` on macOS. `scripts/build.js`
-holds the list.
+path: `kill`, plus `sysctl` and `vm_stat` on macOS and `nvidia-smi`
+on Linux. `scripts/build.js` holds the list.
 
 ## Instances and services
 
