@@ -143,6 +143,7 @@ Deno.test("residency reads each model's GPU size", async () => {
         name: "qwen3.8:27b",
         bytes: 27490963176,
         partial: false,
+        runner: "mlx",
     }]);
 });
 
@@ -174,7 +175,18 @@ Deno.test("residency spells an untagged name as Ollama does", async () => {
         name: "bge-m3:latest",
         bytes: 689000000,
         partial: false,
+        runner: null,
     }]);
+});
+
+Deno.test("residency reads no runner where Ollama names none", async () => {
+    const { runner: _runner, ...older } = PS_QWEN;
+
+    const got = await residency({
+        body: { models: [older, { ...PS_QWEN, runner: "" }] },
+    });
+
+    assertEquals(got.map((model) => model.runner), [null, null]);
 });
 
 Deno.test("nothing loaded is an empty list, not an error", async () => {
@@ -203,6 +215,119 @@ Deno.test("a model with no size_vram throws", async () => {
 
 Deno.test("an answer with no models list throws", async () => {
     await assertRejects(() => residency({ body: {} }));
+});
+
+//  =====================================================================
+//  fetchRunners
+//  =====================================================================
+//  The memory broker sizes a model on the MLX runner from size_gib
+//  alone, so it must know the runner of a model that is not loaded.
+//  The fixtures are shaped like a real /api/tags answer from Ollama
+//  0.40.25 on 2026-12-25, trimmed to the fields read, with fixture
+//  names.
+
+const TAG_MLX = {
+    name: "fixture-mlx:27b",
+    size: 18174721847,
+    details: { format: "safetensors", runner: "mlx" },
+};
+
+const TAG_GGML = {
+    name: "fixture-gguf",
+    size: 1157672605,
+    details: { format: "gguf", runner: "ggml" },
+};
+
+const TAG_LLAMACPP = {
+    name: "fixture-gguf:32k",
+    size: 1942583101,
+    details: { format: "gguf", runner: "llamacpp" },
+};
+
+async function runners(response) {
+    const restore = stubShow(response);
+
+    try {
+        return await OllamaAdapter.fetchRunners(URL);
+    } finally {
+        restore();
+    }
+}
+
+Deno.test("runners are read for every installed model", async () => {
+    const got = await runners({
+        body: { models: [TAG_MLX, TAG_GGML, TAG_LLAMACPP] },
+    });
+
+    assertEquals([...got], [
+        ["fixture-mlx:27b", "mlx"],
+        ["fixture-gguf:latest", "ggml"],
+        ["fixture-gguf:32k", "llamacpp"],
+    ]);
+});
+
+Deno.test("a model Ollama names no runner for is left out", async () => {
+    const got = await runners({
+        body: {
+            models: [
+                TAG_MLX,
+                { name: "fixture-bare:1b" },
+                { name: "fixture-blank:1b", details: { runner: "" } },
+            ],
+        },
+    });
+
+    assertEquals([...got.keys()], ["fixture-mlx:27b"]);
+});
+
+Deno.test("an Ollama that names no runners gives an empty map", async () => {
+    const got = await runners({
+        body: {
+            models: [{ name: "fixture-old:7b", details: { format: "gguf" } }],
+        },
+    });
+
+    assertEquals(got.size, 0);
+});
+
+Deno.test("a tag listed under two runners counts as MLX", async () => {
+    const twin = { ...TAG_LLAMACPP, name: TAG_MLX.name };
+
+    const mlxFirst = await runners({ body: { models: [TAG_MLX, twin] } });
+    const mlxLast = await runners({ body: { models: [twin, TAG_MLX] } });
+
+    assertEquals(mlxFirst.get("fixture-mlx:27b"), "mlx");
+    assertEquals(mlxLast.get("fixture-mlx:27b"), "mlx");
+});
+
+Deno.test("nothing installed is an empty map, not an error", async () => {
+    const got = await runners({ body: { models: [] } });
+
+    assertEquals(got.size, 0);
+});
+
+Deno.test("an HTTP error from /api/tags throws", async () => {
+    await assertRejects(
+        () => runners({ status: 500, body: { error: "boom" } }),
+        Error,
+        "/api/tags",
+    );
+});
+
+Deno.test("an unreachable backend never reads as no runners", async () => {
+    await assertRejects(() => runners(new TypeError("connection refused")));
+});
+
+Deno.test("a tags answer with no models list throws", async () => {
+    await assertRejects(() => runners({ body: {} }));
+});
+
+Deno.test("a listed model with no name throws", async () => {
+    await assertRejects(
+        () => runners({ body: { models: [{ details: { runner: "mlx" } }] } }),
+        Error,
+        "no name",
+    );
 });
 
 //  =====================================================================

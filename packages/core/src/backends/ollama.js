@@ -6,8 +6,23 @@ const DEFAULT_MAX_CONTEXT = 4096;
 //  model, so a short timeout only cuts off a backend that is stuck.
 const RESIDENCY_TIMEOUT_MS = 2000;
 
+//  /api/tags reads every installed model's manifest from disk, so it
+//  is slower than /api/ps and gets a longer wait. It loads no model.
+const RUNNERS_TIMEOUT_MS = 3000;
+
 //  Ollama reads a name without a tag as the `latest` tag.
 const DEFAULT_TAG = "latest";
+
+/**
+ * Ollama's name for its MLX runner, as /api/ps, /api/tags and
+ * /api/show spell it. The other two are "ggml" and "llamacpp".
+ *
+ * The memory broker treats this one apart. For a model on the MLX
+ * runner, size_vram is what the runner holds at the moment Ollama is
+ * asked: the weights right after a load, and more as its caches fill.
+ * It is a reading, not the model's size.
+ */
+export const RUNNER_MLX = "mlx";
 
 /**
  * The name Ollama itself would use: `bge-m3` and `bge-m3:latest` are
@@ -44,6 +59,22 @@ function isPartialLoad(entry) {
     return entry.size_vram < entry.size;
 }
 
+//  Which runner Ollama says serves a model: `runner` on an /api/ps
+//  entry, `details.runner` on an /api/tags one. Ollama has named it
+//  since v0.40.0; an older one sends no such field. That reads as
+//  null, and is never guessed from the model's name or format.
+function readRunner(value) {
+    if (typeof value !== "string") {
+        return null;
+    }
+
+    if (value === "") {
+        return null;
+    }
+
+    return value;
+}
+
 function readLoadedModel(entry) {
     if (typeof entry?.name !== "string") {
         throw new Error("Ollama's /api/ps listed a model with no name.");
@@ -66,7 +97,36 @@ function readLoadedModel(entry) {
         name: canonicalOllamaName(entry.name),
         bytes: entry.size_vram,
         partial: isPartialLoad(entry),
+        runner: readRunner(entry.runner),
     };
+}
+
+//  One /api/tags entry, added to the map of runners by name. A model
+//  Ollama names no runner for is left out, which reads as "not said".
+//
+//  Ollama's API allows one tag to list a row per runner, when the tag
+//  holds a build of the model for each (api/types.go, ModelDetails).
+//  If the rows disagree the MLX one is kept: it is the runner whose
+//  size cannot be trusted, and /api/ps says which one holds the model
+//  once it is loaded.
+function noteRunner(runners, entry) {
+    if (typeof entry?.name !== "string") {
+        throw new Error("Ollama's /api/tags listed a model with no name.");
+    }
+
+    const runner = readRunner(entry.details?.runner);
+
+    if (runner === null) {
+        return;
+    }
+
+    const name = canonicalOllamaName(entry.name);
+
+    if (runners.get(name) === RUNNER_MLX) {
+        return;
+    }
+
+    runners.set(name, runner);
 }
 
 /**
@@ -225,8 +285,8 @@ export class OllamaAdapter {
     }
 
     /**
-     * What is loaded right now, and how much GPU memory each model
-     * holds, from Ollama's native /api/ps.
+     * What is loaded right now, how much GPU memory each model holds
+     * and which runner holds it, from Ollama's native /api/ps.
      *
      * Throws when Ollama cannot be asked or answers in a shape it does
      * not recognise. An empty array means Ollama answered and has
@@ -265,5 +325,60 @@ export class OllamaAdapter {
         }
 
         return data.models.map(readLoadedModel);
+    }
+
+    /**
+     * Which runner serves each installed model, loaded or not, from
+     * Ollama's native /api/tags: a Map of canonical name to "mlx",
+     * "ggml" or "llamacpp". It loads nothing.
+     *
+     * /api/tags is asked, not /api/show, because it fills in the
+     * runner for a model pulled before Ollama recorded one, and
+     * /api/show leaves that model's runner out.
+     *
+     * Throws when Ollama cannot be asked or answers in a shape it does
+     * not recognise. An empty Map means Ollama answered and named no
+     * runner, as a version before v0.40.0 does; the broker must be
+     * able to tell "not said" from "not asked".
+     *
+     * @param {string} [url=this.defaultUrl]
+     * @returns {Promise<Map<string, string>>}
+     */
+    static async fetchRunners(url = this.defaultUrl) {
+        let res;
+
+        try {
+            res = await fetch(`${url}/api/tags`, {
+                signal: AbortSignal.timeout(RUNNERS_TIMEOUT_MS),
+            });
+        } catch (err) {
+            throw new Error(
+                `Could not reach Ollama at ${url}: ${describeFetchError(err)}`,
+            );
+        }
+
+        if (!res.ok) {
+            await res.body?.cancel();
+
+            throw new Error(
+                `Ollama at ${url} returned HTTP ${res.status} for /api/tags.`,
+            );
+        }
+
+        const data = await res.json();
+
+        if (!Array.isArray(data?.models)) {
+            throw new Error(
+                `Ollama at ${url} sent /api/tags with no models list.`,
+            );
+        }
+
+        const runners = new Map();
+
+        for (const entry of data.models) {
+            noteRunner(runners, entry);
+        }
+
+        return runners;
     }
 }
