@@ -555,17 +555,33 @@ export function createBroker(options) {
     }
 
     //  The size_gib the operator gave a loaded model that is not
-    //  pinned: its catalog entry's, else a semantic profile's, active
+    //  pinned: its catalog entry's, or a semantic profile's, active
     //  or not. Without the profiles, a loaded embedder whose profile
     //  has a size_gib but is not the active one would be told to get
     //  the size_gib it already has.
+    //
+    //  When both give one, the larger counts. Each is a floor, a
+    //  number the model is never to be counted below, and only the
+    //  larger keeps both promises. It is also never below the
+    //  catalog's, which is all that counted before.
     //
     //  Only a loaded row reads the profiles. There the number can only
     //  raise the count, or stand where the MLX rule would have had
     //  none. A load not yet listed is still sized by the catalog
     //  alone, as before.
     function sizeGibOfRow(row) {
-        return catalogSizes.get(row.name) ?? profileSizes.get(row.name);
+        const catalogGib = catalogSizes.get(row.name);
+        const profileGib = profileSizes.get(row.name);
+
+        if (catalogGib === undefined) {
+            return profileGib;
+        }
+
+        if (profileGib === undefined) {
+            return catalogGib;
+        }
+
+        return Math.max(catalogGib, profileGib);
     }
 
     //  One /api/ps row that is not pinned, as the budget counts it:
