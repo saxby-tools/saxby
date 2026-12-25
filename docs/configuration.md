@@ -516,7 +516,9 @@ hashes them all each time, one after another. Measured on Dec. 25,
 2026, on an M5 Max: 0.65 ms for a message with a 30-second WAV clip,
 and 11.6 ms for a conversation of twenty such messages, a request of
 24 MiB. That is about half a millisecond for each MiB of images and
-clips. With the note off, nothing is hashed.
+clips. Each part also costs about 13 microseconds whatever its size,
+which shows only when a message holds very many: one with 1,000 small
+parts took 14 ms. With the note off, nothing is hashed.
 
 A message with a sound clip keeps the clip first. The note goes in
 front of the message's text, behind the audio; see
