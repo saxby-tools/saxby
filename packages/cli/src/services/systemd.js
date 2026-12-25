@@ -31,12 +31,15 @@ const RESTART_SEC = 5;
 //  runs, and what the refusal calls each. systemd reads the path out
 //  of its quotes and then turns the unit down, with "Executable path
 //  contains special characters", if the path holds a control
-//  character, a quote of either kind, a backslash or DEL. That is in
-//  its source, not its man pages: `config_parse_exec` in
+//  character, a quote of either kind, a backslash or DEL. Its man
+//  page gives part of that: "The command to execute may contain
+//  spaces, but control characters are not allowed"
+//  (systemd.service(5), "Command lines", at 263). The quotes, the
+//  backslash and DEL are in its source alone: `config_parse_exec` in
 //  src/core/load-fragment.c and `string_is_safe` in
 //  src/basic/string-util.c, read at v257. systemd 257 was seen to
 //  refuse three of them, a double quote, a backslash and a line
-//  break. The rest are from the source alone.
+//  break. The others were not tried.
 //
 //  No escaping gets such a path through, so no unit is written for
 //  one. Through v0.9.10 the unit was written and systemd refused it.
