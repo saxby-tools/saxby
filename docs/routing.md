@@ -38,6 +38,31 @@ silently eaten.
 An explicit choice always wins, even over the checks below. It is
 yours.
 
+### The client route
+
+Next, Saxby looks for a `client_routes` entry for the client that
+sent the request. If the config has one, the model it names gets the
+request and routing ends there. Tiers 2 and 3 do not run, and no
+embedding is made. The text is never read for intent.
+
+It is for a client whose text says nothing about the job. A grammar
+checker is handed prose about code, and Tier 2 would read that as
+code.
+
+It comes after Tier 1, so a `/command` still wins. It applies only
+when the client asks for `saxby`: a `saxby/<model>` name skips
+routing as always. It has one model and no fallback. If that model
+cannot take the request, the request is refused, as
+[Requirements](#requirements) and
+[Fitting the context window](#fitting-the-context-window) say below.
+
+A client with no entry goes on to Tier 2, and the reason is recorded
+with the signature Saxby looked up.
+
+The client is named by its `User-Agent`, which any client can set.
+So a route is a preference, not a restriction. See
+[Client routes](configuration.md#client-routes) for the setting.
+
 ### Tier 2: structure
 
 Saxby scans the last user message for structure — code, file paths,
@@ -121,6 +146,22 @@ code `unmet_requirement`:
 Tier 3 is skipped in that case, and nothing is sent upstream. A
 Tier 1 `/command` still goes where it was told.
 
+A client route is held to the same two tags, against the one model
+it names. If that model does not claim a requirement, the request is
+refused with the same code, even when another model in the catalog
+could take it. The message names the route, since that is the line
+to change:
+
+```json
+{
+    "error": {
+        "message": "The client route client_routes.leantype sends this client to 'phi4-mini:latest' and nowhere else. That model does not claim TAG_VISION, so it cannot handle images. Point client_routes.leantype at a model that can take the request, or remove it.",
+        "type": "invalid_request_error",
+        "code": "unmet_requirement"
+    }
+}
+```
+
 ## Background requests
 
 A request that sets `stream: false` is treated as background work —
@@ -149,6 +190,12 @@ default, but only if it fits and meets any requirement. Otherwise it
 uses the capable model with the largest context window. If no model
 in the catalog can take the request, it refuses with the size it
 needed and the largest window available.
+
+A client route has one candidate and no fallback. If the request
+does not fit the route's model, Saxby refuses it with the size it
+needed, that model's window and the route's name. It does not move
+the request to a bigger model: the route says where this client's
+requests go, and a quiet move would undo it without anyone seeing.
 
 The estimate reads three things: the text of every message, the
 `tools` array, and the name and arguments of every tool call. Nothing
@@ -257,10 +304,29 @@ curl -s http://127.0.0.1:11435/saxby/v1/explain \
         "content": "move app/a.js into app/b.js"}]}'
 ```
 
+`explain` names its caller the way a chat request is named, and a
+client route depends on who asks. So `curl` is told what `curl`
+would get. To see what another client would get, send that client's
+signature in an `X-Title` header:
+
+```bash
+curl -s http://127.0.0.1:11435/saxby/v1/explain \
+    -H "Content-Type: application/json" \
+    -H "X-Title: leantype" \
+    -d '{"model": "saxby", "messages": [{"role": "user",
+        "content": "fix the grammar in this sentence"}]}'
+```
+
+A client route answers with tier `client` and route
+`client:<signature>`. If a route you expected did not apply,
+`client` says who Saxby took the caller for, and `abstentions` names
+the signature it looked up.
+
 The fields worth reading first:
 
 | Field                             | Tells you                                                |
 | --------------------------------- | -------------------------------------------------------- |
+| `client`                          | Who Saxby took the caller for                            |
 | `decision.tier`, `decision.route` | Which tier answered, and how                             |
 | `decision.selected_model`         | Where the request would go                               |
 | `decision.refusal`                | The message a refused client would get                   |
