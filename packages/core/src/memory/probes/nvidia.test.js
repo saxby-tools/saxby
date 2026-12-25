@@ -293,23 +293,40 @@ Deno.test("nvidia — no card listed is unknown", async () => {
 //  isSupported()
 //  =====================================================================
 
+const DRIVER_FOUND = { found: true, problem: null };
+const DRIVER_NOT_FOUND = { found: false, problem: null };
+
+const DRIVER_UNSEEN = {
+    found: false,
+    problem: "/proc/driver/nvidia could not be read (PermissionDenied)",
+};
+
+function supported(os, sighting) {
+    return NvidiaMemoryProbe.isSupported(os, () => sighting);
+}
+
 Deno.test("nvidia — picked on Linux with the driver loaded", () => {
-    assertEquals(NvidiaMemoryProbe.isSupported("linux", () => true), true);
+    assertEquals(supported("linux", DRIVER_FOUND), true);
 });
 
 Deno.test("nvidia — not picked on Linux without the driver", () => {
-    assertEquals(NvidiaMemoryProbe.isSupported("linux", () => false), false);
+    assertEquals(supported("linux", DRIVER_NOT_FOUND), false);
+});
+
+Deno.test("nvidia — not picked when it could not look", () => {
+    //  The fallback probe carries the reason; see linux.test.js.
+    assertEquals(supported("linux", DRIVER_UNSEEN), false);
 });
 
 Deno.test("nvidia — never picked off Linux, driver unasked", () => {
     let asked = false;
 
-    const supported = NvidiaMemoryProbe.isSupported("darwin", () => {
+    const picked = NvidiaMemoryProbe.isSupported("darwin", () => {
         asked = true;
 
-        return true;
+        return DRIVER_FOUND;
     });
 
-    assertEquals(supported, false);
+    assertEquals(picked, false);
     assertEquals(asked, false);
 });

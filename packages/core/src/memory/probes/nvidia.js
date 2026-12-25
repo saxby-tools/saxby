@@ -48,9 +48,10 @@
 //  over memory.ceiling_gib.
 //
 //  The probe is picked only where the driver is loaded, by a file
-//  check on /proc/driver/nvidia, so a machine without the driver
-//  never starts nvidia-smi. The check runs once, when the probe is
-//  picked: a driver loaded after that is seen at the next start.
+//  check on /proc/driver/nvidia (probes/detect.js), so a machine
+//  without the driver never starts nvidia-smi. The check runs once,
+//  when the probe is picked: a driver loaded after that is seen at the
+//  next start.
 //
 //  Absolute path, matching saxbyd's --allow-run list exactly, so a
 //  changed PATH cannot swap in another program. A distribution that
@@ -59,12 +60,9 @@
 
 import { BYTES_PER_MIB, formatGib } from "../units.js";
 import { MAX_CARD_BYTES, parseCount, quote } from "./count.js";
+import { lookForNvidiaDriver } from "./detect.js";
 
 const NVIDIA_SMI_PATH = "/usr/bin/nvidia-smi";
-
-//  The driver's own folder. It exists while the kernel module is
-//  loaded, whether or not a card is awake.
-const DRIVER_PATH = "/proc/driver/nvidia";
 
 const QUERY_ARGS = [
     "--query-gpu=memory.total,memory.used",
@@ -92,16 +90,6 @@ const START_PROBLEMS = {
     NotFound: "is not there",
     NotCapable: "is not on the --allow-run list",
 };
-
-function isDriverLoaded() {
-    try {
-        Deno.statSync(DRIVER_PATH);
-
-        return true;
-    } catch {
-        return false;
-    }
-}
 
 function parseCard(line) {
     const fields = line.split(",").map((field) => field.trim());
@@ -344,17 +332,19 @@ export class NvidiaMemoryProbe {
 
     /**
      * Whether this is the probe for this machine: Linux, with the
-     * NVIDIA driver loaded. A file check, so nothing is started.
+     * NVIDIA driver loaded. A file check, so nothing is started. A
+     * look that could not be made is a no here; the fallback probe
+     * says why (probes/linux.js).
      * @param {string} [os] - Injected by tests.
-     * @param {() => boolean} [driverLoaded] - Injected by tests.
+     * @param {typeof lookForNvidiaDriver} [look] - Injected by tests.
      * @returns {boolean}
      */
-    static isSupported(os = Deno.build.os, driverLoaded = isDriverLoaded) {
+    static isSupported(os = Deno.build.os, look = lookForNvidiaDriver) {
         if (os !== "linux") {
             return false;
         }
 
-        return driverLoaded();
+        return look().found;
     }
 
     /**
