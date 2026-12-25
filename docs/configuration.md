@@ -507,8 +507,10 @@ with a voice message was stamped with the time of the oldest one and
 could be told it had resumed after weeks away. A message that is text
 alone hashes as it always has. One that holds an image or a clip
 hashes differently now. If an older build saw it first, it gets the
-time of the next request that carries it, once. If it is the
-conversation's first message, every message does.
+time of the next request that carries it, once, and keeps that time.
+In a conversation that old it can then carry a later date than the
+messages after it. If it is the conversation's first message, every
+message gets the new time.
 
 Covering them means reading them. A client sends every image and clip
 in the conversation back on each turn, and with the note on Saxby
