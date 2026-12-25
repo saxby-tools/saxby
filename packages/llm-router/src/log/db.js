@@ -26,6 +26,13 @@
 //  end the process, and from record() once the queue is full, where
 //  it would land in a request. One row SQLite refuses costs that row
 //  and no other ("Failed writes", below).
+//
+//  A flush can still WAIT, and everything waits with it. It runs on
+//  the event loop, and against a file another program holds its first
+//  write waits out busy_timeout there: about 5.4 s in one measured
+//  flush, with no request served meanwhile. A known gap, written up
+//  in docs/troubleshooting.md, and not something to paper over by
+//  calling the log off the request path.
 
 import { DatabaseSync } from "node:sqlite";
 import { dirname } from "@std/path";
