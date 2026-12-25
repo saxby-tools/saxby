@@ -486,6 +486,95 @@ Deno.test({
     },
 });
 
+//  The other half of that: one clip beside different words. The hash
+//  of a message with media is made from its text and its parts, and
+//  with the text left out an instruction to transcribe a clip and
+//  one to summarize it would be one message, and both would be the
+//  clip alone.
+Deno.test({
+    name: "prefix — two instructions beside one clip are two messages",
+    sanitizeResources: false,
+    fn: async () => {
+        const log = await openLog();
+        const sound = audioPart("one");
+
+        const openers = [
+            [textPart("Transcribe this audio."), sound],
+            [textPart("Summarize this audio."), sound],
+            [sound],
+        ];
+
+        for (const opener of openers) {
+            await stamp({ messages: [user(opener)] }, {
+                log,
+                receivedAt: DEC_1_AT,
+            });
+        }
+
+        assertEquals(countSeen(log), { conversations: 3, messages: 3 });
+
+        log.close();
+    },
+});
+
+//  A clip sent once in a message is not that clip sent twice in one.
+//  Each part is counted, so the list is never cut down to one of a
+//  kind.
+Deno.test({
+    name: "prefix — a clip twice in one message is not the clip once",
+    sanitizeResources: false,
+    fn: async () => {
+        const log = await openLog();
+        const sound = audioPart("one");
+
+        await stamp({ messages: [user([sound])] }, {
+            log,
+            receivedAt: DEC_1_AT,
+        });
+
+        await stamp({ messages: [user([sound, sound])] }, {
+            log,
+            receivedAt: DEC_20_AT,
+        });
+
+        assertEquals(countSeen(log), { conversations: 2, messages: 2 });
+
+        log.close();
+    },
+});
+
+//  The docs say no hash of a clip by itself is stored: the table
+//  holds one hash for the whole message. A message that is one clip
+//  and nothing else is where that would slip, so the clip's own hash
+//  is looked for in both columns.
+Deno.test({
+    name: "prefix — a part's own hash is never what is stored",
+    sanitizeResources: false,
+    fn: async () => {
+        const log = await openLog();
+        const sound = audioPart("one");
+
+        await stamp({
+            messages: [user([sound]), assistant("noted"), user("thanks")],
+        }, { log, receivedAt: DEC_1_AT });
+
+        log.flush();
+
+        const rows = log.db.prepare(
+            "SELECT conversation_key AS k, message_hash AS m " +
+                "FROM message_seen",
+        ).all();
+
+        const stored = rows.flatMap((row) => [row.k, row.m]);
+        const ofThePart = await log.hashPrompt(JSON.stringify(sound));
+
+        assertEquals(rows.length, 2);
+        assertEquals(stored.includes(ofThePart), false);
+
+        log.close();
+    },
+});
+
 //  Any part that is not text counts, whatever its kind: a part Saxby
 //  has no name for must not bring the empty hash back.
 Deno.test({
