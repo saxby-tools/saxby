@@ -428,25 +428,6 @@ export const SaxbyConfigSchema = v.strictObject({
 });
 
 /**
- * The name of the semantic profile whose embedder is this model, or
- * null. An embedder cannot answer a chat request. `config generate`
- * keeps embedders out of the catalog, but nothing stops a catalog
- * edited by hand from listing one, so a client route, which names a
- * model outright, is checked against every profile.
- */
-function findEmbedderProfile(config, modelId) {
-    const profiles = config.semantic?.profiles || {};
-
-    for (const [name, profile] of Object.entries(profiles)) {
-        if (profile.model === modelId) {
-            return name;
-        }
-    }
-
-    return null;
-}
-
-/**
  * Asserts referential integrity across the config object.
  * Ensures all referenced models actually exist in the catalog.
  */
@@ -488,17 +469,6 @@ function validateReferentialIntegrity(config) {
             throw new Error(
                 `client_routes.${signature} '${modelId}' is not in ` +
                     `the catalog`,
-            );
-        }
-
-        const embedderProfile = findEmbedderProfile(config, modelId);
-
-        if (embedderProfile !== null) {
-            throw new Error(
-                `client_routes.${signature} '${modelId}' is the ` +
-                    `embedding model of semantic.profiles.` +
-                    `${embedderProfile}, and an embedder cannot answer ` +
-                    `a chat request`,
             );
         }
     }

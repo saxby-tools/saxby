@@ -314,20 +314,6 @@ Deno.test("config — a signature that could never match is refused", () => {
 //  model the catalog does not hold is refused at load, with both names
 //  in the message, since that is the line to fix.
 
-const EMBEDDER = "embed-model";
-
-function withEmbedder(overrides = {}) {
-    return config({
-        semantic: {
-            active: "embed",
-            profiles: {
-                embed: { model: EMBEDDER, dim: 3, threshold: 0.6 },
-            },
-        },
-        ...overrides,
-    });
-}
-
 Deno.test("config — no client is routed unless one is set", () => {
     const parsed = validateConfig(config());
 
@@ -351,28 +337,23 @@ Deno.test("config — a route to a missing model names both", () => {
     assert(message.includes("is not in the catalog"));
 });
 
-Deno.test("config — a route cannot name an embedder", () => {
-    //  Outside the catalog, where an embedder belongs.
-    const outside = messageFor(withEmbedder({
-        client_routes: { "grammar-check": EMBEDDER },
-    }));
-
-    assert(outside.includes(`client_routes.grammar-check '${EMBEDDER}'`));
-    assert(outside.includes("is not in the catalog"));
-
-    //  Listed in the catalog by hand. Nothing else refuses that, so
-    //  the route is checked against the profiles too.
-    const inside = messageFor(withEmbedder({
-        catalog: {
-            "model-a": { name: "model-a", max_context: 4096 },
-            [EMBEDDER]: { name: EMBEDDER, max_context: 8192 },
+//  The catalog is the only check on a route's model. A profile may
+//  name any model, and `config generate` offers every one for it, so
+//  a profile that names this model does not make the route wrong.
+//  Keeping embedders out of the catalog is a rule nothing here checks.
+Deno.test("config — a route may name a model a profile also names", () => {
+    const parsed = validateConfig(config({
+        semantic: {
+            active: "real",
+            profiles: {
+                real: { model: "embed-model", dim: 3, threshold: 0.6 },
+                stray: { model: "model-a", dim: 3, threshold: 0.6 },
+            },
         },
-        client_routes: { "grammar-check": EMBEDDER },
+        client_routes: { "grammar-check": "model-a" },
     }));
 
-    assert(inside.includes(`client_routes.grammar-check '${EMBEDDER}'`));
-    assert(inside.includes("semantic.profiles.embed"));
-    assert(inside.includes("an embedder cannot answer a chat request"));
+    assertEquals(parsed.client_routes, { "grammar-check": "model-a" });
 });
 
 Deno.test("config — a route's signature must be one a client sends", () => {
