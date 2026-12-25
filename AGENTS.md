@@ -631,33 +631,43 @@ measured wins**: PyTorch's cap is a ratio of the measured
 `iogpu.wired_limit_mb` and the reserve reply carries one ceiling, so
 a lowered one would turn the cap off, and an uncapped PyTorch job is
 the Oct. 27 panic. The probe says whether its ceiling may be lowered,
-so the broker still knows no platform. **A reading that gives no
-ceiling is another matter: `memory.ceiling_gib` stands in for it**,
-as it always has, so a job is refused for its ceiling only when the
-config sets none. The stand-in is held to the last total the probe
-measured, the smaller of the two, so a config above the card counts
-in full only when no reading has worked since saxbyd started. The
-kept total is never a ceiling by itself and is only ever one side of
-a "smaller of": a kept number can outlive the card it was read from,
-and used this way a stale one can lower the ceiling and never raise
-it above what the config alone gives. A reading that could not look,
-because a stuck `nvidia-smi` is in the way, is not filled from the
-config alone: before the one-at-a-time rule a fresh `nvidia-smi` ran
-at every reading and might have measured less, and a review found an
-earlier draft admitting a job the code before it refused, in exactly
-that state.
-A reading that fails is tried once more, then refused at once. Its
-reason says to try again and names `memory.ceiling_gib` for a failure
-that does not pass, such as a driver updated with no reboot; a
-blocked one says when it is read again, and never "try again".
+so the broker still knows no platform. **A reading that looks and
+gives no ceiling is another matter: `memory.ceiling_gib` stands in
+for it**, as it always has, so such a job is refused for its ceiling
+only when the config sets none. The stand-in is held to the last
+total the probe measured, the smaller of the two. The kept total is
+never a ceiling by itself and is only ever one side of a "smaller
+of": a kept number can outlive the card it was read from, and used
+this way a stale one can lower the ceiling and never raise it above
+what the config alone gives. Two cases are left where a config above
+the card counts for more than the card has, both after a look that
+failed: no reading has measured since saxbyd started, or the card was
+changed for a smaller one while saxbyd ran, so that the kept total is
+the old card's. **A reading that could not be made is never
+filled.** While a stuck `nvidia-smi` is in the way the card is not
+looked at, and the ceiling is unknown whatever the config says and
+whatever was measured before. Before the one-at-a-time rule a fresh
+`nvidia-smi` ran at every reading and might have measured less, and
+two reviews each found a draft admitting a job the code before it
+refused: first with nothing measured, then with a total kept from a
+card since swapped. So a reading that measured counts no more than
+it measured, one that looked and failed no more than the config, and
+one that did not look admits nothing.
+A reading that fails is tried once more. When nothing stands in for
+it, the job is refused at once, not waited on. Its reason says to
+try again and names `memory.ceiling_gib` for a failure that does not
+pass, such as a driver updated with no reboot; a blocked one says
+when it is read again, and never "try again".
 `memory.margin_gib` keeps its default of 8, which refuses every job
 on a card of 8 GiB or less. The boot and the refusal name the
 setting. No formula shrinks it, because what else holds memory on a
 card is nothing Saxby can see, and a guessed margin is a number the
-budget would then trust. Four parts of this entry were picked by
+budget would then trust. Five parts of this entry were picked by
 code on Dec. 25, 2026, while the maintainer was away, and are his to
 confirm: macOS left alone, the refusal at once, keeping the config as
-the stand-in for a failed reading, and the kept total that holds it.
+the stand-in for a failed reading, the kept total that holds it, and
+that a blocked reading is never filled, which refuses every job
+while a stuck `nvidia-smi` is there.
 
 **On Linux the RAM cap is for a shared-memory chip only, and nothing
 caps a GPU card.** `saxby reserve` can start a job under
