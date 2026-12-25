@@ -53,19 +53,29 @@
 //  reloads. It is safe to keep because of how it is used. It is never
 //  a ceiling by itself: with no memory.ceiling_gib, an unknown
 //  reading stays unknown, whatever was measured before. It is only
-//  ever one side of a "smaller of", so the result is never above
-//  what the config alone would give, and that is what an unknown
-//  reading always got. A stale total can hold the ceiling lower than
-//  it need be, until the next reading that works, and never higher.
+//  ever one side of a "smaller of", and only for a reading that
+//  LOOKED AND FAILED, so the result is never above what the config
+//  alone would give, and that is what a look that failed always got.
+//  A stale total can hold the ceiling lower than it need be, until
+//  the next reading that measures or a restart, and never higher.
 //
-//  A BLOCKED READING IS NOT FILLED FROM THE CONFIG ALONE. When a
-//  stuck program kept the probe from looking (ceilingBlocked), the
-//  config stands in only when held to a measured total, as above.
-//  With nothing ever measured, the ceiling stays unknown. Until the
-//  NVIDIA probe ran one program at a time, it started a fresh one at
-//  every reading, and that one might have measured a card smaller
-//  than the config's number. Not looking must never admit what
-//  looking would have refused.
+//  A stale total that is too HIGH holds nothing down. After a card is
+//  swapped for a smaller one, a look that fails counts the config,
+//  as it did before any total was kept.
+//
+//  A BLOCKED READING IS NEVER FILLED, kept total or not. When a stuck
+//  program kept the probe from looking (ceilingBlocked), the ceiling
+//  is unknown and nothing is admitted, whatever memory.ceiling_gib
+//  says and whatever was measured before. Until the NVIDIA probe ran
+//  one program at a time, it started a fresh one at every reading,
+//  and that one might have measured a card smaller than the config's
+//  number, or smaller than the card last read: a card swapped with a
+//  stuck program across the swap is such a case. Not looking must
+//  never admit what looking would have refused, and only a look can
+//  say what is there now. So each kind of reading has one bound: one
+//  that measured counts no more than it measured, one that looked
+//  and failed counts no more than the config, and one that did not
+//  look admits nothing.
 //
 //  THREE KINDS OF UNKNOWN. All admit nothing, and all refuse at once.
 //  They differ in what the operator is told, because what gets a job
@@ -140,19 +150,23 @@ function describeBoth(configBytes, measuredBytes) {
 //  is set. `bound` is the last total the same probe measured, or null
 //  when it has measured none, or when the config may not lower its
 //  ceiling. See WHAT THE CONFIG STANDS IN FOR, in the header.
+//
+//  The blocked check comes first, before any kept total is looked
+//  at, and for any probe: a reading that could not be made is never
+//  filled.
 function standIn(reading, configBytes, bound) {
+    if (reading.ceilingBlocked === true) {
+        return {
+            ...unknown(reading),
+            ceilingSource: `${reading.ceilingSource}; ` +
+                `memory.ceiling_gib does not stand in for a reading ` +
+                `that could not be made`,
+        };
+    }
+
     const filled = `memory.ceiling_gib, because ${reading.ceilingSource}`;
 
     if (bound === null) {
-        if (reading.ceilingBlocked === true) {
-            return {
-                ...unknown(reading),
-                ceilingSource: `${reading.ceilingSource}; ` +
-                    `memory.ceiling_gib does not stand in for a ceiling ` +
-                    `that was never measured`,
-            };
-        }
-
         return known(configBytes, filled);
     }
 
@@ -181,8 +195,8 @@ function standIn(reading, configBytes, bound) {
  * @param {{ bytes: number, source: string } | null} [lastMeasured] -
  *     The last ceiling the same probe measured, kept by
  *     createCeilingResolver. Used only to hold memory.ceiling_gib
- *     down when this reading gave none, and only on a probe the
- *     config may lower.
+ *     down when this reading looked and gave none, and only on a
+ *     probe the config may lower. Never used for a blocked reading.
  * @returns {{ ceilingBytes: number | null, ceilingSource: string,
  *     ceilingTransient: boolean, ceilingBlocked: boolean }} The two
  *     marks are true only for an unknown ceiling: the first when a
@@ -244,7 +258,9 @@ export function resolveCeiling(
  * Makes the function a broker resolves its ceiling with, one for the
  * broker's life. It is resolveCeiling plus one thing remembered: the
  * last ceiling the probe measured, which holds memory.ceiling_gib
- * down when a later reading gives none (this file's header).
+ * down when a later reading looks and gives none (this file's
+ * header). It is dropped only by the next reading that measures, or
+ * with the broker at a restart.
  *
  * The kept total is used only for a probe whose ceiling the config
  * may lower (resolveCeiling), so macOS resolves exactly as it did

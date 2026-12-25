@@ -294,13 +294,15 @@ Deno.test("ceiling — the kept total is never a ceiling by itself", () => {
 
 Deno.test("ceiling — a stale kept total can only lower, never raise", () => {
     //  The whole case for keeping a total at all. Before one was
-    //  kept, an unknown reading with memory.ceiling_gib set counted
-    //  the config's number, and one without it stayed unknown. For
-    //  every kind of unknown reading, every config value and every
-    //  kept total, right or stale, the result is never above the
-    //  config's number, and is still unknown wherever the config is
-    //  not set. So the kept total is never a ceiling by itself.
-    const kinds = [FAILED, MISMATCH, BLOCKED, NO_GPU];
+    //  kept, a reading that looked and failed counted the config's
+    //  number when memory.ceiling_gib was set, and stayed unknown
+    //  when it was not. For every such reading, every config value
+    //  and every kept total, right or stale, the result is never
+    //  above the config's number, and is still unknown wherever the
+    //  config is not set. So the kept total is never a ceiling by
+    //  itself. A blocked reading is not in this list: it never got
+    //  the config's number, and two tests below are about it.
+    const kinds = [FAILED, MISMATCH, NO_GPU];
     const configs = [undefined, 0.5, 3, 4, 4.1, 24, 1024];
 
     const kept = [0.25, 1, 4, 8, 96, 4096].map((gib) => ({
@@ -346,21 +348,51 @@ Deno.test("ceiling — a blocked reading is not filled from the config", () => {
     assertEquals(resolveCeiling(BLOCKED, { ceiling_gib: 24 }, LOWERS, null), {
         ceilingBytes: null,
         ceilingSource: `${BLOCKED.ceilingSource}; memory.ceiling_gib does ` +
-            "not stand in for a ceiling that was never measured",
+            "not stand in for a reading that could not be made",
         ceilingTransient: false,
         ceilingBlocked: true,
     });
 });
 
-Deno.test("ceiling — a blocked reading is held to the last total", () => {
-    const high = resolveCeiling(BLOCKED, { ceiling_gib: 24 }, LOWERS, LAST_4);
-    const low = resolveCeiling(BLOCKED, { ceiling_gib: 3 }, LOWERS, LAST_4);
+Deno.test("ceiling — a blocked reading is unknown, kept total or not", () => {
+    //  An unknown is never free memory. For every config value and
+    //  every kept total, a reading that could not be made counts
+    //  nothing: not the config, not the smaller of the two. The total
+    //  in hand may be another card's.
+    const configs = [undefined, 0.5, 3, 4, 4.1, 24, 1024];
 
-    assertEquals(high.ceilingBytes, gibToBytes(4));
-    assertStringIncludes(high.ceilingSource, "as last read, 4.0 GiB");
-    assertEquals(high.ceilingBlocked, false);
-    assertEquals(low.ceilingBytes, gibToBytes(3));
-    assertStringIncludes(low.ceilingSource, "memory.ceiling_gib, because");
+    const kept = [null, 0.25, 1, 4, 8, 24, 96, 4096].map((gib) => {
+        if (gib === null) {
+            return null;
+        }
+
+        return { bytes: gibToBytes(gib), source: "nvidia-smi memory.total" };
+    });
+
+    for (const gib of configs) {
+        for (const last of kept) {
+            const memory = gib === undefined ? {} : { ceiling_gib: gib };
+            const got = resolveCeiling(BLOCKED, memory, LOWERS, last);
+            const where = `ceiling_gib ${gib}, kept ${last?.bytes}`;
+
+            assertEquals(got.ceilingBytes, null, where);
+            assertEquals(got.ceilingBlocked, true, where);
+        }
+    }
+});
+
+Deno.test("ceiling — a blocked reading is unknown for any probe", () => {
+    //  Only the NVIDIA probe sets the mark today. The rule does not
+    //  wait to be told which probe it is.
+    const got = resolveCeiling(
+        BLOCKED,
+        { ceiling_gib: 24 },
+        MEASURED_WINS,
+        LAST_4,
+    );
+
+    assertEquals(got.ceilingBytes, null);
+    assertEquals(got.ceilingBlocked, true);
 });
 
 Deno.test("ceiling — on macOS a kept total changes nothing", () => {
@@ -398,10 +430,15 @@ Deno.test("ceiling — a resolver holds the config to what it measured", () => {
     //  A reading works, and the card's own total counts.
     assertEquals(resolve(CARD).ceilingBytes, gibToBytes(4));
 
-    //  From then on a failed reading is held to that total.
+    //  From then on a reading that looks and fails is held to it.
     assertEquals(resolve(FAILED).ceilingBytes, gibToBytes(4));
     assertEquals(resolve(MISMATCH).ceilingBytes, gibToBytes(4));
-    assertEquals(resolve(BLOCKED).ceilingBytes, gibToBytes(4));
+
+    //  One that could not look counts nothing, total in hand or not.
+    assertEquals(resolve(BLOCKED).ceilingBytes, null);
+
+    //  And the total is still there for the next one that looks.
+    assertEquals(resolve(FAILED).ceilingBytes, gibToBytes(4));
 });
 
 Deno.test("ceiling — a resolver keeps the latest total, not the first", () => {

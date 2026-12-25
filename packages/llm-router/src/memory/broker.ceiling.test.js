@@ -432,8 +432,8 @@ Deno.test("broker — a stuck nvidia-smi keeps the config out", async () => {
         );
         assertStringIncludes(
             got.reason,
-            "memory.ceiling_gib does not stand in for a ceiling that was " +
-                "never measured",
+            "memory.ceiling_gib does not stand in for a reading that " +
+                "could not be made",
         );
         assertEquals(got.reason.includes("try again"), false);
 
@@ -449,7 +449,7 @@ Deno.test("broker — a stuck nvidia-smi keeps the config out", async () => {
     assertEquals(runs.length, 4);
 });
 
-Deno.test("broker — stuck after a good reading, its total holds", async () => {
+Deno.test("broker — stuck after a good reading, nothing gets in", async () => {
     const { broker, later } = harness({
         probe: nvidiaProbe([ANSWERED, GOT_STUCK, NOT_STARTED]),
         memory: TOO_HIGH,
@@ -463,14 +463,17 @@ Deno.test("broker — stuck after a good reading, its total holds", async () => 
     for (const round of [1, 2]) {
         later();
 
-        const got = await reserve(broker, 8);
+        //  Not the config's 24, and not the 4 read a moment ago: the
+        //  card was not looked at, so nothing says what is there now.
+        const big = await reserve(broker, 8);
+        const small = await reserve(broker, 3);
 
-        assertEquals(got.admitted, false, `round ${round}`);
-        assertEquals(got.budget.ceilingBytes, gibToBytes(4), `round ${round}`);
-        assertStringIncludes(got.reason, "leaves 3.5 GiB");
+        assertEquals(big.admitted, false, `round ${round}`);
+        assertEquals(big.budget.ceilingBytes, null, `round ${round}`);
+        assertEquals(small.admitted, false, `round ${round}`);
         assertStringIncludes(
-            got.budget.ceilingSource,
-            "nvidia-smi memory.total as last read, 4.0 GiB, because",
+            small.reason,
+            "cannot be read until a stuck program is gone or saxbyd restarts",
         );
     }
 });
