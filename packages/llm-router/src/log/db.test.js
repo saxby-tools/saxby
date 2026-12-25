@@ -224,6 +224,7 @@ async function recordSized(log, sized) {
         userAgent: null,
     };
     entry.decision.tier = sized.tier ?? 2;
+    entry.decision.route = sized.route ?? entry.decision.route;
     entry.intent.metrics.estimatedTokens = sized.est;
 
     const logId = log.record(entry);
@@ -453,6 +454,58 @@ Deno.test({
 
             //  Nothing was estimated, which is not an estimate of 0.
             { client_id: "direct", requests: 1, avg_est_tokens: null },
+        ]);
+
+        log.close();
+    },
+});
+
+//  A body Saxby could not read has a row with tier 'refused' and
+//  nothing measured. A refusal for size or for a missing capability
+//  has the same tier and a real estimate. Only the first stays out of
+//  the average, and it is told apart by its route.
+Deno.test({
+    name: "log — the client mix leaves out a body nobody could read",
+    sanitizeResources: false,
+    fn: async () => {
+        const log = await openLog();
+        const unread = { tier: "refused", est: 0 };
+
+        await recordSized(log, { client: "agent", est: 100 });
+        await recordSized(log, { client: "agent", est: 300 });
+
+        await recordSized(log, {
+            ...unread,
+            client: "agent",
+            route: "invalid:messages",
+        });
+
+        await recordSized(log, {
+            ...unread,
+            client: "agent",
+            route: "invalid:json",
+        });
+
+        //  Too large for every model: refused, and estimated.
+        await recordSized(log, {
+            client: "agent",
+            tier: "refused",
+            route: "unmet:context",
+            est: 800,
+        });
+
+        //  A client that only ever sends bodies nobody can read.
+        await recordSized(log, {
+            ...unread,
+            client: "broken",
+            route: "invalid:body",
+        });
+
+        log.flush();
+
+        assertEquals(log.db.prepare(SELECT_MIX).all(), [
+            { client_id: "agent", requests: 5, avg_est_tokens: 400 },
+            { client_id: "broken", requests: 1, avg_est_tokens: null },
         ]);
 
         log.close();
