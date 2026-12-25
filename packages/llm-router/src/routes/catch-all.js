@@ -31,6 +31,13 @@
 //  that is not JSON, or names no model, is forwarded as it came with
 //  no hold: the broker cannot judge a load it cannot name, and the
 //  backend will say what is wrong with the request.
+//
+//  No body is rewritten here, on any path. What the chat route adds
+//  to a request, a client's defaults, a system_prefix and the time
+//  note, is not added, and audio is not moved ahead of text
+//  (pipeline/audio-first.js). A path is matched exactly, so
+//  /v1/chat/completions/ with a slash on the end is not the chat
+//  route: it comes through here as it was sent.
 
 import { USER_HEADER_PREFIX } from "@saxby/core";
 import { observeResponse } from "../observability/stream.js";

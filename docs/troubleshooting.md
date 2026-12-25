@@ -217,6 +217,20 @@ events, a network share among them. Restart after an edit there.
 
 ## Requests fail
 
+### 400, invalid_body
+
+```
+'messages[2].content' must be a string or an array of parts.
+```
+
+The request's body is not one Saxby can read, and the message names
+the field at fault. The numbers are positions, counted from 0: this
+one is the third message. Nothing was sent to the backend. The fix is
+in the client that built the request. `Body must be valid JSON.` and
+`Body must be a JSON object.` are the same refusal for a body that is
+wrong as a whole. See
+[A body Saxby cannot read](routing.md#a-body-saxby-cannot-read).
+
 ### 400, unmet_requirement
 
 ```
@@ -522,6 +536,13 @@ Saxby.
 When the first line says `decision_log outcome`, the request's row
 was stored and only its ending was refused. That row reads as a
 request that never finished, and the line has no request id.
+
+When it says `decision_log additions`, the row was stored and the
+write that says what Saxby added to the request's body was refused:
+a `system_prefix`, a client's defaults, the time note and the count
+of messages whose audio was moved. That row reads as if nothing was
+added, though the request was sent. This line has no request id
+either.
 
 If the file itself stops taking writes partway through that pass, the
 last line is this one instead:

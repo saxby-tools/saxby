@@ -3,10 +3,13 @@
 //  =====================================================================
 //  Puts the note on every user message the model will receive, and the
 //  explainer in the system prompt. The chat route runs it after the
-//  /command strip and the catalog's system_prefix, in both the routed
-//  and the bypass branches, so the note sits on exactly what goes
-//  upstream. Never on a request that is not chat: explain never sees
-//  it.
+//  /command strip and the catalog's system_prefix, in one step that
+//  routed, bypass and raw requests all take, so the note sits on
+//  exactly what goes upstream. Only on a request that is going to be
+//  sent: one refused by routing or by the memory gate is never
+//  stamped, and leaves no first-seen time behind. Never on a request
+//  that is not chat: explain sizes the note for its estimate
+//  (pipeline/added-weight.js) and adds none.
 //
 //  Saxby holds nothing between requests and sees the whole message
 //  list on each one, so the time it can put on an earlier message is

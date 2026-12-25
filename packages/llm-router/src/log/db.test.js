@@ -49,7 +49,6 @@ function entryFor(log, prompt) {
         prompt,
         promptHash,
         semantic: null,
-        systemPrefix: null,
     }));
 }
 
@@ -225,6 +224,7 @@ async function recordSized(log, sized) {
         userAgent: null,
     };
     entry.decision.tier = sized.tier ?? 2;
+    entry.decision.route = sized.route ?? entry.decision.route;
     entry.intent.metrics.estimatedTokens = sized.est;
 
     const logId = log.record(entry);
@@ -460,6 +460,58 @@ Deno.test({
     },
 });
 
+//  A body Saxby could not read has a row with tier 'refused' and
+//  nothing measured. A refusal for size or for a missing capability
+//  has the same tier and a real estimate. Only the first stays out of
+//  the average, and it is told apart by its route.
+Deno.test({
+    name: "log — the client mix leaves out a body nobody could read",
+    sanitizeResources: false,
+    fn: async () => {
+        const log = await openLog();
+        const unread = { tier: "refused", est: 0 };
+
+        await recordSized(log, { client: "agent", est: 100 });
+        await recordSized(log, { client: "agent", est: 300 });
+
+        await recordSized(log, {
+            ...unread,
+            client: "agent",
+            route: "invalid:messages",
+        });
+
+        await recordSized(log, {
+            ...unread,
+            client: "agent",
+            route: "invalid:json",
+        });
+
+        //  Too large for every model: refused, and estimated.
+        await recordSized(log, {
+            client: "agent",
+            tier: "refused",
+            route: "unmet:context",
+            est: 800,
+        });
+
+        //  A client that only ever sends bodies nobody can read.
+        await recordSized(log, {
+            ...unread,
+            client: "broken",
+            route: "invalid:body",
+        });
+
+        log.flush();
+
+        assertEquals(log.db.prepare(SELECT_MIX).all(), [
+            { client_id: "agent", requests: 5, avg_est_tokens: 400 },
+            { client_id: "broken", requests: 1, avg_est_tokens: null },
+        ]);
+
+        log.close();
+    },
+});
+
 //  =====================================================================
 //  Privacy
 //  =====================================================================
@@ -644,13 +696,15 @@ Deno.test({
     sanitizeResources: false,
     fn: async () => {
         const log = await openLog();
-        const added = await entryFor(log, "hello");
-        const plain = await entryFor(log, "hello");
+        const added = log.record(await entryFor(log, "hello"));
 
-        added.clientDefaults = { reasoning_effort: "none" };
+        log.record(await entryFor(log, "hello"));
 
-        log.record(added);
-        log.record(plain);
+        log.sent(added, {
+            ...NOTHING_ADDED,
+            clientDefaults: { reasoning_effort: "none" },
+        });
+
         log.flush();
 
         const rows = log.db.prepare(
@@ -806,9 +860,10 @@ Deno.test({
 //  Audio first
 //  =====================================================================
 //  The chat route hands over how many messages had their audio moved
-//  ahead of the rest (pipeline/audio-first.js). The row keeps that
-//  number and nothing from a message. A row written with nothing
-//  moved says 0; only a row older than the column says nothing.
+//  ahead of the rest (pipeline/audio-first.js), once the body is
+//  sent. The row keeps that number and nothing from a message. A row
+//  with nothing moved says 0, and so does a row that was never sent;
+//  only a row older than the column says nothing.
 
 const SELECT_AUDIO = "SELECT audio_moved AS m FROM decision_log ORDER BY id";
 
@@ -817,16 +872,14 @@ Deno.test({
     sanitizeResources: false,
     fn: async () => {
         const log = await openLog();
-        const moved = await entryFor(log, "hello");
-        const asSent = await entryFor(log, "hello");
-        const unsaid = await entryFor(log, "hello");
+        const moved = log.record(await entryFor(log, "hello"));
+        const asItCame = log.record(await entryFor(log, "hello"));
 
-        moved.audioMoved = 2;
-        asSent.audioMoved = 0;
+        //  Never sent.
+        log.record(await entryFor(log, "hello"));
 
-        log.record(moved);
-        log.record(asSent);
-        log.record(unsaid);
+        log.sent(moved, { ...NOTHING_ADDED, audioMoved: 2 });
+        log.sent(asItCame, NOTHING_ADDED);
         log.flush();
 
         assertEquals(log.db.prepare(SELECT_AUDIO).all(), [
@@ -860,6 +913,139 @@ Deno.test({
 
         log.close();
         await Deno.remove(dir, { recursive: true });
+    },
+});
+
+//  =====================================================================
+//  What Saxby added, written when the body is sent
+//  =====================================================================
+//  A row is inserted when the decision is made, before the memory
+//  gate, and the body is rewritten only once the request is going
+//  upstream. sent() carries what was added to the row then. A row it
+//  is never called for, a request refused or one that died waiting,
+//  goes on saying nothing was added.
+
+const SELECT_ADDED = "SELECT system_prefix AS s, client_defaults AS d, " +
+    "message_prefix AS p, message_prefix_gap_hours AS g, " +
+    "audio_moved AS m, outcome AS o FROM decision_log ORDER BY id";
+
+const ADDED = {
+    systemPrefix: "Be brief.",
+    clientDefaults: { reasoning_effort: "none" },
+    messagePrefix: { gapHours: 27.5 },
+    audioMoved: 2,
+};
+
+const NOTHING_ADDED = {
+    systemPrefix: null,
+    clientDefaults: null,
+    messagePrefix: null,
+    audioMoved: 0,
+};
+
+Deno.test({
+    name: "log — what Saxby added lands on the row when the body is sent",
+    sanitizeResources: false,
+    fn: async () => {
+        const log = await openLog();
+
+        const rewritten = log.record(await entryFor(log, "hello"));
+        const asItCame = log.record(await entryFor(log, "hello"));
+        const refused = log.record(await entryFor(log, "hello"));
+
+        //  Never sent, and never closed: a request that died waiting.
+        log.record(await entryFor(log, "hello"));
+
+        log.sent(rewritten, ADDED);
+        log.sent(asItCame, NOTHING_ADDED);
+
+        log.complete(rewritten, { outcome: "completed" });
+        log.complete(asItCame, { outcome: "completed" });
+        log.complete(refused, { outcome: "memory_refused" });
+        log.flush();
+
+        const nothing = { s: null, d: null, p: 0, g: null, m: 0 };
+
+        assertEquals(log.db.prepare(SELECT_ADDED).all(), [
+            {
+                s: "Be brief.",
+                d: '{"reasoning_effort":"none"}',
+                p: 1,
+                g: 27.5,
+                m: 2,
+                o: "completed",
+            },
+            { ...nothing, o: "completed" },
+            { ...nothing, o: "memory_refused" },
+            { ...nothing, o: null },
+        ]);
+
+        assertEquals(log.stats().dropped, 0);
+
+        log.close();
+    },
+});
+
+//  Whether the note was on and the gap it named are two columns, and
+//  a note with no sentence about time away has no gap.
+Deno.test({
+    name: "log — a time note with no gap is on, with nothing beside it",
+    sanitizeResources: false,
+    fn: async () => {
+        const log = await openLog();
+        const logId = log.record(await entryFor(log, "hello"));
+
+        log.sent(logId, {
+            ...NOTHING_ADDED,
+            messagePrefix: { gapHours: null },
+        });
+        log.flush();
+
+        const [row] = log.db.prepare(SELECT_ADDED).all();
+
+        assertEquals(row.p, 1);
+        assertEquals(row.g, null);
+
+        log.close();
+    },
+});
+
+//  The insert is the row of a request whose body nobody has touched
+//  yet, so it must not be able to say otherwise. Through v0.9.10 the
+//  additions rode in on the entry, and a refused request's row said
+//  its audio had been moved.
+Deno.test({
+    name: "log — a row's first write never says anything was added",
+    sanitizeResources: false,
+    fn: async () => {
+        const log = await openLog();
+        const entry = await entryFor(log, "hello");
+
+        log.record({ ...entry, ...ADDED });
+        log.flush();
+
+        assertEquals(log.db.prepare(SELECT_ADDED).all(), [
+            { s: null, d: null, p: 0, g: null, m: 0, o: null },
+        ]);
+
+        log.close();
+    },
+});
+
+//  With no decision log the route has no id to pass, and a write for
+//  no row must queue nothing.
+Deno.test({
+    name: "log — sent for no row writes nothing",
+    sanitizeResources: false,
+    fn: async () => {
+        const log = await openLog();
+
+        log.sent(undefined, ADDED);
+        log.sent(null, ADDED);
+
+        assertEquals(log.stats().pending, 0);
+
+        log.close();
     },
 });
 
@@ -976,17 +1162,21 @@ Deno.test({
     sanitizeResources: false,
     fn: async () => {
         const log = await openLog();
-        const resumed = await entryFor(log, "hello");
-        const fresh = await entryFor(log, "hello");
-        const off = await entryFor(log, "hello");
+        const resumed = log.record(await entryFor(log, "hello"));
+        const fresh = log.record(await entryFor(log, "hello"));
+        const off = log.record(await entryFor(log, "hello"));
 
-        resumed.messagePrefix = { gapHours: 27.5 };
-        fresh.messagePrefix = { gapHours: null };
-        off.messagePrefix = null;
+        log.sent(resumed, {
+            ...NOTHING_ADDED,
+            messagePrefix: { gapHours: 27.5 },
+        });
 
-        log.record(resumed);
-        log.record(fresh);
-        log.record(off);
+        log.sent(fresh, {
+            ...NOTHING_ADDED,
+            messagePrefix: { gapHours: null },
+        });
+
+        log.sent(off, NOTHING_ADDED);
         log.flush();
 
         const rows = log.db.prepare(

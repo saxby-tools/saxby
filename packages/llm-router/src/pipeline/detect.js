@@ -134,10 +134,16 @@ const RE_LANG_NAME = /^[a-z0-9_+#-]{1,20}$/;
 const LANGS_MAX = 10;
 
 //  Rough chars-per-token. Code is denser than prose (symbols, short
-//  identifiers), so it gets its own divisor. Deliberately pessimistic:
-//  over-estimating tokens falls back a model early, which is the safe
-//  direction to be wrong. Exported so extract.js weighs prior turns
-//  and tool JSON with the same two numbers, not a third.
+//  identifiers), so it gets its own divisor. The two numbers are a
+//  best fit, not a margin. Measured in Nov. 2026 on one agent's
+//  requests, a least-squares fit of the backend's own counts gave
+//  3.98 characters a token for text and 2.96 for JSON (#46). So an
+//  estimate is centred on the real count, not padded above it: that
+//  agent's estimates averaged 0.99 of the count, and 48 of its 149
+//  rows ran under. Whatever the estimate does not read, listed in
+//  docs/routing.md under "Fitting the context window", can only make
+//  it run under. Exported so extract.js weighs prior turns and tool
+//  JSON with the same two numbers, not a third.
 
 /** Characters per token assumed for prose. */
 export const CHARS_PER_TOKEN_PROSE = 4;

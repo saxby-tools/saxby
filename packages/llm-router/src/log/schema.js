@@ -15,7 +15,10 @@
 //       made and UPDATEd when the response finishes. A row with a
 //       NULL completed_at is a request that never finished — that is
 //       real signal (the 195s abandoned background tasks), not a gap
-//       to hide.
+//       to hide. One more UPDATE comes between the two, when the
+//       request's body goes upstream: what Saxby added to it. Until
+//       then the row says nothing was added, so a request that is
+//       refused, or that stops while it waits, never says otherwise.
 //
 //    3. Store narrowly. Derived counts, booleans and JSON summaries.
 //       Never an AST, never a full message array.
@@ -333,13 +336,15 @@ export const MIGRATIONS = [
     //  NULL is a row from before this column, when nothing was moved
     //  and a clip behind its text went upstream that way.
     //
-    //  The count describes the body Saxby built, and outcome says
-    //  whether that body was sent: the move runs before routing can
-    //  refuse and before the memory gate, so a refused row carries a
-    //  count too. Nor does it count only what the client put out of
-    //  order. With the time note on, a message that is audio alone
-    //  counts, because its note is a text part and the clip is moved
-    //  ahead of it.
+    //  The count describes a body that went upstream. The insert
+    //  writes 0, and the count is set when the body is sent (db.js,
+    //  sent), so the row of a request refused by routing or by the
+    //  memory gate reads 0. A build from before that change wrote the
+    //  count into the insert, after a move that ran ahead of both, so
+    //  its refused rows can hold one. Nor does the count cover only
+    //  what the client put out of order. With the time note on, a
+    //  message that is audio alone counts, because its note is a
+    //  text part and the clip is moved ahead of it.
     `
     ALTER TABLE decision_log ADD COLUMN audio_moved INTEGER;
     `,
@@ -404,6 +409,11 @@ export const VIEWS = `
     --  est_tokens is 0, and averaging those in read a client's prompts
     --  as smaller the more of its requests named a model. NULL means
     --  none of the client's rows was estimated, which is not 0.
+    --
+    --  A body Saxby could not read is the third kind of row that was
+    --  never estimated (routes/v1/chat.js). Its tier is 'refused',
+    --  like a refusal that was estimated, so it is told apart by its
+    --  route, which starts 'invalid:'.
     DROP VIEW IF EXISTS v_client_mix;
     CREATE VIEW v_client_mix AS
     SELECT
@@ -411,7 +421,11 @@ export const VIEWS = `
         client_signature,
         COUNT(*)                AS requests,
         ROUND(AVG(
-            CASE WHEN tier NOT IN ('bypass', 'raw') THEN est_tokens END
+            CASE
+                WHEN tier IN ('bypass', 'raw') THEN NULL
+                WHEN route LIKE 'invalid:%'   THEN NULL
+                ELSE est_tokens
+            END
         ))                      AS avg_est_tokens,
         SUM(CASE WHEN tier = 'fallback' THEN 1 ELSE 0 END) AS fell_back
     FROM decision_log

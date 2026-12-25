@@ -47,7 +47,11 @@ export function registerModelsRoutes(app) {
 
         const modelId = requested.target;
 
-        if (!config.catalog[modelId]) {
+        //  An own key only. The name comes from the URL, and a plain
+        //  read of `catalog[name]` answers for `constructor` and
+        //  `toString` too, from Object.prototype: each was a 200 for
+        //  a model that is not there.
+        if (!Object.hasOwn(config.catalog, modelId)) {
             return c.json({
                 error: { message: `Model '${modelId}' not found` },
             }, 404);

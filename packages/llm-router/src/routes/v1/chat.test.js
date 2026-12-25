@@ -1,6 +1,9 @@
 import { assertEquals, assertMatch, assertStringIncludes } from "@std/assert";
 import { Hono } from "@hono/hono";
 import { registerChatRoutes } from "./chat.js";
+import { openDecisionLog } from "../../log/db.js";
+import { CHARS_PER_TOKEN_PROSE } from "../../pipeline/detect.js";
+import { EXPLAINER } from "../../prefix/note.js";
 
 //  =====================================================================
 //  The memory gate in the chat route
@@ -199,18 +202,47 @@ const DEFAULTS_CONFIG = {
     client_defaults: { leantype: { reasoning_effort: "none" } },
 };
 
-function fakeLog() {
+//  What a row says of a request nothing was added to, and what every
+//  row says when it is first written.
+const NOTHING_ADDED = {
+    systemPrefix: null,
+    clientDefaults: null,
+    messagePrefix: null,
+    audioMoved: 0,
+};
+
+//  A stand-in for the decision log that keeps a row the way the real
+//  writer does (log/db.js): record() writes it with nothing added,
+//  sent() fills in what was, and complete() closes it. `entries` are
+//  the rows as they stand, `sentTo` the rows sent() was called for.
+function recordingLog() {
     const entries = [];
+    const completed = [];
+    const sentTo = [];
 
     const log = {
         record: (entry) => {
-            entries.push(entry);
+            entries.push({ ...entry, ...NOTHING_ADDED });
 
-            return "log-1";
+            return `log-${entries.length}`;
         },
-        complete: () => {},
+        sent: (logId, added) => {
+            const row = entries[Number(logId.slice("log-".length)) - 1];
+
+            Object.assign(row, added);
+            sentTo.push(logId);
+        },
+        complete: (logId, result) => {
+            completed.push({ logId, outcome: result.outcome });
+        },
         hashPrompt: () => Promise.resolve("hash"),
     };
+
+    return { log, entries, completed, sentTo };
+}
+
+function fakeLog() {
+    const { log, entries } = recordingLog();
 
     return { log, entries };
 }
@@ -354,28 +386,12 @@ function routesConfig(routedModel) {
     };
 }
 
-function recordingLog() {
-    const entries = [];
-    const completed = [];
-
-    const log = {
-        record: (entry) => {
-            entries.push(entry);
-
-            return `log-${entries.length}`;
-        },
-        complete: (logId, result) => {
-            completed.push({ logId, outcome: result.outcome });
-        },
-        hashPrompt: () => Promise.resolve("hash"),
-    };
-
-    return { log, entries, completed };
+function quietBroker() {
+    return fakeBroker({ hasJobs: false }).broker;
 }
 
-function appWithRoutes(config, log) {
+function appWithRoutes(config, log, broker = quietBroker()) {
     const server = new Hono();
-    const { broker } = fakeBroker({ hasJobs: false });
 
     server.use("*", async (c, next) => {
         c.set("config", config);
@@ -1238,38 +1254,530 @@ Deno.test("audio — nothing moved is logged as none", async () => {
     }
 });
 
-//  The move runs before routing can refuse and before the memory gate,
-//  as the time note does, so the row of a request that never left
-//  Saxby still carries a count. Kept on purpose, and pinned here so it
-//  stays a choice: the count describes the body Saxby built, and the
-//  row's outcome says whether that body was sent.
+//  =====================================================================
+//  A request that is never sent
+//  =====================================================================
+//  A request Saxby stops, at routing or at the memory gate, is never
+//  rewritten: nothing is added to a body that goes nowhere, so its row
+//  says nothing was added. Through v0.9.10 the body was rewritten and
+//  the row written before either could stop it, and a refused row
+//  carried an audio count, a time note and a system_prefix.
+//
+//  The fixture turns on everything Saxby can add, and the request is
+//  one every rewrite would touch: its client has a default, its model
+//  a system_prefix, the time note is on, and its clip is behind its
+//  text.
+
+const EVERYTHING_ADDED = {
+    systemPrefix: "Be brief.",
+    clientDefaults: { reasoning_effort: "none" },
+    messagePrefix: { gapHours: null },
+    audioMoved: 1,
+};
 
 const TEXT_THEN_CLIP = [{
     role: "user",
     content: [words("transcribe this"), CLIP_A],
 }];
 
-async function stoppedAtSaxby(config, broker, body) {
+function everyAdditionConfig(capabilities) {
+    return {
+        ...PERSONA_CONFIG,
+        catalog: {
+            "voxtral:32k": {
+                name: "voxtral:32k",
+                max_context: 32768,
+                capabilities,
+                system_prefix: "Be brief.",
+            },
+        },
+        client_defaults: { curl: { reasoning_effort: "none" } },
+        message_prefix: { enabled: true, timezone: "UTC", gap_sentence: true },
+    };
+}
+
+const CAN_HEAR = everyAdditionConfig(["TAG_AUDIO"]);
+
+//  No model in this catalog claims TAG_AUDIO, so routing refuses.
+const CANNOT_HEAR = everyAdditionConfig([]);
+
+function added(entry) {
+    return {
+        systemPrefix: entry.systemPrefix,
+        clientDefaults: entry.clientDefaults,
+        messagePrefix: entry.messagePrefix,
+        audioMoved: entry.audioMoved,
+    };
+}
+
+//  A log that also keeps the time note's memory, so a test can see
+//  whether a first-seen time was written.
+function rememberingLog() {
+    const { log, entries, completed, sentTo } = recordingLog();
+    const remembered = [];
+
+    log.findFirstSeen = () => new Map();
+    log.rememberFirstSeen = (_key, hashes) => remembered.push(...hashes);
+
+    return { log, entries, completed, sentTo, remembered };
+}
+
+async function askWithGate(config, verdict, model) {
     const upstream = stubUpstream();
-    const { log, entries } = fakeLog();
-    const server = new Hono();
+    const { log, entries, completed, sentTo, remembered } = rememberingLog();
 
-    server.use("*", async (c, next) => {
-        c.set("config", config);
-        c.set("log", log);
-        c.set("semantic", null);
-        c.set("broker", broker);
-        await next();
-    });
-
-    registerChatRoutes(server);
+    const { broker, calls } = fakeBroker(verdict);
 
     try {
         const res = await quietly(() =>
-            server.request("/v1/chat/completions", {
+            appWithRoutes(config, log, broker)
+                .request("/v1/chat/completions", {
+                    method: "POST",
+                    headers: {
+                        "Content-Type": "application/json",
+                        "User-Agent": "curl/8.7.1",
+                    },
+                    body: JSON.stringify({ model, messages: TEXT_THEN_CLIP }),
+                })
+        );
+
+        await res.text();
+
+        return {
+            status: res.status,
+            sent: upstream.requests.map((request) => request.body),
+            entries,
+            completed,
+            sentTo,
+            remembered,
+            calls,
+        };
+    } finally {
+        upstream.restore();
+    }
+}
+
+function assertNeverRewritten(got, outcome, label) {
+    assertEquals(got.sent, [], label);
+    assertEquals(got.entries.length, 1, label);
+    assertEquals(added(got.entries[0]), NOTHING_ADDED, label);
+    assertEquals(got.sentTo, [], label);
+    assertEquals(got.completed, [{ logId: "log-1", outcome }], label);
+
+    //  Not only the row: the work was not done. No first-seen time is
+    //  kept for a message no model received.
+    assertEquals(got.remembered, [], label);
+}
+
+Deno.test("unsent — a request that is sent records all it added", async () => {
+    for (const model of EVERY_MODE) {
+        for (const hasJobs of [false, true]) {
+            const got = await askWithGate(CAN_HEAR, { hasJobs }, model);
+            const label = `${model}, job held: ${hasJobs}`;
+
+            assertEquals(got.status, 200, label);
+            assertEquals(got.sent.length, 1, label);
+            assertEquals(got.entries.length, 1, label);
+            assertEquals(added(got.entries[0]), EVERYTHING_ADDED, label);
+            assertEquals(got.sentTo, ["log-1"], label);
+            assertEquals(got.remembered.length, 1, label);
+        }
+    }
+});
+
+Deno.test("unsent — a request routing refuses adds nothing", async () => {
+    const got = await askWithGate(CANNOT_HEAR, { hasJobs: false }, "saxby");
+
+    assertEquals(got.status, 400);
+    assertEquals(got.entries[0].decision.tier, "refused");
+    assertNeverRewritten(got, "refused", "routing");
+
+    //  The gate is never reached, so the broker hears of no load.
+    assertEquals(got.calls.gate, []);
+    assertEquals(got.calls.tracked, []);
+});
+
+Deno.test("unsent — a request memory refuses adds nothing", async () => {
+    const verdict = {
+        hasJobs: true,
+        verdict: {
+            admitted: false,
+            code: "memory_unavailable",
+            reason: "'voxtral:32k' needs 10.0 GiB; 2.0 GiB free",
+        },
+    };
+
+    for (const model of EVERY_MODE) {
+        const got = await askWithGate(CAN_HEAR, verdict, model);
+
+        assertEquals(got.status, 503, model);
+        assertEquals(got.calls.gate.length, 1, model);
+        assertNeverRewritten(got, "memory_refused", model);
+
+        //  The routing half of the row is whole: memory stopped the
+        //  request, not routing.
+        assertEquals(got.entries[0].decision.model, "voxtral:32k", model);
+    }
+});
+
+Deno.test("unsent — a client that left at the gate adds nothing", async () => {
+    const verdict = {
+        hasJobs: true,
+        verdict: { admitted: false, code: "abandoned" },
+    };
+
+    for (const model of EVERY_MODE) {
+        const got = await askWithGate(CAN_HEAR, verdict, model);
+
+        assertEquals(got.status, 499, model);
+        assertNeverRewritten(got, "aborted", model);
+    }
+});
+
+//  The row and the memory_events rows of one request are joined on
+//  its request id, so the row written after the gate must carry the
+//  id the gate was asked under.
+Deno.test("unsent — the row keeps the id the gate was asked with", async () => {
+    const refused = {
+        hasJobs: true,
+        verdict: { admitted: false, code: "memory_unavailable", reason: "x" },
+    };
+
+    for (const verdict of [{ hasJobs: true }, refused]) {
+        const got = await askWithGate(CAN_HEAR, verdict, "saxby");
+
+        assertEquals(got.calls.gate.length, 1);
+        assertEquals(got.entries[0].requestId, got.calls.gate[0].requestId);
+    }
+});
+
+//  A load can wait at the gate for minutes. The row is written at
+//  the decision, before the wait, so a request that is still waiting
+//  when saxbyd stops has left one. It says nothing was added, which
+//  is true: the body is not rewritten until the gate lets it through.
+//
+//  The gate here answers only when the test tells it to.
+function heldGate() {
+    let reach;
+    let answer;
+
+    const reached = new Promise((resolve) => {
+        reach = resolve;
+    });
+
+    const verdict = new Promise((resolve) => {
+        answer = resolve;
+    });
+
+    const broker = {
+        hasJobs: () => true,
+        gateLoad: () => {
+            reach();
+
+            return verdict;
+        },
+        trackLoad: () => ({ release: () => {} }),
+    };
+
+    return { broker, reached, answer };
+}
+
+Deno.test("unsent — a request waiting at the gate has its row", async () => {
+    const refusal = {
+        admitted: false,
+        code: "memory_unavailable",
+        reason: "'voxtral:32k' needs 10.0 GiB; 2.0 GiB free",
+    };
+
+    const admission = { admitted: true, hold: { release: () => {} } };
+
+    const cases = [
+        [refusal, 503, "memory_refused", NOTHING_ADDED, []],
+        [admission, 200, "completed", EVERYTHING_ADDED, ["log-1"]],
+    ];
+
+    for (const [verdict, status, outcome, row, told] of cases) {
+        const upstream = stubUpstream();
+        const { log, entries, completed, sentTo, remembered } =
+            rememberingLog();
+
+        const { broker, reached, answer } = heldGate();
+
+        try {
+            const pending = quietly(() =>
+                appWithRoutes(CAN_HEAR, log, broker)
+                    .request("/v1/chat/completions", {
+                        method: "POST",
+                        headers: {
+                            "Content-Type": "application/json",
+                            "User-Agent": "curl/8.7.1",
+                        },
+                        body: JSON.stringify({
+                            model: "saxby",
+                            messages: TEXT_THEN_CLIP,
+                        }),
+                    })
+            );
+
+            await reached;
+
+            //  Waiting: one open row, nothing added, nothing rewritten.
+            assertEquals(entries.length, 1, outcome);
+            assertEquals(entries[0].decision.model, "voxtral:32k", outcome);
+            assertEquals(added(entries[0]), NOTHING_ADDED, outcome);
+            assertEquals(completed, [], outcome);
+            assertEquals(sentTo, [], outcome);
+            assertEquals(remembered, [], outcome);
+            assertEquals(upstream.requests, [], outcome);
+
+            answer(verdict);
+
+            const res = await pending;
+
+            await res.text();
+
+            //  The same row, closed, and told what was added only if
+            //  the request went upstream.
+            assertEquals(res.status, status, outcome);
+            assertEquals(entries.length, 1, outcome);
+            assertEquals(added(entries[0]), row, outcome);
+            assertEquals(sentTo, told, outcome);
+            assertEquals(completed, [{ logId: "log-1", outcome }], outcome);
+        } finally {
+            upstream.restore();
+        }
+    }
+});
+
+//  Every test above reads a stand-in for the log. This one sends the
+//  same three requests through the real writer (log/db.js), in
+//  memory, and reads the table: the route's three writes and the
+//  writer's three statements have to mean the same row.
+const SELECT_ADDED = "SELECT outcome AS o, system_prefix AS s, " +
+    "client_defaults AS d, message_prefix AS p, " +
+    "message_prefix_gap_hours AS g, audio_moved AS m " +
+    "FROM decision_log ORDER BY id";
+
+Deno.test({
+    name: "unsent — the real log holds what was added, and only then",
+    sanitizeResources: false,
+    fn: async () => {
+        const log = await openDecisionLog(":memory:", { log_prompts: false });
+        const upstream = stubUpstream();
+
+        const refusing = fakeBroker({
+            hasJobs: true,
+            verdict: {
+                admitted: false,
+                code: "memory_unavailable",
+                reason: "'voxtral:32k' needs 10.0 GiB; 2.0 GiB free",
+            },
+        }).broker;
+
+        const cases = [
+            [CAN_HEAR, quietBroker()],
+            [CANNOT_HEAR, quietBroker()],
+            [CAN_HEAR, refusing],
+        ];
+
+        try {
+            for (const [config, broker] of cases) {
+                const res = await quietly(() =>
+                    appWithRoutes(config, log, broker)
+                        .request("/v1/chat/completions", {
+                            method: "POST",
+                            headers: {
+                                "Content-Type": "application/json",
+                                "User-Agent": "curl/8.7.1",
+                            },
+                            body: JSON.stringify({
+                                model: "saxby",
+                                messages: TEXT_THEN_CLIP,
+                            }),
+                        })
+                );
+
+                await res.text();
+            }
+
+            log.flush();
+
+            const nothing = { s: null, d: null, p: 0, g: null, m: 0 };
+
+            assertEquals(log.db.prepare(SELECT_ADDED).all(), [
+                {
+                    o: "completed",
+                    s: "Be brief.",
+                    d: '{"reasoning_effort":"none"}',
+                    p: 1,
+                    g: null,
+                    m: 1,
+                },
+                { o: "refused", ...nothing },
+                { o: "memory_refused", ...nothing },
+            ]);
+
+            assertEquals(log.stats().dropped, 0);
+        } finally {
+            upstream.restore();
+            log.close();
+        }
+    },
+});
+
+//  =====================================================================
+//  The job check and the load note share one turn
+//  =====================================================================
+//  With no job held, the route asks `broker.hasJobs()` and then notes
+//  the load with `broker.trackLoad()`. Nothing may be awaited between
+//  the two. A job is then either held before the check, and the
+//  request is gated, or judged after the load is noted, and counts
+//  it. With an await between them, a job admitted in that turn sees
+//  no load, and the request, already past the check, is never gated:
+//  a 28 GiB job and a 10 GiB model both let into 32 GiB.
+//
+//  The broker here queues a microtask when it is asked. Anything
+//  awaited before the load is noted lets that microtask run first.
+
+function turnBroker() {
+    const seen = { asked: 0, notedInTheSameTurn: [] };
+
+    let sameTurn = false;
+
+    const broker = {
+        hasJobs: () => {
+            seen.asked++;
+            sameTurn = true;
+
+            queueMicrotask(() => {
+                sameTurn = false;
+            });
+
+            return false;
+        },
+        trackLoad: () => {
+            seen.notedInTheSameTurn.push(sameTurn);
+
+            return { release: () => {} };
+        },
+    };
+
+    return { broker, seen };
+}
+
+Deno.test("turn — the load is noted in the job check's own turn", async () => {
+    //  Everything Saxby can add is on, and the log is there to be
+    //  hashed against, so every await the rewrite can make is made.
+    for (const model of EVERY_MODE) {
+        const upstream = stubUpstream();
+        const { log, sentTo } = rememberingLog();
+        const { broker, seen } = turnBroker();
+
+        try {
+            const res = await quietly(() =>
+                appWithRoutes(CAN_HEAR, log, broker)
+                    .request("/v1/chat/completions", {
+                        method: "POST",
+                        headers: {
+                            "Content-Type": "application/json",
+                            "User-Agent": "curl/8.7.1",
+                        },
+                        body: JSON.stringify({
+                            model,
+                            messages: TEXT_THEN_CLIP,
+                        }),
+                    })
+            );
+
+            await res.text();
+
+            assertEquals(res.status, 200, model);
+            assertEquals(seen.asked, 1, model);
+            assertEquals(seen.notedInTheSameTurn, [true], model);
+
+            //  The request was rewritten all the same, after the note.
+            assertEquals(sentTo, ["log-1"], model);
+            assertEquals(upstream.requests.length, 1, model);
+        } finally {
+            upstream.restore();
+        }
+    }
+});
+
+//  The test above is only as good as its broker. This holds it to
+//  what it claims: one awaited nothing between the two calls, and it
+//  says so.
+Deno.test("turn — the turn broker sees an await between the two", async () => {
+    const { broker, seen } = turnBroker();
+
+    broker.hasJobs();
+    broker.trackLoad();
+
+    broker.hasJobs();
+    await null;
+    broker.trackLoad();
+
+    assertEquals(seen.notedInTheSameTurn, [true, false]);
+});
+
+//  =====================================================================
+//  The estimate covers what Saxby adds
+//  =====================================================================
+//  pipeline/added-weight.test.js pins the sizes. These pin where the
+//  route puts them: the time note in the size the fit check weighs,
+//  and the note and the picked model's system_prefix in the size the
+//  row holds. Through v0.9.10 both were added after the estimate, so
+//  the check passed a request that was about to grow, and est_tokens
+//  ran under on every such row.
+//
+//  "hello" is 5 characters, 2 tokens. With no log every note is the
+//  arrival time, so its text is read back from what went upstream.
+
+const HELLO = [{ role: "user", content: "hello" }];
+const HELLO_TOKENS = 2;
+
+const NOTE_TEXT = /^\[It is .+? \(UTC\)\.\]/;
+
+const NOTE_ON = { enabled: true, timezone: "UTC", gap_sentence: true };
+
+function tokensFor(chars) {
+    return Math.ceil(chars / CHARS_PER_TOKEN_PROSE);
+}
+
+//  Two models, and a default too small for a request once the note
+//  is on it: 2 tokens fit in 60, and about 100 more do not.
+//
+//  The large model is a persona's default, which is what lets routing
+//  fall back to it: a model no tier could pick is not a last resort.
+function weightConfig(overrides = {}) {
+    return {
+        upstream_url: "http://ollama.test",
+        global_default_model: "small-model",
+        catalog: {
+            "small-model": { name: "small-model", max_context: 60 },
+            "large-model": { name: "large-model", max_context: 32768 },
+        },
+        personas: {
+            general: { default_model: "large-model", tags: [] },
+        },
+        client_names: {},
+        ...overrides,
+    };
+}
+
+async function askForWeight(config, body, userAgent = "curl/8.7.1") {
+    const upstream = stubUpstream();
+    const { log, entries } = recordingLog();
+
+    try {
+        const res = await quietly(() =>
+            appWithRoutes(config, log).request("/v1/chat/completions", {
                 method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify(body),
+                headers: {
+                    "Content-Type": "application/json",
+                    "User-Agent": userAgent,
+                },
+                body: JSON.stringify({ model: "saxby", ...body }),
             })
         );
 
@@ -1277,8 +1785,8 @@ async function stoppedAtSaxby(config, broker, body) {
 
         return {
             status: res.status,
-            code: answer.error.code,
-            sent: upstream.requests,
+            answer,
+            sent: upstream.requests.map((request) => request.body),
             entry: entries[0],
         };
     } finally {
@@ -1286,41 +1794,591 @@ async function stoppedAtSaxby(config, broker, body) {
     }
 }
 
-Deno.test("audio — a request routing refuses keeps its count", async () => {
-    const { broker } = fakeBroker({ hasJobs: false });
+Deno.test("weight — nothing added leaves the estimate alone", async () => {
+    const got = await askForWeight(weightConfig(), { messages: HELLO });
 
-    //  No model in this catalog claims TAG_AUDIO.
-    const stopped = await stoppedAtSaxby(PERSONA_CONFIG, broker, {
-        model: "saxby",
-        messages: TEXT_THEN_CLIP,
-    });
-
-    assertEquals(stopped.status, 400);
-    assertEquals(stopped.code, "unmet_requirement");
-    assertEquals(stopped.sent, []);
-    assertEquals(stopped.entry.decision.tier, "refused");
-    assertEquals(stopped.entry.audioMoved, 1);
+    assertEquals(got.sent[0].model, "small-model");
+    assertEquals(got.sent[0].messages, HELLO);
+    assertEquals(got.entry.intent.metrics.estimatedTokens, HELLO_TOKENS);
 });
 
-Deno.test("audio — a request memory refuses keeps its count", async () => {
-    const { broker } = fakeBroker({
-        hasJobs: true,
-        verdict: {
-            admitted: false,
-            code: "memory_unavailable",
-            reason: "'voxtral:32k' needs 10.0 GiB; 2.0 GiB free",
+Deno.test("weight — the row's estimate holds the time note", async () => {
+    const large = { global_default_model: "large-model" };
+
+    const body = {
+        messages: [
+            { role: "user", content: "hello" },
+            { role: "assistant", content: "hi" },
+            { role: "user", content: "hello" },
+        ],
+    };
+
+    const off = await askForWeight(weightConfig(large), body);
+
+    const on = await askForWeight(
+        weightConfig({ ...large, message_prefix: NOTE_ON }),
+        body,
+    );
+
+    //  The explainer, then each user message with its note in front.
+    const [explainer, first, , second] = on.sent[0].messages;
+    const note = first.content.match(NOTE_TEXT)[0];
+
+    assertEquals(explainer.content, EXPLAINER);
+    assertEquals(second.content.match(NOTE_TEXT)[0], note);
+
+    //  Two notes and the explainer, on top of the request as it came.
+    assertEquals(
+        on.entry.intent.metrics.estimatedTokens,
+        off.entry.intent.metrics.estimatedTokens +
+            tokensFor(2 * note.length + EXPLAINER.length),
+    );
+
+    //  `chars` stays the text the client sent: 12 characters.
+    assertEquals(off.entry.intent.metrics.chars, 12);
+    assertEquals(on.entry.intent.metrics.chars, 12);
+});
+
+//  The same request, the same catalog. Only the note differs, and it
+//  is what no longer fits the default.
+Deno.test("weight — the fit check weighs the time note", async () => {
+    const off = await askForWeight(weightConfig(), { messages: HELLO });
+
+    assertEquals(off.sent[0].model, "small-model");
+    assertEquals(off.entry.decision.skipped, []);
+
+    const on = await askForWeight(
+        weightConfig({ message_prefix: NOTE_ON }),
+        { messages: HELLO },
+    );
+
+    const needed = on.entry.intent.metrics.estimatedTokens;
+
+    assertEquals(needed > 60, true);
+    assertEquals(on.sent[0].model, "large-model");
+    assertEquals(on.entry.decision.exhausted, true);
+    assertEquals(on.entry.decision.skipped, [{
+        modelId: "small-model",
+        reason: `context 60 < needed ${needed}`,
+    }]);
+});
+
+//  A client route has one model and no fallback, so the note turns a
+//  request that fit into a refusal that says so.
+Deno.test("weight — a client route is refused for the note too", async () => {
+    const routed = { client_routes: { grammarcheck: "small-model" } };
+
+    const off = await askForWeight(
+        weightConfig(routed),
+        { messages: HELLO },
+        CHECKER,
+    );
+
+    assertEquals(off.status, 200);
+    assertEquals(off.sent[0].model, "small-model");
+
+    const on = await askForWeight(
+        weightConfig({ ...routed, message_prefix: NOTE_ON }),
+        { messages: HELLO },
+        CHECKER,
+    );
+
+    assertEquals(on.status, 400);
+    assertEquals(on.sent, []);
+    assertStringIncludes(on.answer.error.message, "context window is 60");
+
+    assertStringIncludes(
+        on.answer.error.message,
+        `about ${on.entry.intent.metrics.estimatedTokens} tokens`,
+    );
+});
+
+Deno.test("weight — the row's estimate holds the system_prefix", async () => {
+    const prefix = "Answer in one short sentence, in plain words.";
+
+    const config = weightConfig({
+        global_default_model: "large-model",
+        catalog: {
+            "large-model": {
+                name: "large-model",
+                max_context: 32768,
+                system_prefix: prefix,
+            },
         },
     });
 
-    for (const model of EVERY_MODE) {
-        const stopped = await stoppedAtSaxby(AUDIO_CONFIG, broker, {
-            model,
-            messages: TEXT_THEN_CLIP,
-        });
+    const got = await askForWeight(config, { messages: HELLO });
 
-        assertEquals(stopped.status, 503, model);
-        assertEquals(stopped.code, "memory_unavailable", model);
-        assertEquals(stopped.sent, [], model);
-        assertEquals(stopped.entry.audioMoved, 1, model);
+    assertEquals(got.sent[0].messages[0], { role: "system", content: prefix });
+    assertEquals(got.entry.systemPrefix, prefix);
+
+    assertEquals(
+        got.entry.intent.metrics.estimatedTokens,
+        HELLO_TOKENS + tokensFor(prefix.length),
+    );
+});
+
+//  A bypass or raw request is never estimated, whatever is added to
+//  it: its row holds zeros, as docs/routing.md says.
+Deno.test("weight — a bypass or raw request stays unmeasured", async () => {
+    const config = weightConfig({
+        message_prefix: NOTE_ON,
+        catalog: {
+            "large-model": {
+                name: "large-model",
+                max_context: 32768,
+                system_prefix: "Be brief.",
+            },
+        },
+    });
+
+    for (const model of ["saxby/large-model", "large-model"]) {
+        const got = await askForWeight(config, { model, messages: HELLO });
+
+        assertEquals(got.sent.length, 1, model);
+        assertEquals(got.entry.systemPrefix, "Be brief.", model);
+        assertEquals(got.entry.intent.metrics.estimatedTokens, 0, model);
     }
+});
+
+//  The row is written and the gate hands out a hold before the body
+//  is rewritten. If the rewrite fails, nothing after it runs. So the
+//  hold has to be freed there, or it is counted against every job
+//  until its TTL, and the row has to be closed there, or it reads as
+//  a request that was in flight when saxbyd stopped. The time note's
+//  hashing is made to fail here, after the prompt hash that comes
+//  before the gate has worked.
+Deno.test("unsent — a failed rewrite frees the hold and the row", async () => {
+    const { log, entries, completed, sentTo } = rememberingLog();
+    const { broker, calls } = fakeBroker({ hasJobs: true });
+    const upstream = stubUpstream();
+    const complain = console.error;
+
+    let hashed = 0;
+
+    log.hashPrompt = () => {
+        hashed++;
+
+        if (hashed > 1) {
+            return Promise.reject(new Error("no key"));
+        }
+
+        return Promise.resolve("hash");
+    };
+
+    console.error = () => {};
+
+    try {
+        const res = await quietly(() =>
+            appWithRoutes(CAN_HEAR, log, broker)
+                .request("/v1/chat/completions", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        model: "saxby",
+                        messages: TEXT_THEN_CLIP,
+                    }),
+                })
+        );
+
+        await res.text();
+
+        assertEquals(res.status, 500);
+        assertEquals(calls.gate.length, 1);
+        assertEquals(calls.released, 1);
+        assertEquals(upstream.requests, []);
+
+        assertEquals(added(entries[0]), NOTHING_ADDED);
+        assertEquals(sentTo, []);
+        assertEquals(completed, [
+            { logId: "log-1", outcome: "router_error" },
+        ]);
+    } finally {
+        console.error = complain;
+        upstream.restore();
+    }
+});
+
+//  =====================================================================
+//  A body the route cannot read
+//  =====================================================================
+//  pipeline/body-check.test.js pins the check. These pin the route's
+//  side: a bad body is a 400 that names the field, in every mode, with
+//  a row closed at once and nothing sent. Through v0.9.10 `messages`
+//  as a string was a 500 in every mode, and a null entry a 500 when
+//  routed.
+//
+//  The fixture turns on everything that rewrites a body, a client
+//  default, a system_prefix and the time note, so a bad body meets
+//  every step that could have thrown on it.
+
+const SECRET = "the-users-own-words";
+
+const EVERY_REWRITE_CONFIG = {
+    ...PERSONA_CONFIG,
+    catalog: {
+        "voxtral:32k": {
+            name: "voxtral:32k",
+            max_context: 32768,
+            system_prefix: "Be brief.",
+        },
+    },
+    client_defaults: { curl: { reasoning_effort: "none" } },
+    message_prefix: { enabled: true, timezone: "UTC", gap_sentence: true },
+};
+
+//  One request with `payload` as its raw body, and everything it left
+//  behind: the answer, what reached the backend, what the broker and
+//  the log were told, and every line printed.
+async function sendPayload(payload) {
+    const upstream = stubUpstream();
+    const { log, entries, completed } = recordingLog();
+    const { broker, calls } = fakeBroker({ hasJobs: false });
+    const printed = [];
+    const print = console.log;
+
+    console.log = (...words) => printed.push(words.join(" "));
+
+    try {
+        const res = await appWithRoutes(EVERY_REWRITE_CONFIG, log, broker)
+            .request("/v1/chat/completions", {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    "User-Agent": "curl/8.7.1",
+                },
+                body: payload,
+            });
+
+        const text = await res.text();
+
+        return {
+            status: res.status,
+            text,
+            sent: upstream.requests.map((request) => request.body),
+            entries,
+            completed,
+            calls,
+            printed,
+        };
+    } finally {
+        console.log = print;
+        upstream.restore();
+    }
+}
+
+function assertRefusedBody(got, part, message, label) {
+    assertEquals(got.status, 400, label);
+
+    assertEquals(JSON.parse(got.text), {
+        error: {
+            message,
+            type: "invalid_request_error",
+            code: "invalid_body",
+        },
+    }, label);
+
+    //  Nothing sent, and the broker never heard of a load.
+    assertEquals(got.sent, [], label);
+    assertEquals(got.calls.tracked, [], label);
+    assertEquals(got.calls.gate, [], label);
+
+    //  One row, closed at once, as every refusal is.
+    assertEquals(got.entries.length, 1, label);
+    assertEquals(got.entries[0].decision.tier, "refused", label);
+    assertEquals(got.entries[0].decision.route, `invalid:${part}`, label);
+    assertEquals(got.entries[0].decision.model, null, label);
+    assertEquals(got.completed, [{ logId: "log-1", outcome: "refused" }]);
+}
+
+Deno.test("body — one that is not JSON is a 400, with a row", async () => {
+    const got = await sendPayload("{not json");
+
+    assertRefusedBody(got, "json", "Body must be valid JSON.", "not JSON");
+    assertEquals(got.entries[0].requestedModel, "");
+    assertEquals(got.entries[0].stream, null);
+});
+
+Deno.test("body — one that is not an object is a 400", async () => {
+    for (const payload of ["null", "5", '"hello"', "[]"]) {
+        const got = await sendPayload(payload);
+
+        assertRefusedBody(got, "body", "Body must be a JSON object.", payload);
+        assertEquals(got.entries[0].requestedModel, "", payload);
+    }
+});
+
+Deno.test("body — a model that is not a string is a 400", async () => {
+    for (const model of [5, true, {}, ["saxby"]]) {
+        const got = await sendPayload(JSON.stringify({
+            model,
+            messages: [{ role: "user", content: "hello" }],
+        }));
+
+        const label = JSON.stringify(model);
+
+        assertRefusedBody(got, "model", "'model' must be a string.", label);
+
+        //  The column is text. Anything else there, and the batch
+        //  that holds the row is dropped.
+        assertEquals(got.entries[0].requestedModel, "", label);
+    }
+});
+
+Deno.test("body — malformed messages are a 400 in every mode", async () => {
+    const user = { role: "user", content: "hello" };
+
+    const cases = [
+        ["hello", "'messages' must be an array."],
+        [{}, "'messages' must be an array."],
+        [[null], "'messages[0]' must be an object."],
+        [[user, null], "'messages[1]' must be an object."],
+        [[user, "hello"], "'messages[1]' must be an object."],
+        [
+            [{ role: "user", content: 5 }],
+            "'messages[0].content' must be a string or an array of parts.",
+        ],
+        [
+            [{ role: "user", content: [null] }],
+            "'messages[0].content[0]' must be an object.",
+        ],
+        [
+            [{ role: "user", content: [{ type: "text", text: {} }] }],
+            "'messages[0].content[0].text' must be a string.",
+        ],
+    ];
+
+    for (const model of EVERY_MODE) {
+        for (const [messages, message] of cases) {
+            const got = await sendPayload(
+                JSON.stringify({ model, messages, stream: true }),
+            );
+
+            const label = `${model}: ${message}`;
+
+            assertRefusedBody(got, "messages", message, label);
+
+            //  What the request asked for is still on the row.
+            assertEquals(got.entries[0].requestedModel, model, label);
+            assertEquals(got.entries[0].stream, true, label);
+        }
+    }
+});
+
+//  The row of a body nobody read measures nothing and says Saxby
+//  added nothing. The parser's own error can quote the body, so the
+//  answer, the row and the trace are all checked for the user's words.
+Deno.test("body — a refusal keeps nothing the body held", async () => {
+    const payloads = [
+        `{"model": "saxby", "messages": "${SECRET}"`,
+        JSON.stringify(SECRET),
+        JSON.stringify({ model: [SECRET], messages: [] }),
+        JSON.stringify({ model: "saxby", messages: SECRET }),
+        JSON.stringify({ model: "saxby", messages: [SECRET] }),
+        JSON.stringify({
+            model: "saxby",
+            messages: [
+                { role: "user", content: SECRET },
+                { role: "user", content: { text: SECRET } },
+            ],
+        }),
+        JSON.stringify({
+            model: "saxby",
+            messages: [{
+                role: "user",
+                content: [{ type: "text", text: [SECRET] }],
+            }],
+        }),
+    ];
+
+    for (const payload of payloads) {
+        const got = await sendPayload(payload);
+
+        assertEquals(got.status, 400, payload);
+        assertEquals(got.text.includes(SECRET), false, payload);
+        assertEquals(got.printed.join("\n").includes(SECRET), false, payload);
+        assertEquals(
+            JSON.stringify(got.entries).includes(SECRET),
+            false,
+            payload,
+        );
+
+        const [entry] = got.entries;
+
+        assertEquals(entry.prompt, null, payload);
+        assertEquals(entry.intent.tags, [], payload);
+        assertEquals(entry.intent.metrics.estimatedTokens, 0, payload);
+        assertEquals(entry.intent.metrics.chars, 0, payload);
+        assertEquals(entry.systemPrefix, null, payload);
+        assertEquals(entry.clientDefaults, null, payload);
+        assertEquals(entry.messagePrefix, null, payload);
+        assertEquals(entry.audioMoved, 0, payload);
+    }
+});
+
+//  The reason is printed at every trace level, like any refusal.
+Deno.test("body — the refusal is traced with its reason", async () => {
+    const got = await sendPayload(
+        JSON.stringify({ model: "saxby", messages: [null] }),
+    );
+
+    const warned = got.printed.filter((line) => line.includes("WARN"));
+
+    assertEquals(warned.length, 1);
+    assertStringIncludes(warned[0], "'messages[0]' must be an object.");
+});
+
+//  What the check lets through goes on as it always has: a body with
+//  no messages is the backend's to answer, and a tool-call turn with
+//  no content is ordinary agent traffic.
+Deno.test("body — what Saxby can do without still goes upstream", async () => {
+    const toolTurn = [
+        { role: "user", content: "list the files" },
+        {
+            role: "assistant",
+            content: null,
+            tool_calls: [{
+                id: "call_1",
+                type: "function",
+                function: { name: "ls", arguments: "{}" },
+            }],
+        },
+        { role: "tool", tool_call_id: "call_1", content: "a.js" },
+    ];
+
+    const bodies = {
+        "no messages": {},
+        "messages null": { messages: null },
+        "a tool-call turn": { messages: toolTurn },
+    };
+
+    for (const [name, fields] of Object.entries(bodies)) {
+        for (const model of EVERY_MODE) {
+            const got = await sendPayload(JSON.stringify({ model, ...fields }));
+
+            const label = `${name}, ${model}`;
+
+            assertEquals(got.status, 200, label);
+            assertEquals(got.sent.length, 1, label);
+            assertEquals(got.sent[0].model, "voxtral:32k", label);
+            assertEquals(got.entries.length, 1, label);
+        }
+    }
+});
+
+//  =====================================================================
+//  The config is read by its own keys
+//  =====================================================================
+//  `client_defaults` is keyed by a client's signature and the catalog
+//  by a model's name, and a caller supplies both: one in a header, the
+//  other in the body. A plain property read answers for any name an
+//  object inherits, which is how `constructor` and `toString` come to
+//  look like entries.
+//
+//  Object.prototype holds no `reasoning_effort` and no
+//  `system_prefix`, so those names did no harm by luck. Each fixture
+//  below inherits an entry that does hold one, to stand in for a name
+//  that would.
+
+const INHERITED_NAMES = ["constructor", "toString", "__proto__"];
+
+//  A signature is lowercased, so of those only these two can be one.
+const INHERITED_SIGNATURES = ["constructor", "__proto__"];
+
+function inheriting(inherited, own) {
+    return Object.assign(Object.create(inherited), own);
+}
+
+Deno.test("own — a default is not read from an inherited name", async () => {
+    const config = {
+        ...DEFAULTS_CONFIG,
+        client_defaults: inheriting(
+            { ghostclient: { reasoning_effort: "none" } },
+            DEFAULTS_CONFIG.client_defaults,
+        ),
+    };
+
+    const upstream = stubUpstream();
+    const { log, entries } = fakeLog();
+
+    try {
+        for (const title of ["ghostclient", ...INHERITED_SIGNATURES]) {
+            const res = await quietly(() =>
+                appWithRoutes(config, log).request("/v1/chat/completions", {
+                    method: "POST",
+                    headers: {
+                        "Content-Type": "application/json",
+                        "X-Title": title,
+                    },
+                    body: JSON.stringify({
+                        model: "saxby/voxtral:32k",
+                        messages: [{ role: "user", content: "hello" }],
+                    }),
+                })
+            );
+
+            await res.text();
+
+            const sent = upstream.requests.at(-1).body;
+            const entry = entries.at(-1);
+
+            assertEquals(entry.client.signature, title);
+            assertEquals("reasoning_effort" in sent, false, title);
+            assertEquals(entry.clientDefaults, null, title);
+        }
+
+        //  The entry the config does hold still applies.
+        const res = await quietly(() =>
+            send(appWithRoutes(config, log), KEYBOARD)
+        );
+
+        await res.text();
+
+        assertEquals(upstream.requests.at(-1).body.reasoning_effort, "none");
+    } finally {
+        upstream.restore();
+    }
+});
+
+Deno.test("own — a prefix is not read from an inherited name", async () => {
+    const config = {
+        ...CONFIG,
+        catalog: inheriting(
+            {
+                "ghost-model": {
+                    name: "ghost-model",
+                    max_context: 32768,
+                    system_prefix: "Never sent.",
+                },
+            },
+            {
+                "voxtral:32k": {
+                    name: "voxtral:32k",
+                    max_context: 32768,
+                    system_prefix: "Be brief.",
+                },
+            },
+        ),
+    };
+
+    const messages = [{ role: "user", content: "hello" }];
+
+    for (const name of ["ghost-model", ...INHERITED_NAMES]) {
+        //  Bypass and raw: the two ways a caller names a model.
+        for (const model of [`saxby/${name}`, name]) {
+            const { log, entries } = fakeLog();
+            const sent = await sentWithNotes(config, { model, messages }, log);
+
+            assertEquals(sent.messages, messages, model);
+            assertEquals(entries[0].systemPrefix, null, model);
+        }
+    }
+
+    //  The entry the catalog does hold still applies.
+    const sent = await sentWithNotes(config, {
+        model: "saxby/voxtral:32k",
+        messages,
+    });
+
+    assertEquals(sent.messages[0], { role: "system", content: "Be brief." });
 });

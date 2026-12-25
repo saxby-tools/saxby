@@ -11,13 +11,15 @@
 //  transaction. A batch of fifty is sub-millisecond; a write per
 //  request would not be.
 //
-//  Two-phase, as the schema describes:
+//  Two-phase, as the schema describes, with one write between:
 //
 //    record(entry)        INSERT when the routing decision is made
+//    sent(id, added)      UPDATE when the body goes upstream, with
+//                         what Saxby added to it
 //    complete(id, result) UPDATE when the response finishes
 //
-//  Both go through ONE FIFO queue. That ordering is load-bearing — an
-//  UPDATE flushed before its INSERT would silently match no rows.
+//  All three go through ONE FIFO queue. That ordering is load-bearing
+//  — an UPDATE flushed before its INSERT would silently match no rows.
 //
 //  The memory broker's events and measured model sizes ride the same
 //  queue (memory, saveModelSize), so they never write inline either.
@@ -145,6 +147,19 @@ const COMPLETE_SQL = `
     WHERE log_id = ?
 `;
 
+//  What Saxby added to a request's body (routes/v1/chat.js), written
+//  once the body has been rewritten and is going upstream. The four
+//  facts take five columns: the time note has its gap beside it.
+const SENT_SQL = `
+    UPDATE decision_log SET
+        system_prefix            = ?,
+        client_defaults          = ?,
+        message_prefix           = ?,
+        message_prefix_gap_hours = ?,
+        audio_moved              = ?
+    WHERE log_id = ?
+`;
+
 //  Memory broker events. Generated the same way as INSERT_SQL, for the
 //  same reason.
 const MEMORY_COLUMNS = [
@@ -179,6 +194,7 @@ const MEMORY_SQL = `
 //  What each kind of queued write is called when one is dropped.
 const WRITE_NAMES = {
     insert: "decision_log row",
+    sent: "decision_log additions",
     complete: "decision_log outcome",
     memory: "memory_events row",
     size: "model_sizes row",
@@ -650,6 +666,7 @@ export async function openDecisionLog(path, config, keyPath = null) {
 
     const statements = {
         insert: insertStmt,
+        sent: db.prepare(SENT_SQL),
         complete: completeStmt,
         memory: memoryStmt,
         size: sizeStmt,
@@ -887,19 +904,19 @@ export async function openDecisionLog(path, config, keyPath = null) {
             prompt_hash_scheme: PROMPT_HASH_SCHEME,
             prompt: logPrompts ? entry.prompt : null,
 
-            system_prefix: entry.systemPrefix ?? null,
-
-            client_defaults: toJson(entry.clientDefaults),
-
-            //  The time note: whether it was on, and the gap the
-            //  latest note named. NULL gap means no sentence.
-            message_prefix: toBool(Boolean(entry.messagePrefix)),
-            message_prefix_gap_hours: entry.messagePrefix?.gapHours ?? null,
-
-            //  How many messages had their audio moved ahead of the
-            //  rest (pipeline/audio-first.js). 0, never NULL, when
-            //  none was: NULL is a row older than the column.
-            audio_moved: entry.audioMoved ?? 0,
+            //  What Saxby adds to the body is not known yet. The body
+            //  is rewritten only once the request is going upstream,
+            //  and sent() fills these in then. Set here and never
+            //  read from the entry, so a route cannot say a body was
+            //  changed before it was: a refused row once carried a
+            //  time note and an audio count for a body that went
+            //  nowhere. 0, never NULL, for the note and the count:
+            //  NULL is a row older than the column.
+            system_prefix: null,
+            client_defaults: null,
+            message_prefix: 0,
+            message_prefix_gap_hours: null,
+            audio_moved: 0,
 
             proxy_kind: caller?.kind ?? null,
             proxy_user: identified?.user ?? null,
@@ -917,6 +934,49 @@ export async function openDecisionLog(path, config, keyPath = null) {
         });
 
         return logId;
+    }
+
+    //  ---- Between the two: what was sent ----------------------------
+
+    /**
+     * Fills in what Saxby added to a request's body, once the body has
+     * been rewritten and is going upstream. A row this is never called
+     * for keeps saying nothing was added, which is true of it: a
+     * request that was refused, or one that never got as far as being
+     * sent.
+     *
+     * @param {string} logId - from record()
+     * @param {Object} added
+     * @param {string | null} added.systemPrefix - the text applied
+     * @param {Object | null} added.clientDefaults - fields filled in
+     * @param {{ gapHours: number | null } | null} added.messagePrefix
+     *     - set when the time note was on; the gap its latest note
+     *     named, or null for no sentence
+     * @param {number} added.audioMoved - messages whose audio moved
+     */
+    function sent(logId, added) {
+        if (!logId) {
+            return;
+        }
+
+        enqueue({
+            kind: "sent",
+            values: [
+                added.systemPrefix ?? null,
+                toJson(added.clientDefaults),
+
+                //  The time note: whether it was on, and the gap the
+                //  latest note named. NULL gap means no sentence.
+                toBool(Boolean(added.messagePrefix)),
+                added.messagePrefix?.gapHours ?? null,
+
+                //  How many messages had their audio moved ahead of
+                //  the rest (pipeline/audio-first.js). 0, never NULL,
+                //  when none was: NULL is a row older than the column.
+                added.audioMoved ?? 0,
+                logId,
+            ],
+        });
     }
 
     //  ---- Phase 2: the outcome --------------------------------------
@@ -1117,6 +1177,7 @@ export async function openDecisionLog(path, config, keyPath = null) {
     return {
         hashPrompt,
         record,
+        sent,
         complete,
         memory,
         saveModelSize,
