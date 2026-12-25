@@ -239,6 +239,32 @@ needed, that model's window and the route's name. It does not move
 the request to a bigger model: the route says where this client's
 requests go, and a quiet move would undo it without anyone seeing.
 
+A model's own `system_prefix` counts against its own window. It is
+sent with every request to that model and to no other, so Saxby adds
+it model by model: each candidate is weighed as the request plus its
+own prefix. A model that has room for the request and not for its
+prefix as well is skipped like any other, and the reason gives the
+size it was weighed at:
+
+```
+context 150 < needed 160
+```
+
+The last resort and a client route are held to the same sum. A
+refusal names the request's size without any prefix, since the
+models it turned down each have their own. If a prefix is what ruled
+a model out, the refusal ends by naming that model and its size:
+
+```
+No model in this Saxby catalog fits a request of about 60 tokens. The largest context window in the catalog is 150. A model's own system_prefix is counted with the request, which makes it about 160 tokens for 'small-model'.
+```
+
+A client route has one model, so its refusal gives the one size,
+prefix included, and says so: "This request is about 160 tokens with
+that model's system_prefix, and that model's context window is 150."
+Through v0.9.10 the check left the prefix out, and a request within a
+prefix's length of a model's window was sent to that model.
+
 The estimate reads three things in the request: the text of every
 message, the `tools` array, and the name and arguments of every tool
 call. Then it adds what Saxby itself will add before the request is
@@ -248,11 +274,12 @@ sent:
   one note for each user message, and the line it puts in the system
   prompt. That is about 100 tokens on a request with one user
   message, and about 15 more for each further one. The note is sized
-  before a model is picked, so the fit check weighs it.
-- The picked model's `system_prefix`. It is added once a model is
-  picked, so it is in the logged estimate but **the fit check does
-  not weigh it**. A request within a prefix's length of a model's
-  window can still be sent to that model.
+  before a model is picked, so the fit check weighs it for every
+  candidate.
+- A model's `system_prefix`, at four characters per token. The fit
+  check adds each candidate's own, as said above. The logged estimate
+  holds the prefix of the model that was picked, so for that model it
+  is the size the check weighed.
 
 Nothing else adds to it:
 
@@ -499,7 +526,12 @@ leaves no such row.
 So a stopped row's estimate still counts the time note, and the
 picked model's `system_prefix` when a model was picked, though the
 row says neither was added. It is the size the request would have
-gone out at, and the number a refusal for size names.
+gone out at. A refused row has no picked model, so its estimate holds
+no prefix. That is the size a refusal names for the request. The one
+exception is a client route to a model with a `system_prefix`: its
+refusal names the size with the prefix, and the row's `skipped`
+column holds that number while `est_tokens` holds the request
+without it.
 
 ### Checking the estimate
 
