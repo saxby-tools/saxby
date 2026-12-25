@@ -37,7 +37,13 @@ const HEAD_BYTES = 512;
 
 //  Carried into the service so it reads the same config `saxby` just
 //  checked. A supervisor does not inherit your shell's environment.
-const FORWARDED_ENV = ["XDG_CONFIG_HOME"];
+//
+//  Each one names a folder, and each is written as that folder's
+//  absolute path. `saxby` reads a relative one against the folder it
+//  runs in, and a supervisor starts the service somewhere else: the
+//  same text there names another folder, or none. Through v0.9.10 the
+//  value was written as given.
+const FORWARDED_FOLDERS = ["XDG_CONFIG_HOME"];
 
 //  Set on every service. A service writes to a log file or the
 //  journal, never a terminal, and Deno keeps color on regardless, so
@@ -202,14 +208,28 @@ export async function resolveBinary(flag, searchPath) {
     return { path, unchecked: null };
 }
 
-function collectEnvironment() {
+function readProcessEnvironment(key) {
+    return Deno.env.get(key);
+}
+
+/**
+ * The variables a service runs with: the ones every service gets,
+ * and each forwarded folder that is set, as an absolute path. A
+ * relative folder counts from the folder the command runs in, which
+ * is where `saxby` just read the config from.
+ * @param {(key: string) => string | undefined} [read] - Reads one
+ *     variable. The process's own environment when omitted; a test
+ *     passes its own, so it changes nothing.
+ * @returns {Object<string, string>}
+ */
+export function collectEnvironment(read = readProcessEnvironment) {
     const environment = { ...SERVICE_ENV };
 
-    for (const key of FORWARDED_ENV) {
-        const value = Deno.env.get(key);
+    for (const key of FORWARDED_FOLDERS) {
+        const value = read(key);
 
         if (value) {
-            environment[key] = value;
+            environment[key] = resolve(value);
         }
     }
 
