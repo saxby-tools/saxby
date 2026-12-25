@@ -535,6 +535,15 @@ export class AmdMemoryProbe {
     static displayName = "Linux (AMD)";
 
     /**
+     * memory.ceiling_gib may lower this probe's ceiling: the broker
+     * counts the smaller of the two. That is the way out when a card
+     * with under 1 GiB of VRAM is read as a chip and given its GTT,
+     * the one reading here that can be too high (TELLING THEM APART,
+     * above; MemoryProbe in probes/index.js).
+     */
+    static configLowersCeiling = true;
+
+    /**
      * Whether this is the probe for this machine: Linux, with a
      * device under /sys/class/drm that has AMD's vendor id. File
      * reads only. A look that could not be made is a no here; the

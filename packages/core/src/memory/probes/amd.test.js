@@ -657,6 +657,10 @@ Deno.test("amd — not picked when it could not look", () => {
     assertEquals(supported("linux", DEVICE_UNSEEN), false);
 });
 
+Deno.test("amd — the config may lower its ceiling", () => {
+    assertEquals(AmdMemoryProbe.configLowersCeiling, true);
+});
+
 Deno.test("amd — never picked off Linux, sysfs unread", () => {
     let asked = false;
 
