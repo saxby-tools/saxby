@@ -237,6 +237,12 @@ function mapToTags(parts, features, shape, config) {
 
 /**
  * Strips a leading /command, returning the persona and clean prompt.
+ *
+ * A persona is an own key of `personas`, nothing else. The word is
+ * the user's, and `/constructor` names a key every plain object
+ * answers to: read as a plain property it passed for a persona, was
+ * stripped, and went on as an override to a persona that is not
+ * there.
  */
 function parseOverride(prompt, config) {
     const trimmed = prompt.trim();
@@ -248,7 +254,7 @@ function parseOverride(prompt, config) {
     const words = trimmed.split(/\s+/);
     const requested = words[0].slice(1).toLowerCase();
 
-    if (!config.personas[requested]) {
+    if (!Object.hasOwn(config.personas, requested)) {
         //  Unknown command: leave the text alone rather than silently
         //  eating it. The user should see their own typo echoed back.
         return { override: null, cleanPrompt: trimmed };

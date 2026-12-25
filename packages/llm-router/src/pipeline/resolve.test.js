@@ -662,6 +662,148 @@ Deno.test("exhaustion — nothing fits, so the pipeline refuses", async () => {
 });
 
 //  ---------------------------------------------------------------------
+//  Exhaustion — a model kept out of routing stays out
+//  ---------------------------------------------------------------------
+//  `held-back` is the largest model here and claims nothing: it has no
+//  capabilities, no persona names it, and it is not the global
+//  default. That is how a model is kept in the catalog for requests
+//  that ask for it by name and for nothing else. The last resort once
+//  chose among every catalog model, so a request too big for the
+//  candidates reached it anyway.
+
+function heldBackCatalog() {
+    return makeConfig({
+        global_default_model: "small-default",
+        catalog: {
+            "small-default": {
+                name: "small-default",
+                max_context: 100,
+                capabilities: [],
+            },
+            "held-back": {
+                name: "held-back",
+                max_context: BIG_CONTEXT,
+                capabilities: [],
+            },
+        },
+        personas: {},
+    });
+}
+
+Deno.test("exhaustion — a model kept out of routing is not picked", () => {
+    const config = heldBackCatalog();
+    const intent = { candidates: ["small-default"] };
+
+    const result = selectModel(intent, 5000, config);
+
+    assertEquals(result.model, null);
+    assertEquals(result.exhausted, true);
+
+    //  The decision records why the one model with room was passed
+    //  over, beside the candidate that was too small.
+    assertEquals(result.skipped, [
+        { modelId: "small-default", reason: "context 100 < needed 5000" },
+        {
+            modelId: "held-back",
+            reason: "large enough, but kept out of automatic routing: " +
+                "no capabilities, and not a default model",
+        },
+    ]);
+
+    //  The refusal does not say the catalog is too small. It is not.
+    assert(result.refusal.includes("automatic routing may pick"));
+    assert(result.refusal.includes("reachable by name only: 'held-back'"));
+    assert(!result.refusal.includes("largest context window"));
+});
+
+Deno.test("exhaustion — a smaller model routing can reach wins", () => {
+    const config = heldBackCatalog();
+
+    config.catalog["mid-tagged"] = {
+        name: "mid-tagged",
+        max_context: 10000,
+        capabilities: ["TAG_CODER"],
+    };
+
+    const intent = { candidates: ["small-default"] };
+    const result = selectModel(intent, 5000, config);
+
+    //  `held-back` is ten times larger and still not chosen.
+    assertEquals(result.model, "mid-tagged");
+
+    //  Nothing was refused, so the model passed over needs no reason.
+    assertEquals(result.skipped.length, 1);
+});
+
+Deno.test("exhaustion — a persona's default model can be reached", () => {
+    const config = heldBackCatalog();
+
+    config.personas = { writer: { default_model: "held-back", tags: [] } };
+
+    const intent = { candidates: ["small-default"] };
+    const result = selectModel(intent, 5000, config);
+
+    assertEquals(result.model, "held-back");
+});
+
+Deno.test("exhaustion — the global default can always be reached", () => {
+    const config = heldBackCatalog();
+
+    config.global_default_model = "held-back";
+
+    const intent = { candidates: ["small-default"] };
+    const result = selectModel(intent, 5000, config);
+
+    assertEquals(result.model, "held-back");
+});
+
+//  A client route reaches one model for one client. It does not make
+//  the model a fallback for everyone else.
+Deno.test("exhaustion — a client route's model stays held back", () => {
+    const config = heldBackCatalog();
+
+    config.client_routes = { "grammar-check": "held-back" };
+
+    const intent = { candidates: ["small-default"] };
+    const result = selectModel(intent, 5000, config);
+
+    assertEquals(result.model, null);
+});
+
+Deno.test("exhaustion — the pipeline's refusal keeps the reason", async () => {
+    const config = heldBackCatalog();
+
+    const decision = await resolvePipeline(
+        makeExtracted([], { tokens: 5000 }),
+        config,
+    );
+
+    assertEquals(decision.tier, "refused");
+    assertEquals(decision.route, "unmet:context");
+    assertEquals(decision.model, null);
+    assertEquals(decision.exhausted, true);
+
+    const heldBack = decision.skipped.find((s) => s.modelId === "held-back");
+
+    assert(heldBack.reason.includes("kept out of automatic routing"));
+    assert(decision.refusal.includes("'held-back'"));
+});
+
+Deno.test("exhaustion — a held-back model too small is not named", () => {
+    const config = heldBackCatalog();
+
+    config.catalog["held-back"].max_context = 200;
+
+    const intent = { candidates: ["small-default"] };
+    const result = selectModel(intent, 5000, config);
+
+    assertEquals(result.model, null);
+    assertEquals(result.skipped.length, 1);
+    assert(result.refusal.includes("largest context window"));
+    assert(!result.refusal.includes("held-back"));
+});
+
+//  ---------------------------------------------------------------------
 //  Client routes — the config names one model for one client
 //  ---------------------------------------------------------------------
 //  A client such as a grammar checker sends text that is not about
@@ -907,4 +1049,99 @@ Deno.test("client route — a model outside the catalog refuses", async () => {
     assertEquals(decision.tier, "refused");
     assertEquals(decision.model, null);
     assert(decision.refusal.includes("'ghost-model' is not in the catalog"));
+});
+
+//  ---------------------------------------------------------------------
+//  Names every object answers to
+//  ---------------------------------------------------------------------
+//  `catalog` and `personas` are plain objects, and a name such as
+//  `constructor` or `toString` is a key every one of them answers to.
+//  Read as a plain property, such a name passed for a model with no
+//  context limit, or for a persona with no model. validateConfig and
+//  extractIntent keep these names out; the reads here hold on their
+//  own, for a config or a request built some other way.
+
+const BUILT_INS = ["constructor", "toString", "hasOwnProperty", "valueOf"];
+
+Deno.test("own keys — a built-in's name is not a catalog model", () => {
+    const config = makeConfig();
+
+    for (const name of BUILT_INS) {
+        const intent = { candidates: [name, "generalist-coder"] };
+        const result = selectModel(intent, 10, config);
+
+        assertEquals(result.model, "generalist-coder", name);
+
+        assertEquals(result.skipped, [
+            { modelId: name, reason: "not in catalog" },
+        ], name);
+    }
+});
+
+Deno.test("own keys — a built-in's name is not the global default", () => {
+    for (const name of BUILT_INS) {
+        const config = makeConfig({ global_default_model: name });
+        const result = selectModel(
+            { candidates: ["tiny-model"] },
+            5000,
+            config,
+        );
+
+        assert(result.model !== name, name);
+        assert(Object.hasOwn(config.catalog, result.model), name);
+    }
+});
+
+Deno.test("own keys — a built-in's name is not a persona", () => {
+    const config = makeConfig();
+    const extracted = makeExtracted([], { override: "constructor" });
+
+    const intent = resolveIntent(extracted, config);
+
+    assertEquals(intent.tier, "fallback");
+    assertEquals(intent.candidates, ["fallback-model"]);
+
+    const tier1 = intent.abstentions.find((a) => a.tier === 1);
+
+    assertEquals(tier1.reason, "/constructor names no persona");
+});
+
+//  Tier 3's labels come from the vector cache, which can outlive the
+//  persona they were cached for.
+Deno.test("own keys — a cached label is no persona by its name", async () => {
+    const config = makeConfig();
+    const semantic = makeSemantic(CODER_VECTOR);
+
+    semantic.candidates = [
+        { label: "constructor", exemplar: "refactor", vector: CODER_VECTOR },
+    ];
+
+    const decision = await resolvePipeline(
+        makeExtracted([]),
+        config,
+        semantic,
+    );
+
+    assertEquals(decision.tier, "fallback");
+    assertEquals(decision.model, "fallback-model");
+    assertEquals(decision.exhausted, false);
+
+    const tier3 = decision.abstentions.find((a) => a.tier === 3);
+
+    assert(tier3.reason.includes("'constructor' no longer exists"));
+});
+
+Deno.test("own keys — a route to a built-in's name refuses", async () => {
+    for (const name of BUILT_INS) {
+        const decision = await resolvePipeline(
+            makeExtracted([]),
+            routedConfig(name),
+            null,
+            CHECKER,
+        );
+
+        assertEquals(decision.tier, "refused", name);
+        assertEquals(decision.model, null, name);
+        assert(decision.refusal.includes("is not in the catalog"), name);
+    }
 });

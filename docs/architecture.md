@@ -119,8 +119,8 @@ once the guard has let it through:
    step 2 answers between tiers 1 and 2 and ends routing there, with
    one model and no fallback.
 5. **Select.** The first candidate whose context window fits wins.
-   Requests nothing can serve are refused with a 400 here, without
-   touching the backend.
+   A request that no model routing may pick can serve is refused with
+   a 400 here, without touching the backend.
 6. **Record.** The decision is queued for the log, before any wait
    at the gate. The row says nothing yet about what Saxby adds to the
    body. A request refused at step 1 or 5 is recorded and closed

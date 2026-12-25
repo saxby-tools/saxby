@@ -20,6 +20,11 @@
 //  1 and 2. It names one model for one client, so tiers 2 and 3 never
 //  run for that request and selectModel's last resort is never asked:
 //  the model takes the request, or the request is refused.
+//
+//  A model that claims no capabilities, that no persona names and
+//  that is not the global default is in the catalog to be asked for
+//  by name. No tier proposes it, and the last resort does not either
+//  (mayRouteAutomatically).
 
 import { bestMatch, normalize } from "../semantic/vector.js";
 import { embedOne } from "../semantic/embed.js";
@@ -40,6 +45,46 @@ const REQUIREMENT_NOUNS = {
 //  and from `bypass` and `raw`.
 const TIER_CLIENT = "client";
 const ROUTE_CLIENT_PREFIX = "client:";
+
+//  Why the last resort passed over a model with room for the request,
+//  as the decision records it.
+const HELD_BACK_REASON = "large enough, but kept out of automatic " +
+    "routing: no capabilities, and not a default model";
+
+/**
+ * The catalog's entry for a model, or null.
+ *
+ * Read as an own key only, like every lookup in this file.
+ * `constructor` and `toString` are keys every plain object answers
+ * to: read as a plain property, such a name passed for a model with
+ * no context limit and no capabilities. validateConfig refuses a
+ * config that names a model its catalog does not hold, and this
+ * holds for a config built another way.
+ */
+function findModel(modelId, config) {
+    if (!Object.hasOwn(config.catalog, modelId)) {
+        return null;
+    }
+
+    return config.catalog[modelId];
+}
+
+/**
+ * The config's persona of that name, or null. An own key only, for
+ * the reason findModel gives: the name is a /command's word, or a
+ * label from Tier 3's vector cache.
+ */
+function findPersona(name, config) {
+    if (!name) {
+        return null;
+    }
+
+    if (!Object.hasOwn(config.personas, name)) {
+        return null;
+    }
+
+    return config.personas[name];
+}
 
 /**
  * Every model named as a persona's default. Used to break scoring
@@ -161,7 +206,7 @@ function scorePersonasByTags(tags, config) {
             continue;
         }
 
-        const model = config.catalog[persona.default_model];
+        const model = findModel(persona.default_model, config);
         const capabilities = model?.capabilities || [];
 
         if (!meetsRequirements(capabilities, required)) {
@@ -221,6 +266,19 @@ function describeTier2Miss(tags) {
 }
 
 /**
+ * Why Tier 1 did not answer. extractIntent names an override only
+ * for a persona the config holds, so the second reason is for a
+ * caller that built `extracted` some other way.
+ */
+function describeTier1Miss(override) {
+    if (!override) {
+        return { tier: 1, reason: "no /command or explicit model" };
+    }
+
+    return { tier: 1, reason: `/${override} names no persona` };
+}
+
+/**
  * The catalog model the config routes this client to, or null.
  *
  * Read as an own key only. The signature comes from a header, and
@@ -271,19 +329,19 @@ export function resolveIntent(extracted, config, client = null) {
     const abstentions = [];
 
     //  ---- TIER 1: explicit override ---------------------------------
-    if (extracted.override) {
-        const persona = config.personas[extracted.override];
+    const overridden = findPersona(extracted.override, config);
 
+    if (overridden !== null) {
         return {
             tier: 1,
             route: `override:${extracted.override}`,
-            candidates: [persona.default_model],
+            candidates: [overridden.default_model],
             scores: [],
             abstentions,
         };
     }
 
-    abstentions.push({ tier: 1, reason: "no /command or explicit model" });
+    abstentions.push(describeTier1Miss(extracted.override));
 
     //  ---- CLIENT ROUTE: the config names this client's model --------
     //  After Tier 1, so what the request itself says still wins.
@@ -436,6 +494,45 @@ function canServe(model, estimatedTokens, required) {
 }
 
 /**
+ * True when automatic routing may pick this model.
+ *
+ * It asks what the config claims for the model, three ways: it has
+ * any entry in `capabilities`, a persona names it as `default_model`,
+ * or it is the global default. A model with none of the three is in
+ * the catalog to be asked for by name: as `saxby/<model>`, as a raw
+ * model name, or for one client by a client route. Nothing automatic
+ * may hand a request to it.
+ *
+ * It does not ask whether a tier would propose the model for this
+ * request. A model whose only tag is one the extractor never emits,
+ * or TAG_VISION on a request with no image, is claimed, and so it
+ * passes.
+ *
+ * This is the ONE place that question is answered. The last resort
+ * asks it, so running out of candidates cannot reach a model the
+ * config leaves unclaimed.
+ */
+function mayRouteAutomatically(modelId, config) {
+    const model = findModel(modelId, config);
+
+    if (model === null) {
+        return false;
+    }
+
+    if (modelId === config.global_default_model) {
+        return true;
+    }
+
+    const capabilities = model.capabilities || [];
+
+    if (capabilities.length > 0) {
+        return true;
+    }
+
+    return collectPersonaDefaults(config.personas).has(modelId);
+}
+
+/**
  * The model to use once every candidate was skipped, or null.
  *
  * The global default if it can serve the request; otherwise the
@@ -443,15 +540,20 @@ function canServe(model, estimatedTokens, required) {
  * headroom. Before this, exhaustion returned the global default
  * unconditionally — even when it had just been skipped as too small,
  * or could not see the image the request carried.
+ *
+ * Only a model automatic routing may pick is considered. This once
+ * chose among every catalog model, so a request too big for its
+ * candidates reached a model the config kept out of routing.
  */
 function lastResort(estimatedTokens, required, config) {
-    const preferred = config.catalog[config.global_default_model];
+    const preferred = findModel(config.global_default_model, config);
 
     if (preferred && canServe(preferred, estimatedTokens, required)) {
         return config.global_default_model;
     }
 
     const usable = Object.entries(config.catalog)
+        .filter(([modelId]) => mayRouteAutomatically(modelId, config))
         .filter(([, model]) => canServe(model, estimatedTokens, required))
         .sort(([aId, a], [bId, b]) =>
             b.max_context - a.max_context || aId.localeCompare(bId)
@@ -464,14 +566,45 @@ function lastResort(estimatedTokens, required, config) {
     return usable[0][0];
 }
 
-function describeNoFit(estimatedTokens, required, config) {
-    const largest = Math.max(
-        ...Object.values(config.catalog).map((model) => model.max_context),
-    );
+/**
+ * The models that could take the request and that automatic routing
+ * may not pick, by name. When the last resort finds nothing, these
+ * are why: the catalog had room, and the config keeps it for requests
+ * that ask by name.
+ * @returns {string[]}
+ */
+function listHeldBack(estimatedTokens, required, config) {
+    return Object.entries(config.catalog)
+        .filter(([modelId]) => !mayRouteAutomatically(modelId, config))
+        .filter(([, model]) => canServe(model, estimatedTokens, required))
+        .map(([modelId]) => modelId)
+        .sort((a, b) => a.localeCompare(b));
+}
 
+/**
+ * What a client reads when no model routing may pick can take the
+ * request. With a model held back that could have, the catalog is not
+ * too small, and the message says what is true instead: the model is
+ * named, with why routing did not use it.
+ */
+function describeNoFit(estimatedTokens, required, config, heldBack) {
     const needs = required.length > 0
         ? ` and claims ${required.join(" and ")}`
         : "";
+
+    if (heldBack.length > 0) {
+        const names = heldBack.map((modelId) => `'${modelId}'`).join(", ");
+
+        return `No model that automatic routing may pick fits a ` +
+            `request of about ${estimatedTokens} tokens${needs}. Large ` +
+            `enough, but reachable by name only: ${names}. A model ` +
+            `with no capabilities that is not a default model is kept ` +
+            `out of automatic routing.`;
+    }
+
+    const largest = Math.max(
+        ...Object.values(config.catalog).map((model) => model.max_context),
+    );
 
     return `No model in this Saxby catalog fits a request of about ` +
         `${estimatedTokens} tokens${needs}. The largest context ` +
@@ -480,14 +613,19 @@ function describeNoFit(estimatedTokens, required, config) {
 
 /**
  * Picks the first candidate that fits, falling back to a last resort
- * that can still serve the request, or refusing when none can.
+ * that can still serve the request, or refusing when no model routing
+ * may pick can.
+ *
+ * `skipped` names every model that was considered and turned down,
+ * each with its reason: the candidates, and on a refusal any model
+ * with room that the last resort may not pick.
  * @param {string[]} required - Requirement tags the model must meet.
  */
 export function selectModel(intent, estimatedTokens, config, required = []) {
     const skipped = [];
 
     for (const modelId of intent.candidates) {
-        const model = config.catalog[modelId];
+        const model = findModel(modelId, config);
 
         if (!model) {
             skipped.push({ modelId, reason: "not in catalog" });
@@ -512,11 +650,20 @@ export function selectModel(intent, estimatedTokens, config, required = []) {
         return { model: fallback, skipped, exhausted: true };
     }
 
+    //  Nothing routing may pick can take it. A model that could, and
+    //  is kept for requests by name, is recorded with that reason, so
+    //  the refusal never reads as a catalog with no room.
+    const heldBack = listHeldBack(estimatedTokens, required, config);
+
+    for (const modelId of heldBack) {
+        skipped.push({ modelId, reason: HELD_BACK_REASON });
+    }
+
     return {
         model: null,
         skipped,
         exhausted: true,
-        refusal: describeNoFit(estimatedTokens, required, config),
+        refusal: describeNoFit(estimatedTokens, required, config, heldBack),
     };
 }
 
@@ -542,8 +689,9 @@ function describeRefusal(unmet) {
 }
 
 /**
- * A refused decision. `skipped` lists the candidates that were tried
- * and rejected; a refusal before any were tried lists none, so the
+ * A refused decision. `skipped` lists the models that were considered
+ * and rejected: the candidates, and any model the last resort had to
+ * pass over. A refusal before any were tried lists none, so the
  * decision never names a model that was not considered.
  */
 function refuse(intent, extracted, route, refusal, skipped = []) {
@@ -627,7 +775,7 @@ function resolveClientRoute(intent, extracted, config, client) {
 
     const problems = describeClientRouteProblems(
         modelId,
-        config.catalog[modelId],
+        findModel(modelId, config),
         extracted.metrics.estimatedTokens,
         requiredTags(extracted.tags),
     );
@@ -691,8 +839,8 @@ function resolveClientRoute(intent, extracted, config, client) {
  *     then no client route applies.
  * @returns {Promise<{tier, route, model, candidates, scores,
  *     abstentions, skipped, exhausted, prompt, semantic, refusal}>}
- *     `model` is null and `refusal` says why when nothing can serve
- *     the request.
+ *     `model` is null and `refusal` says why when no model routing
+ *     may pick can serve the request.
  */
 export async function resolvePipeline(
     extracted,
@@ -753,7 +901,7 @@ export async function resolvePipeline(
             }
 
             if (semanticResult.matched) {
-                const persona = config.personas[semanticResult.label];
+                const persona = findPersona(semanticResult.label, config);
 
                 //  A persona can be deleted while its vectors remain
                 //  cached until the next warm-up prunes them.
