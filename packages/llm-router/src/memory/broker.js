@@ -387,6 +387,13 @@ export function createBroker(options) {
     }
 
     async function askRunners() {
+        //  A backend with no runners to tell apart leaves the method
+        //  out. That is "names no runner", not a read that failed, so
+        //  every model is sized as it was before runners were read.
+        if (typeof backend.fetchRunners !== "function") {
+            return { runners: NO_RUNNERS, runnersError: null };
+        }
+
         try {
             const runners = await backend.fetchRunners(upstreamUrl);
 
