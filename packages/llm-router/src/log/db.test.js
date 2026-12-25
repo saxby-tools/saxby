@@ -424,6 +424,43 @@ Deno.test({
 });
 
 //  =====================================================================
+//  The client mix
+//  =====================================================================
+//  bypass and raw rows are traffic, so v_client_mix counts them. They
+//  are never estimated, so est_tokens is 0 there, and the average
+//  estimate must not take those zeros for small prompts.
+
+const SELECT_MIX = "SELECT client_id, requests, avg_est_tokens " +
+    "FROM v_client_mix ORDER BY client_id";
+
+Deno.test({
+    name: "log — the client mix averages only the rows that were estimated",
+    sanitizeResources: false,
+    fn: async () => {
+        const log = await openLog();
+
+        //  Two routed requests, and two that named their model.
+        await recordSized(log, { client: "agent", est: 100 });
+        await recordSized(log, { client: "agent", est: 300 });
+        await recordSized(log, { client: "agent", tier: "bypass", est: 0 });
+        await recordSized(log, { client: "agent", tier: "raw", est: 0 });
+
+        //  A client that only ever names its model.
+        await recordSized(log, { client: "direct", tier: "raw", est: 0 });
+        log.flush();
+
+        assertEquals(log.db.prepare(SELECT_MIX).all(), [
+            { client_id: "agent", requests: 4, avg_est_tokens: 200 },
+
+            //  Nothing was estimated, which is not an estimate of 0.
+            { client_id: "direct", requests: 1, avg_est_tokens: null },
+        ]);
+
+        log.close();
+    },
+});
+
+//  =====================================================================
 //  Privacy
 //  =====================================================================
 
