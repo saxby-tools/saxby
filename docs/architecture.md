@@ -131,6 +131,13 @@ once the guard has let it through:
 `saxby/<model>` and other model names skip steps 2 to 4 but are still
 recorded, as `bypass` and `raw`.
 
+In all three modes, the last change made to the body before step 5 is
+to move each message's audio parts ahead of its other parts
+([`pipeline/audio-first.js`](../packages/llm-router/src/pipeline/audio-first.js)).
+It runs after the `/command` strip, the catalog's `system_prefix` and
+the time note, so nothing can put text back in front of a clip.
+[Routing](routing.md#audio-goes-first) has the reason.
+
 ## The other routes
 
 | Route                    | What it does                                       |
