@@ -1,6 +1,7 @@
 import { assertEquals, assertStringIncludes } from "@std/assert";
 import { Hono } from "@hono/hono";
 import { registerExplainRoutes } from "./explain.js";
+import { CHARS_PER_TOKEN_PROSE } from "../../../pipeline/detect.js";
 
 //  =====================================================================
 //  explain and client routes
@@ -304,4 +305,117 @@ Deno.test("explain — a body with no messages is still a 400", async () => {
         assertEquals(got.status, 400);
         assertStringIncludes(got.answer.error.message, "'messages' array");
     }
+});
+
+//  =====================================================================
+//  explain weighs what the chat route would send
+//  =====================================================================
+//  routes/v1/chat.test.js pins the same sizes on the chat route. These
+//  pin that explain reports the decision the chat route would make
+//  once the time note is counted, and the estimate its row would hold.
+//  Through v0.9.10 neither route counted what Saxby adds.
+
+const HELLO = [{ role: "user", content: "hello" }];
+const HELLO_TOKENS = 2;
+
+const NOTE_ON = { enabled: true, timezone: "UTC", gap_sentence: true };
+
+//  A default too small for a request once the note is on it: 2 tokens
+//  fit in 60, and about 100 more do not.
+function weightConfig(overrides = {}) {
+    return {
+        global_default_model: "small-model",
+        catalog: {
+            "small-model": { name: "small-model", max_context: 60 },
+            "large-model": { name: "large-model", max_context: 32768 },
+        },
+        personas: {},
+        client_names: {},
+        ...overrides,
+    };
+}
+
+Deno.test("explain — the fit check weighs the time note", async () => {
+    const body = { messages: HELLO };
+    const curl = { "User-Agent": "curl/8.7.1" };
+
+    const off = await explain(app(weightConfig()), curl, body);
+
+    assertEquals(off.decision.selected_model, "small-model");
+    assertEquals(off.evidence.metrics.estimatedTokens, HELLO_TOKENS);
+
+    const on = await explain(
+        app(weightConfig({ message_prefix: NOTE_ON })),
+        curl,
+        body,
+    );
+
+    const needed = on.evidence.metrics.estimatedTokens;
+
+    assertEquals(needed > 60, true);
+    assertEquals(on.decision.selected_model, "large-model");
+    assertEquals(on.skipped, [{
+        modelId: "small-model",
+        reason: `context 60 < needed ${needed}`,
+    }]);
+});
+
+Deno.test("explain — a client route is refused for the note too", async () => {
+    const config = weightConfig({
+        client_routes: { grammarcheck: "small-model" },
+        message_prefix: NOTE_ON,
+    });
+
+    const got = await explain(
+        app(config),
+        { "User-Agent": CHECKER },
+        { messages: HELLO },
+    );
+
+    assertEquals(got.decision.tier, "refused");
+    assertStringIncludes(got.decision.refusal, "context window is 60");
+    assertStringIncludes(
+        got.decision.refusal,
+        `about ${got.evidence.metrics.estimatedTokens} tokens`,
+    );
+});
+
+Deno.test("explain — the estimate holds the system_prefix", async () => {
+    const prefix = "Answer in one short sentence, in plain words.";
+
+    const config = weightConfig({
+        global_default_model: "large-model",
+        catalog: {
+            "large-model": {
+                name: "large-model",
+                max_context: 32768,
+                system_prefix: prefix,
+            },
+        },
+    });
+
+    const got = await explain(
+        app(config),
+        { "User-Agent": "curl/8.7.1" },
+        { messages: HELLO },
+    );
+
+    assertEquals(got.decision.selected_model, "large-model");
+    assertEquals(
+        got.evidence.metrics.estimatedTokens,
+        HELLO_TOKENS + Math.ceil(prefix.length / CHARS_PER_TOKEN_PROSE),
+    );
+});
+
+//  explain sizes the note and adds nothing: the prompt it reports is
+//  the one the client sent.
+Deno.test("explain — the prompt it reports carries no note", async () => {
+    const got = await explain(
+        app(weightConfig({ message_prefix: NOTE_ON })),
+        { "User-Agent": "curl/8.7.1" },
+        { messages: HELLO },
+    );
+
+    assertEquals(got.intent.clean_prompt, "hello");
+    assertEquals(got.evidence.metrics.chars, 5);
 });
