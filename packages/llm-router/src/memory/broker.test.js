@@ -1570,23 +1570,38 @@ Deno.test("mlx — a size_gib added by a reload sizes the model", async () => {
 
 const SPARE = "fixture-spare:latest";
 
-function spareHarness(profile, rows, options = {}) {
-    return harness({
-        config: {
-            catalog: {},
-            semantic: {
-                active: "bge-m3",
-                profiles: {
-                    "bge-m3": { model: "bge-m3", size_gib: 1 },
-                    spare: { model: "fixture-spare", ...profile },
-                    ...options.profiles,
-                },
+//  The config's catalog and semantic sections, with the second
+//  profile as given.
+function spareConfig(profile, options = {}) {
+    return {
+        catalog: options.catalog ?? {},
+        semantic: {
+            active: "bge-m3",
+            profiles: {
+                "bge-m3": { model: "bge-m3", size_gib: 1 },
+                spare: { model: "fixture-spare", ...profile },
+                ...options.profiles,
             },
         },
+    };
+}
+
+function spareHarness(profile, rows, options = {}) {
+    return harness({
+        config: spareConfig(profile, options),
         loaded: rows,
         runners: options.runners ?? new Map([[SPARE, "mlx"]]),
         sizes: options.sizes,
     });
+}
+
+//  What a saved edit of the second profile hands the broker.
+function reloadSpare(broker, profile) {
+    const next = testConfig(spareConfig(profile));
+
+    next.upstream_url = "http://ollama.test";
+
+    broker.reconfigure(next);
 }
 
 function spareRow(gib, runner) {
@@ -1648,6 +1663,25 @@ Deno.test("profile — two profiles of one model keep the larger", async () => {
 
         assertEquals(budget.loadedBytes, gibToBytes(5));
     }
+});
+
+Deno.test("profile — a reload reads the profiles' sizes again", async () => {
+    const { broker } = spareHarness({ size_gib: 2 }, [spareRow(1, "mlx")]);
+
+    assertEquals((await broker.snapshot()).budget.loadedBytes, gibToBytes(2));
+
+    //  A larger size_gib is the new floor at the next decision...
+    reloadSpare(broker, { size_gib: 6 });
+
+    assertEquals((await broker.snapshot()).budget.loadedBytes, gibToBytes(6));
+
+    //  ...and one taken away leaves the MLX model with no size at all.
+    reloadSpare(broker, {});
+
+    const { budget } = await broker.snapshot();
+
+    assertEquals(budget.freeBytes, null);
+    assertStringIncludes(budget.unknowns[0], `'${SPARE}' is loaded on`);
 });
 
 //  The rule stops at a loaded model. Before its model loads, a profile
