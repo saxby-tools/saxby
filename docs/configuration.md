@@ -206,7 +206,9 @@ backend.
 one, or added as a new first message. Several local models honor
 only the first system message. Whatever was applied is recorded in
 the decision log, so a response shaped by an injected prompt is never
-invisible.
+invisible. Its size is added to the request's logged estimate, but
+the check that a request fits a model does not count it yet; see
+[Fitting the context window](routing.md#fitting-the-context-window).
 
 **An embedding model must never be in the catalog.** Anything in the
 catalog can be picked as a chat target, and an embedder cannot answer
@@ -450,7 +452,9 @@ scheme as the prompt hash: the conversation's first user message,
 each message, and the time. Never text. A conversation idle for
 ninety days is dropped from it. The table is observability's: with no
 decision log, every message gets the arrival time, and `--verbose`
-prints a `NOTE` line saying so.
+prints a `NOTE` line saying so. A request Saxby refuses is not
+stamped, so it leaves no time behind: a message is first seen when a
+request that carries it is sent.
 
 A message with a sound clip keeps the clip first. The note goes in
 front of the message's text, behind the audio; see
@@ -458,7 +462,13 @@ front of the message's text, behind the audio; see
 
 The decision log records that the note was on (`message_prefix`) and
 the gap in hours the latest note named (`message_prefix_gap_hours`),
-never the note's text: when you were at the keyboard is yours.
+never the note's text: when you were at the keyboard is yours. The
+row of a request that was never sent reads as off, since nothing was
+stamped.
+
+The notes make a request larger, and Saxby counts them when it checks
+that a request fits a model; see
+[Fitting the context window](routing.md#fitting-the-context-window).
 
 Edits apply on save. `config generate` does not ask about it; add the
 block by hand.
@@ -546,10 +556,9 @@ to the backend; [Audio goes first](routing.md#audio-goes-first) says
 why. The row's `audio_moved` column holds how many messages that
 changed: a number, and nothing from any message. 0 means nothing was
 moved. A row written before Saxby did this has NULL there. No setting
-turns the move off. The count describes the body Saxby built, and the
-row's `outcome` says whether that body was sent: a request refused by
-routing or by the memory gate keeps its count and never reached the
-backend.
+turns the move off. The count describes a body that was sent: a
+request refused by routing or by the memory gate was never rewritten,
+and its row holds 0.
 
 **Who called through a proxy is off unless you turn it on.** A
 request that came in through a [trusted proxy](#trusted-proxies)
@@ -644,7 +653,8 @@ Three rules:
   `saxby/<model>` or a raw name.
 - What Saxby added is stored on the row, in the `client_defaults`
   column, and printed by `--verbose` as a `DEFAULT` line. A row with
-  nothing there was sent as the client wrote it.
+  nothing there was sent as the client wrote it, or was refused and
+  never sent.
 
 Only `"none"` is accepted because it is the only value safe on every
 model. Ollama answers 400 to any other value when the model has no
