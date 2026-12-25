@@ -864,6 +864,117 @@ Deno.test({
 });
 
 //  =====================================================================
+//  What Saxby added, written when the body is sent
+//  =====================================================================
+//  A row is inserted when the decision is made, before the memory
+//  gate, and the body is rewritten only once the request is going
+//  upstream. sent() carries what was added to the row then. A row it
+//  is never called for, a request refused or one that died waiting,
+//  goes on saying nothing was added.
+
+const SELECT_ADDED = "SELECT system_prefix AS s, client_defaults AS d, " +
+    "message_prefix AS p, message_prefix_gap_hours AS g, " +
+    "audio_moved AS m, outcome AS o FROM decision_log ORDER BY id";
+
+const ADDED = {
+    systemPrefix: "Be brief.",
+    clientDefaults: { reasoning_effort: "none" },
+    messagePrefix: { gapHours: 27.5 },
+    audioMoved: 2,
+};
+
+const NOTHING_ADDED = {
+    systemPrefix: null,
+    clientDefaults: null,
+    messagePrefix: null,
+    audioMoved: 0,
+};
+
+Deno.test({
+    name: "log — what Saxby added lands on the row when the body is sent",
+    sanitizeResources: false,
+    fn: async () => {
+        const log = await openLog();
+
+        const rewritten = log.record(await entryFor(log, "hello"));
+        const asItCame = log.record(await entryFor(log, "hello"));
+        const refused = log.record(await entryFor(log, "hello"));
+
+        //  Never sent, and never closed: a request that died waiting.
+        log.record(await entryFor(log, "hello"));
+
+        log.sent(rewritten, ADDED);
+        log.sent(asItCame, NOTHING_ADDED);
+
+        log.complete(rewritten, { outcome: "completed" });
+        log.complete(asItCame, { outcome: "completed" });
+        log.complete(refused, { outcome: "memory_refused" });
+        log.flush();
+
+        const nothing = { s: null, d: null, p: 0, g: null, m: 0 };
+
+        assertEquals(log.db.prepare(SELECT_ADDED).all(), [
+            {
+                s: "Be brief.",
+                d: '{"reasoning_effort":"none"}',
+                p: 1,
+                g: 27.5,
+                m: 2,
+                o: "completed",
+            },
+            { ...nothing, o: "completed" },
+            { ...nothing, o: "memory_refused" },
+            { ...nothing, o: null },
+        ]);
+
+        assertEquals(log.stats().dropped, 0);
+
+        log.close();
+    },
+});
+
+//  Whether the note was on and the gap it named are two columns, and
+//  a note with no sentence about time away has no gap.
+Deno.test({
+    name: "log — a time note with no gap is on, with nothing beside it",
+    sanitizeResources: false,
+    fn: async () => {
+        const log = await openLog();
+        const logId = log.record(await entryFor(log, "hello"));
+
+        log.sent(logId, {
+            ...NOTHING_ADDED,
+            messagePrefix: { gapHours: null },
+        });
+        log.flush();
+
+        const [row] = log.db.prepare(SELECT_ADDED).all();
+
+        assertEquals(row.p, 1);
+        assertEquals(row.g, null);
+
+        log.close();
+    },
+});
+
+//  With no decision log the route has no id to pass, and a write for
+//  no row must queue nothing.
+Deno.test({
+    name: "log — sent for no row writes nothing",
+    sanitizeResources: false,
+    fn: async () => {
+        const log = await openLog();
+
+        log.sent(undefined, ADDED);
+        log.sent(null, ADDED);
+
+        assertEquals(log.stats().pending, 0);
+
+        log.close();
+    },
+});
+
+//  =====================================================================
 //  Who called through a proxy
 //  =====================================================================
 //  The guard's judgement of a proxied caller (security/guard.test.js
