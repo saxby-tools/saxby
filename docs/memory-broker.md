@@ -7,8 +7,10 @@ memory. Put `saxby reserve` in front of a heavy command:
 saxby reserve --gib 12 -- upscayl-bin -i in.png -o out.png
 ```
 
-The job waits until 12 GiB is free, then runs with PyTorch capped at
-12 GiB. It never takes the space of a model you marked as pinned. If
+The job waits until 12 GiB is free, then runs. On macOS it runs with
+PyTorch capped at 12 GiB; on Linux the cap is on the job's system
+RAM, not on a GPU card ([The cap on Linux](#the-cap-on-linux)). It
+never takes the space of a model you marked as pinned. If
 it can't get the memory in time, it is refused with a reason. If
 saxbyd can't be asked at all, the job does not run.
 
@@ -197,8 +199,11 @@ nothing is admitted. The refusal says which term:
 - a model Saxby is loading has no known size
 
 A ceiling that cannot be measured and a pinned model with no size,
-on any runner, are config gaps: waiting cannot fill them, so a job is
-refused at once rather than after `wait_timeout_s`. The rest may
+on any runner, are treated as config gaps: a job is refused at once
+rather than after `wait_timeout_s`. On macOS waiting cannot fill
+either. On Linux a ceiling can also be unknown for one reading, when
+`nvidia-smi` fails or is slow once; that job is refused at once all
+the same, and running it again reads again. The rest may
 clear in time, so a job waits for them. The backend may answer on the
 next poll, a loaded model goes when the backend unloads it, and a
 load ends with its request.
@@ -798,10 +803,14 @@ and the driver, so do not rely on the cap there either. On Linux the
 ledger is what keeps a reservation, and nothing caps what a job holds
 on a card.
 
-What the cap does stop is the job's own RAM. The limit is the size
+What the cap does hold is the job's own RAM. The limit is the size
 you reserved for the GPU, so a job that needs more system RAM than
-that is stopped by the kernel at the cap, whatever it holds on the
-card.
+that runs into the cap, whatever it holds on the card. What happens
+then depends on swap. With swap on, the kernel first moves the job's
+memory out to swap, and the job slows down and keeps growing there.
+It is stopped only when nothing more can be moved, or at the cap
+where there is no swap. A hard stop at the cap would need
+`MemorySwapMax=0` as well, which Saxby does not set.
 
 The cap is set only when all of these hold. Otherwise
 `saxby reserve` says which one failed and runs the job without the
@@ -822,10 +831,14 @@ cat /sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/cgroup.c
 With `--scope`, `systemd-run` does not start the job as a child. It
 becomes the job. So the process `saxby reserve` holds, and saxbyd
 checks with `kill -0`, is the job itself, and its exit code and
-signals pass straight through, as on macOS. Three things differ:
+signals pass straight through, as on macOS. Four things differ:
 
 - A command that cannot be started is reported by `systemd-run` with
   its own exit code, not 127.
+- `systemd-run` itself can fail after the checks above pass, when the
+  user manager will not make the scope. The job then never runs, and
+  `saxby reserve` exits with `systemd-run`'s code, which reads as the
+  job's own. Only `systemd-run`'s message on stderr tells them apart.
 - `systemd-run` prints the scope's name before the job starts.
 - The scope belongs to your systemd user manager, which stops when
   you log out of your last session. A job still running then is
