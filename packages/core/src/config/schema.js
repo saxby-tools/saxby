@@ -381,6 +381,24 @@ export const SaxbyConfigSchema = v.strictObject({
         ),
         {},
     ),
+    //  Keyed by client signature, as client_defaults is. A client
+    //  named here goes to this one catalog model whenever it asks for
+    //  `saxby`, and tiers 2 and 3 do not run for it. What the request
+    //  says still wins: a `saxby/<model>` name or a /command.
+    //  validateConfig checks the model is one the catalog holds.
+    client_routes: v.optional(
+        v.record(
+            v.pipe(
+                v.string(),
+                v.regex(
+                    CLIENT_SIGNATURE,
+                    "a client signature is lowercase, such as 'leantype'",
+                ),
+            ),
+            v.string("a client route names one catalog model"),
+        ),
+        {},
+    ),
     //  Every user message gets a note saying when it was first seen,
     //  in the user's zone. Applied on save, like client_defaults.
     message_prefix: v.optional(MessagePrefixSchema, {}),
@@ -408,6 +426,25 @@ export const SaxbyConfigSchema = v.strictObject({
         [],
     ),
 });
+
+/**
+ * The name of the semantic profile whose embedder is this model, or
+ * null. An embedder cannot answer a chat request. `config generate`
+ * keeps embedders out of the catalog, but nothing stops a catalog
+ * edited by hand from listing one, so a client route, which names a
+ * model outright, is checked against every profile.
+ */
+function findEmbedderProfile(config, modelId) {
+    const profiles = config.semantic?.profiles || {};
+
+    for (const [name, profile] of Object.entries(profiles)) {
+        if (profile.model === modelId) {
+            return name;
+        }
+    }
+
+    return null;
+}
 
 /**
  * Asserts referential integrity across the config object.
@@ -440,6 +477,28 @@ function validateReferentialIntegrity(config) {
             throw new Error(
                 `semantic.active '${config.semantic.active}' is not ` +
                     `one of semantic.profiles`,
+            );
+        }
+    }
+
+    // 4. Check each client route's model. The message names the
+    //    signature, since that is the line to fix.
+    for (const [signature, modelId] of Object.entries(config.client_routes)) {
+        if (!catalogKeys.has(modelId)) {
+            throw new Error(
+                `client_routes.${signature} '${modelId}' is not in ` +
+                    `the catalog`,
+            );
+        }
+
+        const embedderProfile = findEmbedderProfile(config, modelId);
+
+        if (embedderProfile !== null) {
+            throw new Error(
+                `client_routes.${signature} '${modelId}' is the ` +
+                    `embedding model of semantic.profiles.` +
+                    `${embedderProfile}, and an embedder cannot answer ` +
+                    `a chat request`,
             );
         }
     }
