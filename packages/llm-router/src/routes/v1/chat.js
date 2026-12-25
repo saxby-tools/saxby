@@ -4,6 +4,11 @@ import { resolvePipeline } from "../../pipeline/resolve.js";
 import { classifyModel } from "../../pipeline/model-name.js";
 import { moveAudioFirst } from "../../pipeline/audio-first.js";
 import { checkChatBody } from "../../pipeline/body-check.js";
+import {
+    estimateNoteTokens,
+    estimatePrefixTokens,
+    withAddedTokens,
+} from "../../pipeline/added-weight.js";
 import { startTrace } from "../../observability/trace.js";
 import { observeResponse } from "../../observability/stream.js";
 import { identifyClient } from "../../log/client.js";
@@ -538,7 +543,15 @@ export function registerChatRoutes(app) {
 
         //  ---- Smart routing: model === "saxby" ----------------------
         if (requested.mode === "route") {
-            const extracted = extractIntent(body, config);
+            //  The time note is counted before the tiers run, so the
+            //  fit check weighs the request as it will be sent and
+            //  not as it came. Sized, not built: no log is read and
+            //  nothing is awaited (pipeline/added-weight.js).
+            const extracted = withAddedTokens(
+                extractIntent(body, config),
+                estimateNoteTokens(body, config, receivedAt),
+            );
+
             tracer.extract(extracted);
 
             //  Async now: Tier 3 makes one embedding call, but only
@@ -571,8 +584,15 @@ export function registerChatRoutes(app) {
             }
 
             targetModel = decision.model;
-            intent = extracted;
             prompt = extracted.cleanPrompt;
+
+            //  The picked model's system_prefix goes on the row's
+            //  estimate now that there is a model to read it from.
+            //  The fit check above weighed each candidate without it.
+            intent = withAddedTokens(
+                extracted,
+                estimatePrefixTokens(config, targetModel),
+            );
 
             if (extracted.override) {
                 if (extracted.promptIndex >= 0) {
