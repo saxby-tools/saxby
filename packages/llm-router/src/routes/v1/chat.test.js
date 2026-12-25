@@ -1918,6 +1918,52 @@ Deno.test("weight — the row's estimate holds the system_prefix", async () => {
     );
 });
 
+//  The fit check charges each candidate its own prefix, and what it
+//  weighs for the model it picks is the row's estimate. A window of
+//  exactly that size takes the request; one token less, and the
+//  model's own prefix is what no longer fits it. Through v0.9.10 the
+//  check weighed 2 tokens here and sent the request to a model it
+//  overflowed. Were the prefix counted twice, the first half would
+//  be skipped too.
+Deno.test("weight — the fit check weighs the system_prefix", async () => {
+    const prefix = "Be brief. ".repeat(40);
+    const needed = HELLO_TOKENS + tokensFor(prefix.length);
+
+    function prefixed(maxContext) {
+        return weightConfig({
+            catalog: {
+                "small-model": {
+                    name: "small-model",
+                    max_context: maxContext,
+                    system_prefix: prefix,
+                },
+                "large-model": { name: "large-model", max_context: 32768 },
+            },
+        });
+    }
+
+    const fits = await askForWeight(prefixed(needed), { messages: HELLO });
+
+    assertEquals(fits.sent[0].model, "small-model");
+    assertEquals(fits.entry.decision.skipped, []);
+    assertEquals(fits.entry.intent.metrics.estimatedTokens, needed);
+
+    const over = await askForWeight(
+        prefixed(needed - 1),
+        { messages: HELLO },
+    );
+
+    assertEquals(over.sent[0].model, "large-model");
+    assertEquals(over.entry.decision.exhausted, true);
+    assertEquals(over.entry.decision.skipped, [{
+        modelId: "small-model",
+        reason: `context ${needed - 1} < needed ${needed}`,
+    }]);
+
+    //  The model that took it has no prefix, so the row holds none.
+    assertEquals(over.entry.intent.metrics.estimatedTokens, HELLO_TOKENS);
+});
+
 //  A bypass or raw request is never estimated, whatever is added to
 //  it: its row holds zeros, as docs/routing.md says.
 Deno.test("weight — a bypass or raw request stays unmeasured", async () => {
