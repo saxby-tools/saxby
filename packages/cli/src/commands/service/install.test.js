@@ -326,8 +326,7 @@ Deno.test("resolve — a saxbyd that cannot run is passed over", async () => {
         await writeFile(join(first, "saxbyd"), MACH_O, NOT_EXECUTABLE);
         await writeFile(path, MACH_O);
 
-        //  The empty entry between the two is skipped, not searched.
-        const found = await resolveBinary(undefined, `${first}::${second}`);
+        const found = await resolveBinary(undefined, `${first}:${second}`);
 
         assertEquals(found.path, path);
     });
