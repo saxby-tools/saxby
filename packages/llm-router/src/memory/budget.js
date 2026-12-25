@@ -61,6 +61,10 @@ const MAX_CEILING_BYTES = 2 ** 46;
  * @property {"loaded" | "measured" | "size_gib" | "unknown"} source
  * @property {string | null} runner - The runner the backend names for
  *     the model, or null when it names none.
+ * @property {string} [alias] - Only on a model of no known size: the
+ *     same name in another case, as the config spells it where it
+ *     gives a size_gib. Such a size_gib raises a size that is known
+ *     and never stands in for one that is not (broker.js, foldSizes).
  */
 
 /**
@@ -72,9 +76,9 @@ const MAX_CEILING_BYTES = 2 ** 46;
  * @property {ModelTerm[]} loaded - Not pinned.
  * @property {number} reservedBytes - Every job, plus every forwarded
  *     load of known size the backend does not list yet.
- * @property {{ model: string, runner: string | null }[]} unknownLoads -
- *     Forwarded loads the backend does not list yet whose models have
- *     no known size.
+ * @property {{ model: string, runner: string | null,
+ *     alias?: string }[]} unknownLoads - Forwarded loads the backend
+ *     does not list yet whose models have no known size.
  * @property {string | null} residencyError - Why the backend could
  *     not say what it has loaded, or null when it did.
  * @property {string | null} runnersError - Why the backend could not
@@ -101,6 +105,20 @@ function isOnMlx(term) {
     return term.runner === RUNNER_MLX;
 }
 
+//  Said at the end of every sentence about a size the broker does
+//  not have, when the config gives a size_gib to the same name in
+//  another case. Without it the sentence tells the operator to give
+//  the model a size_gib they have already written, under a spelling
+//  the backend does not use. Empty when there is no such spelling.
+function describeAlias(term) {
+    if (!term.alias) {
+        return "";
+    }
+
+    return `; the config gives size_gib to '${term.alias}', which ` +
+        `differs only in case, so spell the two the same way`;
+}
+
 /**
  * The sentence for a model on the MLX runner with no size_gib, said
  * of the model alone. Exported so the reservations report gives the
@@ -122,11 +140,12 @@ export function describeMlxGap(model) {
  */
 export function describePinnedGap(term) {
     if (isOnMlx(term)) {
-        return `pinned model ${describeMlxGap(term.model)}`;
+        return `pinned model ${describeMlxGap(term.model)}` +
+            describeAlias(term);
     }
 
     return `pinned model '${term.model}' has no known size; load it ` +
-        `once, whole, or give it size_gib`;
+        `once, whole, or give it size_gib` + describeAlias(term);
 }
 
 /**
@@ -138,29 +157,30 @@ export function describePinnedGap(term) {
 export function describeLoadedGap(term) {
     if (isOnMlx(term)) {
         return `'${term.model}' is loaded on Ollama's MLX runner and ` +
-            `has no size_gib: ${MLX_GAP}`;
+            `has no size_gib: ${MLX_GAP}` + describeAlias(term);
     }
 
-    return `'${term.model}' is loaded with no known size`;
+    return `'${term.model}' is loaded with no known size` +
+        describeAlias(term);
 }
 
 function describeLoadingGap(load) {
     if (isOnMlx(load)) {
         return `'${load.model}' is loading on Ollama's MLX runner and ` +
-            `has no size_gib: ${MLX_GAP}`;
+            `has no size_gib: ${MLX_GAP}` + describeAlias(load);
     }
 
     return `'${load.model}' is loading with no known size: it has not ` +
-        `been seen loaded and has no size_gib`;
+        `been seen loaded and has no size_gib` + describeAlias(load);
 }
 
 function describeTargetGap(target) {
     if (isOnMlx(target)) {
-        return describeMlxGap(target.model);
+        return describeMlxGap(target.model) + describeAlias(target);
     }
 
     return `'${target.model}' has no known size: it has not been seen ` +
-        `loaded and has no size_gib`;
+        `loaded and has no size_gib` + describeAlias(target);
 }
 
 //  The sentence for a pinned model the load gate cannot let through,
@@ -171,11 +191,12 @@ function describePinnedTargetGap(target) {
     const head = `'${target.model}' is pinned, but no space is held for it`;
 
     if (isOnMlx(target)) {
-        return `${head}: ${describeMlxGap(target.model)}`;
+        return `${head}: ${describeMlxGap(target.model)}` +
+            describeAlias(target);
     }
 
     return `${head}: it has no known size; give it size_gib, or load ` +
-        `it once, whole, while no job holds memory`;
+        `it once, whole, while no job holds memory` + describeAlias(target);
 }
 
 //  Why a number cannot be the ceiling, worded to end "a ceiling of N
