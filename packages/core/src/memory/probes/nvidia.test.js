@@ -1,5 +1,5 @@
 import { assertEquals, assertStringIncludes } from "@std/assert";
-import { NvidiaMemoryProbe, parseCards } from "./nvidia.js";
+import { NvidiaMemoryProbe, parseCards, runProgram } from "./nvidia.js";
 
 //  =====================================================================
 //  Fixtures
@@ -225,6 +225,16 @@ Deno.test("nvidia — a driver that is not loaded says so", async () => {
     assertEquals(reading.usedSource, reading.ceilingSource);
 });
 
+Deno.test("nvidia — a failed run's numbers are not trusted", async () => {
+    //  Readable numbers beside a non-zero exit are still a failure:
+    //  the program said so itself.
+    const reading = await read(ran(ONE_CARD, 1));
+
+    assertEquals(reading.ceilingBytes, null);
+    assertEquals(reading.usedBytes, null);
+    assertStringIncludes(reading.ceilingSource, 'exited 1: "4096, 312"');
+});
+
 Deno.test("nvidia — an error on stderr is quoted too", async () => {
     const reading = await read(ran("", 255, "Unknown Error\n"));
 
@@ -329,4 +339,199 @@ Deno.test("nvidia — never picked off Linux, driver unasked", () => {
 
     assertEquals(picked, false);
     assertEquals(asked, false);
+});
+
+//  =====================================================================
+//  The runner
+//  =====================================================================
+//  read() above is handed a made-up result. These run the real
+//  runner, with the one call that starts a program passed in, and
+//  once with nothing passed in at all.
+
+const SMI_PATH = "/usr/bin/nvidia-smi";
+
+//  A short limit, so the tests that wait for it are quick.
+const SHORT_MS = 10;
+
+//  True when this test run may start nvidia-smi, as under `-A`. The
+//  suite's own task grants /bin/kill and nothing else.
+const MAY_RUN_SMI = Deno.permissions.querySync({
+    name: "run",
+    command: SMI_PATH,
+}).state === "granted";
+
+function bytes(text) {
+    return new TextEncoder().encode(text);
+}
+
+function exited(code, stdout, stderr = "") {
+    return { code, stdout: bytes(stdout), stderr: bytes(stderr) };
+}
+
+function pause(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+//  A runner that lost its time limit would never answer, and a plain
+//  await on it would hang the whole suite. This gives up instead, so
+//  the test fails.
+const STILL_WAITING = "the runner is still waiting";
+const GIVE_UP_MS = 2000;
+
+async function answerOf(running) {
+    let timer = null;
+
+    const gaveUp = new Promise((resolve) => {
+        timer = setTimeout(() => resolve(STILL_WAITING), GIVE_UP_MS);
+    });
+
+    try {
+        return await Promise.race([running, gaveUp]);
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+Deno.test("nvidia runner — output comes back as text", async () => {
+    const calls = [];
+
+    const start = (path, args, signal) => {
+        calls.push({ path, args, signal });
+
+        return Promise.resolve(exited(0, ONE_CARD, "a warning\n"));
+    };
+
+    const result = await runProgram(SMI_PATH, ["--query"], start);
+
+    assertEquals(result, {
+        code: 0,
+        stdout: ONE_CARD,
+        stderr: "a warning\n",
+        problem: null,
+    });
+    assertEquals(calls[0].path, SMI_PATH);
+    assertEquals(calls[0].args, ["--query"]);
+
+    //  It answered in time, so it was not told to stop.
+    assertEquals(calls[0].signal.aborted, false);
+});
+
+Deno.test("nvidia runner — a non-zero exit is passed on as is", async () => {
+    const start = () => Promise.resolve(exited(9, DRIVER_NOT_LOADED));
+    const result = await runProgram(SMI_PATH, [], start);
+
+    assertEquals(result.code, DRIVER_NOT_LOADED_CODE);
+    assertEquals(result.stdout, DRIVER_NOT_LOADED);
+    assertEquals(result.problem, null);
+});
+
+Deno.test("nvidia runner — no answer in time ends the wait", async () => {
+    let signal = null;
+
+    //  A program that never answers: stuck inside the driver.
+    const start = (_path, _args, given) => {
+        signal = given;
+
+        return new Promise(() => {});
+    };
+
+    const result = await answerOf(
+        runProgram(SMI_PATH, [], start, SHORT_MS),
+    );
+
+    assertEquals(result, {
+        code: -1,
+        stdout: "",
+        stderr: "",
+        problem: "gave no answer in 0.01 s",
+    });
+
+    //  And the program was told to stop.
+    assertEquals(signal.aborted, true);
+});
+
+Deno.test("nvidia runner — a late failure is held", async () => {
+    //  The program dies after the time ran out. Nobody is waiting for
+    //  it by then, and that must not surface as an unhandled error,
+    //  which would fail this test.
+    const start = () =>
+        new Promise((_resolve, reject) => {
+            setTimeout(() => reject(new Error("died late")), SHORT_MS * 2);
+        });
+
+    const result = await runProgram(SMI_PATH, [], start, SHORT_MS);
+
+    await pause(SHORT_MS * 3);
+
+    assertEquals(result.problem, "gave no answer in 0.01 s");
+});
+
+Deno.test("nvidia runner — a missing program is 'not there'", async () => {
+    const start = () => Promise.reject(new Deno.errors.NotFound("no"));
+    const result = await runProgram(SMI_PATH, [], start);
+
+    assertEquals(result, {
+        code: -1,
+        stdout: "",
+        stderr: "",
+        problem: "is not there",
+    });
+});
+
+Deno.test("nvidia runner — a program off the run list says so", async () => {
+    const start = () => Promise.reject(new Deno.errors.NotCapable("no"));
+    const result = await runProgram(SMI_PATH, [], start);
+
+    assertEquals(result.problem, "is not on the --allow-run list");
+});
+
+Deno.test("nvidia runner — any other start error is named", async () => {
+    const start = () => Promise.reject(new Deno.errors.PermissionDenied("x"));
+    const result = await runProgram(SMI_PATH, [], start);
+
+    assertEquals(result.problem, "could not be started (PermissionDenied)");
+});
+
+Deno.test("nvidia runner — a start that throws is caught", async () => {
+    const start = () => {
+        throw new Deno.errors.NotFound("no");
+    };
+
+    const result = await runProgram(SMI_PATH, [], start);
+
+    assertEquals(result.problem, "is not there");
+});
+
+Deno.test({
+    name: "nvidia runner — the real one is refused off the run list",
+    ignore: MAY_RUN_SMI,
+    fn: async () => {
+        //  Nothing passed in: Deno itself is asked to start nvidia-smi
+        //  and says no, because this test run was not given leave. Deno
+        //  checks its run list before it looks for the program, so the
+        //  answer is the same whether or not the machine has one.
+        const result = await runProgram(SMI_PATH, ["--version"]);
+
+        assertEquals(result, {
+            code: -1,
+            stdout: "",
+            stderr: "",
+            problem: "is not on the --allow-run list",
+        });
+    },
+});
+
+Deno.test({
+    name: "nvidia — read() with nothing passed in says why it can't run",
+    ignore: MAY_RUN_SMI,
+    fn: async () => {
+        const reason = "/usr/bin/nvidia-smi is not on the --allow-run list";
+
+        assertEquals(await NvidiaMemoryProbe.read(), {
+            ceilingBytes: null,
+            ceilingSource: reason,
+            usedBytes: null,
+            usedSource: reason,
+        });
+    },
 });
