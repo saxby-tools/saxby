@@ -154,7 +154,7 @@ function hasSignatureEnds(key) {
     return SIGNATURE_FROM_TITLE.test(key);
 }
 
-//  A key of client_defaults or client_routes.
+//  A key of client_names, client_defaults or client_routes.
 const ClientSignatureSchema = v.pipe(
     v.string(),
     v.regex(
@@ -432,7 +432,14 @@ export const SaxbyConfigSchema = v.strictObject({
     //  backend that meters per user can be given them. One switch for
     //  every route that forwards to the backend.
     forward_user_headers: v.optional(v.boolean(), false),
-    client_names: v.optional(v.record(v.string(), v.string()), {}),
+    //  Keyed by client signature. The name is what the decision log
+    //  shows for that client. Under a key no client can have it would
+    //  never be used, so the key is checked as the two maps below
+    //  check theirs. Through v0.9.10 any key passed.
+    client_names: v.optional(
+        v.record(ClientSignatureSchema, v.string()),
+        {},
+    ),
     //  Keyed by client signature, as client_names is. A client that
     //  cannot be told to send a field itself, such as a phone
     //  keyboard, gets it here. The request's own value always wins.
