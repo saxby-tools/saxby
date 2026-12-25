@@ -23,6 +23,13 @@ const LOGS_DIR = "Library/Logs/saxby";
 const UNLOAD_TIMEOUT_MS = 25_000;
 const UNLOAD_POLL_MS = 250;
 
+//  What every service command says when there is no home folder. The
+//  service file and the logs both live under it.
+const NO_HOME_MESSAGE =
+    "HOME is not set. launchd keeps a user's services under " +
+    "~/Library/LaunchAgents, and without HOME that folder cannot be " +
+    "found. Set HOME and run the command again.";
+
 function domain() {
     return `gui/${Deno.uid()}`;
 }
@@ -93,10 +100,24 @@ export class LaunchdAdapter {
     }
 
     /**
-     * Nothing to check: launchd is always present on macOS.
+     * launchd is always present on macOS, so the one thing to check
+     * is the home folder. The config loads without HOME when
+     * XDG_CONFIG_HOME is set, and the first path built here from a
+     * missing home folder then threw a TypeError: the command ended
+     * in a stack trace, not a message.
+     * @param {string | null} [home] - The home folder. Read from the
+     *     environment when omitted; a test passes its own.
      * @returns {Promise<void>}
+     * @throws {Error} when there is no home folder, with a message for
+     *     whoever ran the command.
      */
-    static async preflight() {}
+    static preflight(home = getHomeDir()) {
+        if (!home) {
+            return Promise.reject(new Error(NO_HOME_MESSAGE));
+        }
+
+        return Promise.resolve();
+    }
 
     /**
      * The launchd label for an instance: `tools.saxby.router` for the

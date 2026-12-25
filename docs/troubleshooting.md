@@ -497,6 +497,128 @@ different `listen_port`.
 Linux only. There is no user service manager here, which is common
 in containers and some minimal installs.
 
+```
+❌ systemctl was not found. Is this a systemd host?
+```
+
+Linux only. Install could not find the `systemctl` program. Either
+the machine does not use systemd, or `PATH` does not reach it. On
+Linux, Saxby installs a `systemd --user` unit and nothing else.
+Without systemd, start `saxbyd` with whatever starts programs on that
+machine. In a container, see [Docker](docker.md).
+
+```
+❌ No service manager is supported on windows.
+```
+
+`saxby service` works with launchd on macOS and `systemd --user` on
+Linux. The last word of the message is the system it found instead,
+and there is nothing for install to write there. Start `saxbyd` with
+that system's own tools, or in a terminal.
+
+```
+❌ HOME is not set. launchd keeps a user's services under ~/Library/LaunchAgents, and without HOME that folder cannot be found. Set HOME and run the command again.
+```
+
+macOS only. The service file and the service's logs live under your
+home folder, and `HOME` is not set where the command ran. Setting
+`XDG_CONFIG_HOME` does not help here: it says where the config is,
+not where launchd keeps services. Every `saxby service` command stops
+this way, before it reads the config or asks launchd anything. Set
+`HOME` and run it again.
+
+Install also reads the instance's config, so it can stop with a
+message from [No config](#no-config) or
+[The config is broken](#the-config-is-broken). A bad `-i` name stops
+it with the message under [Instances](#instances). On Linux, with
+neither `HOME` nor `XDG_CONFIG_HOME` set, it can stop with the one
+under [The shell and the system](#the-shell-and-the-system).
+
+### install stops part way
+
+Every message above comes before install changes anything. These
+come after it has started.
+
+```
+❌ tools.saxby.router is still loaded 25 s after launchctl bootout. Check it with 'launchctl print gui/501/tools.saxby.router'.
+```
+
+macOS only, when a service was already installed. Install unloads the
+old service first and waits for launchd to let it go. After 25
+seconds launchd still held it. The service file was not touched. Run
+the command the message names. Once its answer is
+`Could not find service`, launchd has let go, and
+`saxby service install` goes through.
+
+```
+❌ launchctl bootstrap gui/501 /Users/you/Library/LaunchAgents/tools.saxby.router.plist failed: Bootstrap failed: 5: Input/output error
+```
+
+macOS only. launchd refused a step, and everything after `failed:` is
+launchd's own text. With `bootstrap` in the line, the service file
+was written and launchd would not load it; `saxby service status`
+then shows the file with `Loaded` as `no`. With `bootout` in the
+line, launchd would not unload the old service, and the file was not
+touched. Run `saxby service install` again. If launchd refuses
+again, open an issue with the whole line.
+
+```
+❌ systemctl --user restart saxbyd.service failed: ...
+```
+
+Linux only. A `systemctl` step failed: `daemon-reload`, `enable` or
+`restart`, whichever the line names. Everything after `failed:` is
+systemd's own text. The unit file is written before the first of
+those steps, so it is in place. These say more:
+
+```bash
+systemctl --user status saxbyd
+```
+
+```bash
+journalctl --user -u saxbyd
+```
+
+```
+❌ Permission denied (os error 13): writefile '/Users/you/Library/LaunchAgents/tools.saxby.router.plist'
+```
+
+Install could not make a folder or write the service file. The text
+is the system's own, and the path in it is the one that failed.
+Install writes to `~/Library/LaunchAgents/` and
+`~/Library/Logs/saxby/` on macOS. On Linux it writes to
+`~/.config/systemd/user/`, or to `systemd/user/` under
+`XDG_CONFIG_HOME` when that is set. Make sure your user owns that
+folder and can write to it.
+
+The same kind of line with `readfile` and the config's path, and no
+`❌`, means install could not read the config. That one comes before
+anything is changed.
+
+### install says it is not answering yet
+
+```
+⚠️  Not answering yet. Check the logs: /Users/you/Library/Logs/saxby/tools.saxby.router.out.log
+```
+
+Install did its part: the service file is written and the service
+manager started it. Then install waited 30 seconds, and no newly
+started saxbyd answered for this instance on its port. It is a
+warning, not a refusal, and the command exits 0.
+`saxby service restart` can end the same way.
+
+A first start can take longer than that while Tier 3 embeds its
+exemplars. Ask again in a moment:
+
+```bash
+saxby service status
+```
+
+If the port still does not answer, read the log. On macOS, errors go
+to the `.error.log` file beside the one the message names. On Linux
+the message names a `journalctl` command, not a file. The usual
+causes are under [Saxby will not start](#saxby-will-not-start).
+
 ### restart says nothing is loaded
 
 ```
@@ -564,6 +686,14 @@ command yet. Run `rehash`, or open a new terminal.
 
 **"Background Items Added".** macOS shows this the first time a
 service is installed. It is expected.
+
+**"FATAL: Could not determine user home directory."** Saxby keeps
+its config under `XDG_CONFIG_HOME`, or under `~/.config` when that is
+not set, and here neither it nor `HOME` is set. `saxby` and `saxbyd`
+both stop this way. Set `HOME`, or set `XDG_CONFIG_HOME` to the
+folder that holds `saxby/`. On macOS, set `HOME`: the `saxby service`
+commands need it whatever `XDG_CONFIG_HOME` says, and stop with a
+message of their own, under [install refuses](#install-refuses).
 
 **A downloaded binary will not open on macOS.** Releases after
 v0.9.9 are signed with a Developer ID and notarized, so Gatekeeper

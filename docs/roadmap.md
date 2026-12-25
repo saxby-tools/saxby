@@ -143,6 +143,25 @@ known gaps are issues labelled
           first saw it, in the user's zone, and the latest says how
           long the conversation was away
           ([Message prefix](configuration.md#message-prefix)).
+  - [x] **After v0.9.10** _(not in the original plan: all five were
+        merged on Dec. 25, 2026, and no release holds them yet)_
+    - [x] `saxby service install` runs a compiled `saxbyd` only, and
+          refuses the script a plain `deno install` writes (#31, #91;
+          [Services](services.md#install)).
+    - [x] `v_token_estimate`: a view in the decision log that sets
+          Saxby's token estimate against the backend's count, by
+          month, client and prompt size (#46, #92;
+          [Checking the estimate](routing.md#checking-the-estimate)).
+    - [x] Audio goes first: the audio parts of a message are sent
+          ahead of its other parts, since one model was measured
+          ignoring a clip that came after the text (#93;
+          [Audio goes first](routing.md#audio-goes-first)).
+    - [x] `client_routes`: one client, by its signature, is sent to
+          one model (#94;
+          [Client routes](configuration.md#client-routes)).
+    - [x] The memory broker sizes a model on Ollama's MLX runner by
+          its `size_gib` alone, and admits no job beside one that has
+          none (#45, #95; [The budget](memory-broker.md#the-budget)).
   - [x] **Phase 4 — Documentation** _(last: it documents a surface
         that is still moving until Phase 2 lands)_
     - [x] JSDoc sweep (#26, v0.9.9), consistent across the repo:
@@ -171,3 +190,14 @@ known gaps are issues labelled
           workflow (#24).
     - [x] JSR packages under `@saxby`, published from CI (#25).
     - [x] Quick gaps: #5, #6, #10, #11, #13.
+
+## Not merged yet
+
+Work that is written or designed, and is not on `main`.
+
+- [ ] **The memory broker on Linux** (#36). Draft pull request #96
+      adds ceiling probes for NVIDIA and AMD hardware and a job
+      limiter that uses `systemd-run`. It is tested with fixtures
+      only, and it waits on a run on real hardware.
+- [ ] **More than one backend.** The design is settled. No code is
+      written.
