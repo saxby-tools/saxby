@@ -156,22 +156,41 @@ function describeStartError(err) {
     return `could not be started (${err.name})`;
 }
 
+//  The one place a program is started.
+function startProgram(path, args, signal) {
+    return new Deno.Command(path, {
+        args,
+        stdout: "piped",
+        stderr: "piped",
+        signal,
+    }).output();
+}
+
 /**
  * Runs a program and returns its exit code and output. Never throws
- * and never waits past TIMEOUT_MS: a program that cannot start, is
- * not on the permission list or does not answer in time comes back
+ * and never waits past the time limit: a program that cannot start,
+ * is not on the permission list or does not answer in time comes back
  * with `problem` saying which, so one failed reading never stops a
- * budget.
+ * budget. Exported for its tests.
  * @param {string} path
  * @param {string[]} args
+ * @param {typeof startProgram} [start] - Injected by tests.
+ * @param {number} [timeoutMs] - Injected by tests.
  * @returns {Promise<{ code: number, stdout: string, stderr: string,
  *     problem: string | null }>}
  */
-async function runProgram(path, args) {
-    const timeout = AbortSignal.timeout(TIMEOUT_MS);
+export async function runProgram(
+    path,
+    args,
+    start = startProgram,
+    timeoutMs = TIMEOUT_MS,
+) {
+    //  One signal does both jobs when the time runs out: it ends the
+    //  wait below, and it asks the program to stop. One stuck inside
+    //  the driver may not stop, and is left behind; the wait has ended
+    //  either way.
+    const timeout = AbortSignal.timeout(timeoutMs);
 
-    //  The signal also stops the program, but one stuck inside the
-    //  driver may not die. The wait ends at the timeout either way.
     const expired = new Promise((resolve) => {
         timeout.addEventListener("abort", () => resolve(null), {
             once: true,
@@ -181,24 +200,16 @@ async function runProgram(path, args) {
     let output;
 
     try {
-        const running = new Deno.Command(path, {
-            args,
-            stdout: "piped",
-            stderr: "piped",
-            signal: timeout,
-        }).output();
-
-        //  Its outcome is read through the race below. This keeps a
-        //  late failure, after the timeout won, from going unhandled.
-        running.catch(() => {});
-
-        output = await Promise.race([running, expired]);
+        output = await Promise.race([
+            start(path, args, timeout),
+            expired,
+        ]);
     } catch (err) {
         return failedRun(describeStartError(err));
     }
 
     if (output === null) {
-        return failedRun(`gave no answer in ${TIMEOUT_MS / MS_PER_S} s`);
+        return failedRun(`gave no answer in ${timeoutMs / MS_PER_S} s`);
     }
 
     const decoder = new TextDecoder();
