@@ -1665,6 +1665,44 @@ Deno.test("profile — two profiles of one model keep the larger", async () => {
     }
 });
 
+Deno.test("profile — a model sized twice takes the larger floor", async () => {
+    //  Nothing stops a profile from naming a catalog model, so both
+    //  can give one model a size_gib. Each is a floor, and whichever
+    //  of the two is larger must count, on any runner.
+    for (const runner of ["mlx", "llamacpp"]) {
+        for (const [catalogGib, profileGib] of [[30, 5], [5, 30]]) {
+            const { broker } = spareHarness(
+                { size_gib: profileGib },
+                [spareRow(1, runner)],
+                {
+                    catalog: {
+                        [SPARE]: { pinned: false, size_gib: catalogGib },
+                    },
+                },
+            );
+
+            const { budget } = await broker.snapshot();
+
+            assertEquals(budget.unknowns, []);
+            assertEquals(budget.loaded[0].source, "size_gib");
+            assertEquals(budget.loadedBytes, gibToBytes(30));
+        }
+    }
+});
+
+Deno.test("profile — the catalog's size alone still floors", async () => {
+    //  The profile names the model and gives no size: the catalog's
+    //  floor stands, as it did before profiles were read at all.
+    const { broker } = spareHarness({}, [spareRow(1, "mlx")], {
+        catalog: { [SPARE]: { pinned: false, size_gib: 7 } },
+    });
+
+    const { budget } = await broker.snapshot();
+
+    assertEquals(budget.unknowns, []);
+    assertEquals(budget.loadedBytes, gibToBytes(7));
+});
+
 Deno.test("profile — a reload reads the profiles' sizes again", async () => {
     const { broker } = spareHarness({ size_gib: 2 }, [spareRow(1, "mlx")]);
 
