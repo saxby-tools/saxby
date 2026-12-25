@@ -515,14 +515,22 @@ it finds running, since a job reserved there is invisible here; a
 shared ledger is post-v1 work. The gate is load-bearing; its log
 rows are not.
 
-**saxbyd may start exactly `kill`, `sysctl` and `vm_stat`, by absolute
-path.** It used to start nothing, so a bug in request handling could
-launch no program. The broker needs `kill -0` so that a job whose
-wrapper was force-killed stays counted until the job itself exits —
-the panic above is the case — plus `sysctl` and `vm_stat` to read the
-ceiling and wired memory. `Deno.kill(pid, 0)` would need unrestricted
-`--allow-run`, which is why a program list is used instead. Absolute
-paths, so a changed PATH can't swap one out; Linux needs only `kill`.
+**saxbyd may start exactly `kill`, `sysctl`, `vm_stat` and
+`nvidia-smi`, by absolute path.** It used to start nothing, so a bug
+in request handling could launch no program. The broker needs
+`kill -0` so that a job whose wrapper was force-killed stays counted
+until the job itself exits — the panic above is the case — plus
+`sysctl` and `vm_stat` to read the ceiling and wired memory on macOS,
+and `nvidia-smi` to read an NVIDIA card's total and used memory on
+Linux. No file holds those; the driver gives them out through its own
+tool, so without it every job on such a machine is refused until
+`memory.ceiling_gib` is set by hand (#36). AMD's numbers are sysfs
+files, and reading them starts nothing. `Deno.kill(pid, 0)` would
+need unrestricted `--allow-run`, which is why a program list is used
+instead. Absolute paths, so a changed PATH can't swap one out; Linux
+gets only `kill` and `nvidia-smi`, and a machine that keeps
+`nvidia-smi` anywhere but `/usr/bin` gets an unknown ceiling that
+names the path, never a PATH search.
 **The list is closed**: adding a program needs a stated reason here.
 It lives in `SAXBYD_RUN` in [`scripts/build.js`](scripts/build.js),
 and `deno task dev` takes the same flags.
