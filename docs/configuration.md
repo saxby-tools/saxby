@@ -651,6 +651,12 @@ when it sends an `X-Title` header; see
 "client_names": { "python-httpx": "my-script" }
 ```
 
+The key must be a signature a client could have, and it is checked
+the way a [client default's](#client-defaults) key is. `"OpenClaw"`
+is refused: the signature is `openclaw`, so that name would never be
+used. Through v0.9.10 such a key passed with nothing said. The name
+itself can be any text.
+
 The raw `User-Agent` is stored on every row too, so a name added
 later still applies to old traffic.
 
@@ -667,19 +673,17 @@ signature `client_names` uses:
 }
 ```
 
-A key here, or in `client_routes`, must be a signature a client could
-have. That is lowercase letters, digits, `_`, `.` and `-`. It never
-starts with a hyphen, and it ends with one only if it starts with a
-letter. A signature read from an `X-Title` header may start with a
-digit, as `3d-studio` does. Any other key could never match a
-client, so the config is refused, and the message says which rule
-the key broke:
+A key here, in `client_names` or in `client_routes`, must be a
+signature a client could have. That is lowercase letters, digits,
+`_`, `.` and `-`. It never starts with a hyphen, and it ends with one
+only if it starts with a letter. A signature read from an `X-Title`
+header may start with a digit, as `3d-studio` does. Any other key
+could never match a client, so the config is refused, and the message
+says which rule the key broke:
 
 ```
 - client_defaults.LeanType: a client signature holds only lowercase letters, digits, '_', '.' and '-', such as 'leantype'
 ```
-
-`client_names` keys are not checked this way.
 
 `reasoning_effort` is the only field, and `"none"` is its only value.
 It turns off a model's reasoning for that client. `saxby config
