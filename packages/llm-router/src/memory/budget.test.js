@@ -253,6 +253,59 @@ Deno.test("budget — an MLX load with no size_gib is unknown", () => {
     assertStringIncludes(budget.unknowns[0], MLX_FIX);
 });
 
+//  A size_gib the config gives the same name in another case. The
+//  broker hands the spelling over as `alias` on a model it could not
+//  size, and every sentence about that model ends by naming it.
+const ALIAS = "Fixture-Bare:27B";
+
+const ALIAS_HINT = `; the config gives size_gib to '${ALIAS}', which ` +
+    `differs only in case, so spell the two the same way`;
+
+Deno.test("budget — a size_gib in another case is named", () => {
+    const pinned = { ...BARE_PINNED, alias: ALIAS };
+    const loaded = { ...BARE_LOADED, alias: ALIAS };
+    const loading = { ...BARE_LOADING, alias: ALIAS };
+
+    const budget = computeBudget(terms({
+        pinned: [pinned],
+        loaded: [loaded],
+        unknownLoads: [loading],
+    }));
+
+    assertEquals(budget.freeBytes, null);
+    assertEquals(budget.unknowns, [
+        describePinnedGap(BARE_PINNED) + ALIAS_HINT,
+        describeLoadedGap(BARE_LOADED) + ALIAS_HINT,
+        `'${BARE}' is loading on Ollama's MLX runner and has no ` +
+        `size_gib: what Ollama reports for that runner may be only ` +
+        `what it holds so far; ${MLX_FIX}${ALIAS_HINT}`,
+    ]);
+});
+
+Deno.test("budget — off the MLX runner it is named the same way", () => {
+    const plain = { model: BARE, bytes: null, source: "unknown", runner: null };
+
+    assertEquals(
+        describePinnedGap({ ...plain, alias: ALIAS }),
+        `pinned model '${BARE}' has no known size; load it once, whole, ` +
+            `or give it size_gib${ALIAS_HINT}`,
+    );
+
+    const budget = computeBudget(terms({
+        unknownLoads: [{ model: BARE, runner: null, alias: ALIAS }],
+    }));
+
+    assertEquals(budget.unknowns, [
+        `'${BARE}' is loading with no known size: it has not been seen ` +
+        `loaded and has no size_gib${ALIAS_HINT}`,
+    ]);
+});
+
+Deno.test("budget — with no other spelling nothing is added", () => {
+    assert(!describePinnedGap(BARE_PINNED).includes("differs only in case"));
+    assert(!describeLoadedGap(BARE_LOADED).includes("differs only in case"));
+});
+
 Deno.test("budget — runners that cannot be read make free unknown", () => {
     const budget = computeBudget(terms({ runnersError: "timed out" }));
 
@@ -535,6 +588,33 @@ Deno.test("load — an MLX model with no size_gib waits, with the fix", () => {
         "'voxtral:32k' is on Ollama's MLX runner and has no size_gib",
     );
     assertStringIncludes(got.reason, MLX_FIX);
+});
+
+Deno.test("load — a size_gib in another case is named to a load", () => {
+    const unknown = { bytes: null, source: "unknown", alias: ALIAS };
+
+    const plain = decideLoad(computeBudget(terms()), target(unknown));
+    const onMlx = decideLoad(
+        computeBudget(terms()),
+        target({ ...unknown, runner: "mlx" }),
+    );
+
+    assertEquals(
+        plain.reason,
+        `'voxtral:32k' has no known size: it has not been seen loaded ` +
+            `and has no size_gib${ALIAS_HINT}`,
+    );
+    assertEquals(onMlx.reason, describeMlxGap("voxtral:32k") + ALIAS_HINT);
+
+    //  A pinned target, which is refused at once.
+    const pinned = decideLoad(
+        computeBudget(terms()),
+        target({ ...unknown, pinned: true }),
+    );
+
+    assert(!pinned.fits);
+    assertStringIncludes(pinned.reason, "while no job holds memory");
+    assert(pinned.reason.endsWith(ALIAS_HINT));
 });
 
 Deno.test("load — a model bigger than the room never fits", () => {
