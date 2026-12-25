@@ -6,7 +6,8 @@
 //    free = ceiling - margin - pinned - loaded - reserved
 //
 //    ceiling   the most the GPU may hold (the platform's memory probe,
-//              else memory.ceiling_gib)
+//              else memory.ceiling_gib). A number that cannot be a
+//              ceiling counts as no ceiling at all (checkCeiling)
 //    margin    kept free beyond everything else (memory.margin_gib)
 //    pinned    every pinned model at full size, LOADED OR NOT, so a
 //              job can never take its space
@@ -39,6 +40,16 @@ import { formatGib, RUNNER_MLX } from "@saxby/core";
 const MLX_GAP = `what Ollama reports for that runner may be only ` +
     `what it holds so far; give it size_gib in the config, sized at ` +
     `the context length it is loaded with`;
+
+//  The most the formula takes for a ceiling: 64 TiB. That is all the
+//  memory Linux maps on an x86-64 machine with four-level page tables
+//  ("direct mapping of all physical memory", 64 TB, in the kernel's
+//  Documentation/arch/x86/x86_64/mm.rst). GPU memory, on a card or
+//  shared with the CPU, is a small part of a machine's memory, so a
+//  ceiling above what a whole machine of that kind can hold was not
+//  measured: it is a counter that overflowed or a field read in the
+//  wrong unit. The bound is no check that a smaller number is right.
+const MAX_CEILING_BYTES = 2 ** 46;
 
 /**
  * One model as the budget counts it, pinned or loaded.
@@ -152,12 +163,79 @@ function describeTargetGap(target) {
         `loaded and has no size_gib`;
 }
 
+//  Why a number cannot be the ceiling, worded to end "a ceiling of N
+//  bytes ...", or null when it can be one.
+//
+//  Every test the formula makes is "is the request more than what is
+//  left?". Against NaN that is never true, and against Infinity or
+//  1e25 nothing is ever more, so a job of any size fits. A ceiling of
+//  zero or less refuses everything on its own arithmetic; it is named
+//  here all the same, so the refusal says the ceiling is the fault
+//  and not the size of the job.
+function findCeilingFault(bytes) {
+    if (typeof bytes !== "number") {
+        return "is not a number";
+    }
+
+    if (Number.isNaN(bytes)) {
+        return "is not a number";
+    }
+
+    if (!Number.isFinite(bytes)) {
+        return "is not finite";
+    }
+
+    if (bytes <= 0) {
+        return "is not above 0";
+    }
+
+    if (bytes > MAX_CEILING_BYTES) {
+        return `is more than ${formatGib(MAX_CEILING_BYTES)}, the most ` +
+            `the broker takes for one machine`;
+    }
+
+    return null;
+}
+
+//  The ceiling as the formula may use it. The broker hands over what
+//  the probe measured, or memory.ceiling_gib when the probe measured
+//  nothing. Either can be wrong in a way the formula would not
+//  notice, so this is the formula's own guard, whatever the source: a
+//  number that cannot be a ceiling becomes null, an unknown term, and
+//  the source says what was wrong with it.
+//
+//  memory.ceiling_gib does not stand in for a number the probe got
+//  wrong. It fills in for a probe that says it cannot measure, with a
+//  null. A probe that hands over a broken number is a broken probe,
+//  and the safe answer to that is no ceiling, not a second opinion.
+function checkCeiling(terms) {
+    if (terms.ceilingBytes === null) {
+        return { ceilingBytes: null, ceilingSource: terms.ceilingSource };
+    }
+
+    const fault = findCeilingFault(terms.ceilingBytes);
+
+    if (fault === null) {
+        return {
+            ceilingBytes: terms.ceilingBytes,
+            ceilingSource: terms.ceilingSource,
+        };
+    }
+
+    return {
+        ceilingBytes: null,
+        ceilingSource: `a ceiling of ${String(terms.ceilingBytes)} bytes ` +
+            `${fault}; it came from ${terms.ceilingSource}`,
+    };
+}
+
 //  Two kinds of unknown. A config gap (no ceiling, a pinned model with
 //  no size) stays until someone edits the config, so waiting on it
-//  only delays the refusal. A backend that did not answer may answer
-//  on the next poll, a load of unknown size ends with its request,
-//  and a loaded model the budget cannot count goes when the backend
-//  unloads it, so those are waited on.
+//  only delays the refusal. A ceiling that cannot be one is no ceiling
+//  (checkCeiling), so it is a gap of the same kind. A backend that did
+//  not answer may answer on the next poll, a load of unknown size ends
+//  with its request, and a loaded model the budget cannot count goes
+//  when the backend unloads it, so those are waited on.
 function findConfigGaps(terms) {
     const gaps = [];
 
@@ -216,10 +294,13 @@ function findUnknowns(terms, configGaps) {
 }
 
 /**
- * Applies the formula.
- * @param {BudgetTerms} terms
+ * Applies the formula. The budget that comes back carries the ceiling
+ * as it was counted: null, with the reason as its source, when the
+ * number handed in could not be one.
+ * @param {BudgetTerms} given
  */
-export function computeBudget(terms) {
+export function computeBudget(given) {
+    const terms = { ...given, ...checkCeiling(given) };
     const configGaps = findConfigGaps(terms);
     const unknowns = findUnknowns(terms, configGaps);
 
