@@ -26,19 +26,33 @@ const DRIVER_NOT_LOADED = "NVIDIA-SMI has failed because it couldn't " +
 const DRIVER_NOT_LOADED_CODE = 9;
 
 function ran(stdout, code = 0, stderr = "") {
-    return { code, stdout, stderr, problem: null };
+    return { code, stdout, stderr, problem: null, transient: false };
 }
 
-function failedToRun(problem) {
-    return { code: -1, stdout: "", stderr: "", problem };
+//  A run with nothing to read. `transient` is true for one that may
+//  work next time: no answer in time, not a missing program.
+function failedToRun(problem, transient = false) {
+    return { code: -1, stdout: "", stderr: "", problem, transient };
 }
 
-//  A runner that records what it was asked to start.
+const NO_ANSWER = failedToRun("gave no answer in 5 s", true);
+
+//  A runner that records what it was asked to start, and gives the
+//  same result every time.
 function fakeRun(result, calls = []) {
     return (path, args) => {
         calls.push({ path, args });
 
         return Promise.resolve(result);
+    };
+}
+
+//  A runner that gives the next of `results` each time it is asked.
+function fakeRuns(results, calls = []) {
+    return (path, args) => {
+        calls.push({ path, args });
+
+        return Promise.resolve(results[calls.length - 1]);
     };
 }
 
@@ -244,7 +258,10 @@ Deno.test("nvidia — an error on stderr is quoted too", async () => {
 Deno.test("nvidia — a silent failure still names its exit code", async () => {
     const reading = await read(ran("", 12));
 
-    assertEquals(reading.ceilingSource, "/usr/bin/nvidia-smi exited 12");
+    assertEquals(
+        reading.ceilingSource,
+        "/usr/bin/nvidia-smi exited 12, tried twice",
+    );
 });
 
 Deno.test("nvidia — a long error is cut short in the reason", async () => {
@@ -265,7 +282,7 @@ Deno.test("nvidia — a missing program names the path it tried", async () => {
 });
 
 Deno.test("nvidia — no answer in time is unknown", async () => {
-    const reading = await read(failedToRun("gave no answer in 5 s"));
+    const reading = await read(NO_ANSWER);
 
     assertEquals(reading.ceilingBytes, null);
     assertStringIncludes(reading.ceilingSource, "gave no answer in 5 s");
@@ -297,6 +314,123 @@ Deno.test("nvidia — no card listed is unknown", async () => {
         usedBytes: null,
         usedSource: "nvidia-smi listed no card",
     });
+});
+
+//  =====================================================================
+//  read(): one more try
+//  =====================================================================
+//  A reading that fails in a way the next may not is tried once more
+//  before it is called unknown. No total is kept between readings.
+
+const ONE_CARD_READING = {
+    ceilingBytes: 4096 * MIB,
+    ceilingSource: "nvidia-smi memory.total",
+    usedBytes: 312 * MIB,
+    usedSource: "nvidia-smi memory.used",
+};
+
+Deno.test("nvidia — a card slow to answer once is read again", async () => {
+    const calls = [];
+
+    const reading = await NvidiaMemoryProbe.read(
+        fakeRuns([NO_ANSWER, ran(ONE_CARD)], calls),
+    );
+
+    //  The reading is the card's, with nothing left of the first try.
+    assertEquals(reading, ONE_CARD_READING);
+    assertEquals(calls.length, 2);
+});
+
+Deno.test("nvidia — a run that exits with an error is run again", async () => {
+    const calls = [];
+
+    const reading = await NvidiaMemoryProbe.read(
+        fakeRuns(
+            [ran(DRIVER_NOT_LOADED, DRIVER_NOT_LOADED_CODE), ran(ONE_CARD)],
+            calls,
+        ),
+    );
+
+    assertEquals(reading, ONE_CARD_READING);
+    assertEquals(calls.length, 2);
+});
+
+Deno.test("nvidia — two failures in a row are a failed reading", async () => {
+    const calls = [];
+    const reading = await NvidiaMemoryProbe.read(fakeRun(NO_ANSWER, calls));
+    const reason = "/usr/bin/nvidia-smi gave no answer in 5 s, tried twice";
+
+    //  Marked as one that may pass: the broker says "try again" for
+    //  it, not that the ceiling was never set.
+    assertEquals(reading, {
+        ceilingBytes: null,
+        ceilingSource: reason,
+        usedBytes: null,
+        usedSource: reason,
+        ceilingTransient: true,
+    });
+
+    //  Twice, and no third time.
+    assertEquals(calls.length, 2);
+});
+
+Deno.test("nvidia — an error exit twice is a failed reading too", async () => {
+    const reading = await read(
+        ran(DRIVER_NOT_LOADED, DRIVER_NOT_LOADED_CODE),
+    );
+
+    assertEquals(reading.ceilingTransient, true);
+    assertStringIncludes(reading.ceilingSource, "tried twice");
+});
+
+Deno.test("nvidia — a missing program is not tried again", async () => {
+    const calls = [];
+
+    const reading = await NvidiaMemoryProbe.read(
+        fakeRun(failedToRun("is not there"), calls),
+    );
+
+    //  It would be missing the second time too, and nothing about it
+    //  will pass: memory.ceiling_gib is what fills this gap.
+    assertEquals(calls.length, 1);
+    assertEquals(reading.ceilingTransient, undefined);
+    assertEquals(reading.ceilingSource, "/usr/bin/nvidia-smi is not there");
+});
+
+Deno.test("nvidia — unreadable output is not tried again", async () => {
+    const calls = [];
+
+    const reading = await NvidiaMemoryProbe.read(
+        fakeRun(ran("[N/A], [N/A]\n"), calls),
+    );
+
+    assertEquals(calls.length, 1);
+    assertEquals(reading.ceilingBytes, null);
+    assertEquals(reading.ceilingTransient, undefined);
+});
+
+Deno.test("nvidia — more than one card is not a failed reading", async () => {
+    const calls = [];
+
+    const reading = await NvidiaMemoryProbe.read(
+        fakeRun(ran(TWO_CARDS), calls),
+    );
+
+    assertEquals(calls.length, 1);
+    assertEquals(reading.ceilingBytes, null);
+    assertEquals(reading.ceilingTransient, undefined);
+});
+
+Deno.test("nvidia — a second try that cannot start will not pass", async () => {
+    const reading = await NvidiaMemoryProbe.read(
+        fakeRuns([NO_ANSWER, failedToRun("is not there")]),
+    );
+
+    assertEquals(
+        reading.ceilingSource,
+        "/usr/bin/nvidia-smi is not there, tried twice",
+    );
+    assertEquals(reading.ceilingTransient, undefined);
 });
 
 //  =====================================================================
@@ -382,8 +516,15 @@ function pause(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+//  What the runner gives back for a run with nothing to read. One
+//  that got no answer may work next time; one that could not start
+//  will not.
 function noAnswer(problem) {
-    return { code: -1, stdout: "", stderr: "", problem };
+    return failedToRun(problem, true);
+}
+
+function notStarted(problem) {
+    return failedToRun(problem, false);
 }
 
 /**
@@ -468,6 +609,7 @@ Deno.test("nvidia runner — output comes back as text", async () => {
         stdout: ONE_CARD,
         stderr: "a warning\n",
         problem: null,
+        transient: false,
     });
     assertEquals(calls, [{ path: SMI_PATH, args: ["--query"] }]);
 
@@ -503,7 +645,7 @@ Deno.test("nvidia runner — no answer in time ends the wait", async () => {
     assertEquals(child.signals, ["SIGTERM", "SIGKILL"]);
 });
 
-Deno.test("nvidia runner — one that stops when told is not killed", async () => {
+Deno.test("nvidia runner — stopped by SIGTERM, it is not killed", async () => {
     //  It ends a moment after SIGTERM, inside the grace. A runner with
     //  no grace would have sent SIGKILL at once.
     const child = fakeChild(["SIGTERM"]);
@@ -550,7 +692,7 @@ Deno.test("nvidia runner — an answer after the limit is not used", async () =>
     assertEquals(result, noAnswer("gave no answer in 0.01 s"));
 });
 
-Deno.test("nvidia runner — a signal that cannot be sent is no error", async () => {
+Deno.test("nvidia runner — a signal that fails is no error", async () => {
     //  Deno throws when the program has already exited.
     const child = fakeChild();
 
@@ -567,7 +709,7 @@ Deno.test("nvidia runner — a signal that cannot be sent is no error", async ()
     assertEquals(child.signals, ["SIGTERM", "SIGKILL"]);
 });
 
-Deno.test("nvidia runner — while one is left behind, none is started", async () => {
+Deno.test("nvidia runner — none is started beside a stuck one", async () => {
     const stuck = fakeChild();
     const next = answered(exited(0, ONE_CARD));
     const calls = [];
@@ -598,6 +740,41 @@ Deno.test("nvidia runner — while one is left behind, none is started", async (
     assertEquals(calls.length, 2);
 });
 
+Deno.test("nvidia — a card that wakes late is read on try two", async () => {
+    //  The whole path, probe and runner: the first nvidia-smi runs out
+    //  of time and is stopped, the second answers.
+    const slow = fakeChild(["SIGTERM"]);
+    const calls = [];
+
+    const run = createRunner(
+        fakeStart([slow, answered(exited(0, ONE_CARD))], calls),
+        { timeoutMs: SHORT_MS, graceMs: GRACE_MS },
+    );
+
+    const reading = await answerOf(NvidiaMemoryProbe.read(run));
+
+    assertEquals(reading, ONE_CARD_READING);
+    assertEquals(slow.signals, ["SIGTERM"]);
+    assertEquals(calls.length, 2);
+});
+
+Deno.test("nvidia — a stuck card costs one process, not two", async () => {
+    //  The first run outlives SIGKILL, so the second try starts
+    //  nothing, and the reading says what is still there.
+    const calls = [];
+    const run = createRunner(fakeStart([fakeChild()], calls), SHORT_LIMITS);
+
+    const reading = await answerOf(NvidiaMemoryProbe.read(run));
+
+    assertEquals(
+        reading.ceilingSource,
+        "/usr/bin/nvidia-smi was not started: the one before it gave " +
+            "no answer and is still running after SIGKILL, tried twice",
+    );
+    assertEquals(reading.ceilingTransient, true);
+    assertEquals(calls.length, 1);
+});
+
 Deno.test("nvidia runner — two askers at once share one run", async () => {
     const child = fakeChild();
     const calls = [];
@@ -613,7 +790,7 @@ Deno.test("nvidia runner — two askers at once share one run", async () => {
     assertEquals(calls.length, 1);
 });
 
-Deno.test("nvidia runner — a finished run is not handed out again", async () => {
+Deno.test("nvidia runner — a finished run is not shared", async () => {
     const children = [
         answered(exited(0, ONE_CARD)),
         answered(exited(0, TWO_CARDS)),
@@ -625,7 +802,7 @@ Deno.test("nvidia runner — a finished run is not handed out again", async () =
     assertEquals((await run(SMI_PATH, [])).stdout, TWO_CARDS);
 });
 
-Deno.test("nvidia runner — with no limits given: 5 s, then 1 s twice", async () => {
+Deno.test("nvidia runner — the limits are 5 s, then 1 s twice", async () => {
     //  The docs promise an answer or an unknown within five seconds of
     //  a try, and a stuck program a second to stop and a second to be
     //  killed. Each wait is caught here as it is asked for, and a short
@@ -689,7 +866,7 @@ Deno.test("nvidia runner — a missing program is 'not there'", async () => {
 
     const result = await createRunner(fakeStart([child]))(SMI_PATH, []);
 
-    assertEquals(result, noAnswer("is not there"));
+    assertEquals(result, notStarted("is not there"));
 });
 
 Deno.test("nvidia runner — a program off the run list says so", async () => {
@@ -732,7 +909,7 @@ Deno.test({
         //  answer is the same whether or not the machine has one.
         const result = await createRunner()(SMI_PATH, ["--version"]);
 
-        assertEquals(result, noAnswer("is not on the --allow-run list"));
+        assertEquals(result, notStarted("is not on the --allow-run list"));
     },
 });
 

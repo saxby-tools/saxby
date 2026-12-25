@@ -64,6 +64,15 @@
 //  stuck inside the driver can outlive SIGKILL; while it does, no
 //  other is started, so a card that has dropped off the bus collects
 //  one stuck process and not one per reading (createRunner).
+//
+//  ONE MORE TRY. A run that gives no answer in time, or exits with an
+//  error, is run once more inside the same reading, since a card
+//  woken from sleep answers the second time. A reading that fails
+//  both times is marked `ceilingTransient`: the next may work, so the
+//  broker says "try again" and not "set memory.ceiling_gib". A total
+//  from an earlier reading is never kept to stand in for a failed
+//  one. A program that is missing, or output that cannot be read,
+//  gets no second try and no mark: it would say the same again.
 
 import { BYTES_PER_MIB, formatGib } from "../units.js";
 import { MAX_CARD_BYTES, parseCount, quote } from "./count.js";
@@ -164,8 +173,11 @@ function firstLine(text) {
     return null;
 }
 
-function failedRun(problem) {
-    return { code: -1, stdout: "", stderr: "", problem };
+//  `transient` says the same run may work next time: the program was
+//  there and allowed, and gave no answer. One that is missing, or off
+//  the run list, fails the same way every time.
+function failedRun(problem, transient = false) {
+    return { code: -1, stdout: "", stderr: "", problem, transient };
 }
 
 function describeStartError(err) {
@@ -231,6 +243,7 @@ function readOutput(output) {
         stdout: decoder.decode(output.stdout),
         stderr: decoder.decode(output.stderr),
         problem: null,
+        transient: false,
     };
 }
 
@@ -257,7 +270,8 @@ function readOutput(output) {
  * @param {{ timeoutMs?: number, graceMs?: number }} [limits] -
  *     Injected by tests.
  * @returns {(path: string, args: string[]) => Promise<{ code: number,
- *     stdout: string, stderr: string, problem: string | null }>}
+ *     stdout: string, stderr: string, problem: string | null,
+ *     transient: boolean }>}
  */
 export function createRunner(start = startProgram, limits = {}) {
     const timeoutMs = limits.timeoutMs ?? TIMEOUT_MS;
@@ -303,7 +317,7 @@ export function createRunner(start = startProgram, limits = {}) {
 
     async function runOnce(path, args) {
         if (leftBehind) {
-            return failedRun(NOT_STARTED);
+            return failedRun(NOT_STARTED, true);
         }
 
         let child;
@@ -326,7 +340,7 @@ export function createRunner(start = startProgram, limits = {}) {
         if (first === NO_ANSWER) {
             await stopChild(child, ended);
 
-            return failedRun(describeNoAnswer());
+            return failedRun(describeNoAnswer(), true);
         }
 
         if (first.error !== null) {
@@ -372,6 +386,36 @@ function describeFailure(result) {
     }
 
     return `${NVIDIA_SMI_PATH} exited ${result.code}: ${quote(said)}`;
+}
+
+//  Whether a run failed in a way the next run may not: it gave no
+//  answer in time, or it ran and exited with an error. Output that
+//  cannot be read is not one of these: the program answered, and
+//  would say the same again.
+function isTransient(result) {
+    if (result.problem !== null) {
+        return result.transient === true;
+    }
+
+    return result.code !== 0;
+}
+
+//  A reading with both halves unknown, for one reason. `transient`
+//  marks one that failed this time only, so the broker says "try
+//  again" where it would say the ceiling is not set.
+function unreadReading(reason, transient) {
+    const reading = {
+        ceilingBytes: null,
+        ceilingSource: reason,
+        usedBytes: null,
+        usedSource: reason,
+    };
+
+    if (!transient) {
+        return reading;
+    }
+
+    return { ...reading, ceilingTransient: true };
 }
 
 function readCeiling(cards) {
@@ -496,20 +540,31 @@ export class NvidiaMemoryProbe {
      * a run that fails leaves both halves null, and output that
      * cannot be read leaves that half null, each with the reason in
      * its source field.
+     *
+     * A run that gives no answer in time, or exits with an error, is
+     * tried once more before the reading is called unknown: a card
+     * woken from sleep can take longer than the limit, and answers at
+     * once the second time. If that fails too, the reading carries
+     * `ceilingTransient`, since the next reading may still work. No
+     * total is kept from an earlier reading to stand in for this one.
      * @param {typeof runProgram} [run] - Injected by tests.
      * @returns {Promise<import("./index.js").MemoryReading>}
      */
     static async read(run = runProgram) {
-        const result = await run(NVIDIA_SMI_PATH, QUERY_ARGS);
+        let result = await run(NVIDIA_SMI_PATH, QUERY_ARGS);
+        let tries = 1;
+
+        if (isTransient(result)) {
+            result = await run(NVIDIA_SMI_PATH, QUERY_ARGS);
+            tries = 2;
+        }
+
         const failure = describeFailure(result);
 
         if (failure !== null) {
-            return {
-                ceilingBytes: null,
-                ceilingSource: failure,
-                usedBytes: null,
-                usedSource: failure,
-            };
+            const reason = tries > 1 ? `${failure}, tried twice` : failure;
+
+            return unreadReading(reason, isTransient(result));
         }
 
         const cards = parseCards(result.stdout);
