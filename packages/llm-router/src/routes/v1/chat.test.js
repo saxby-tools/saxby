@@ -1,6 +1,7 @@
 import { assertEquals, assertMatch, assertStringIncludes } from "@std/assert";
 import { Hono } from "@hono/hono";
 import { registerChatRoutes } from "./chat.js";
+import { openDecisionLog } from "../../log/db.js";
 import { CHARS_PER_TOKEN_PROSE } from "../../pipeline/detect.js";
 import { EXPLAINER } from "../../prefix/note.js";
 
@@ -1546,6 +1547,82 @@ Deno.test("unsent — a request waiting at the gate has its row", async () => {
             upstream.restore();
         }
     }
+});
+
+//  Every test above reads a stand-in for the log. This one sends the
+//  same three requests through the real writer (log/db.js), in
+//  memory, and reads the table: the route's three writes and the
+//  writer's three statements have to mean the same row.
+const SELECT_ADDED = "SELECT outcome AS o, system_prefix AS s, " +
+    "client_defaults AS d, message_prefix AS p, " +
+    "message_prefix_gap_hours AS g, audio_moved AS m " +
+    "FROM decision_log ORDER BY id";
+
+Deno.test({
+    name: "unsent — the real log holds what was added, and only then",
+    sanitizeResources: false,
+    fn: async () => {
+        const log = await openDecisionLog(":memory:", { log_prompts: false });
+        const upstream = stubUpstream();
+
+        const refusing = fakeBroker({
+            hasJobs: true,
+            verdict: {
+                admitted: false,
+                code: "memory_unavailable",
+                reason: "'voxtral:32k' needs 10.0 GiB; 2.0 GiB free",
+            },
+        }).broker;
+
+        const cases = [
+            [CAN_HEAR, quietBroker()],
+            [CANNOT_HEAR, quietBroker()],
+            [CAN_HEAR, refusing],
+        ];
+
+        try {
+            for (const [config, broker] of cases) {
+                const res = await quietly(() =>
+                    appWithRoutes(config, log, broker)
+                        .request("/v1/chat/completions", {
+                            method: "POST",
+                            headers: {
+                                "Content-Type": "application/json",
+                                "User-Agent": "curl/8.7.1",
+                            },
+                            body: JSON.stringify({
+                                model: "saxby",
+                                messages: TEXT_THEN_CLIP,
+                            }),
+                        })
+                );
+
+                await res.text();
+            }
+
+            log.flush();
+
+            const nothing = { s: null, d: null, p: 0, g: null, m: 0 };
+
+            assertEquals(log.db.prepare(SELECT_ADDED).all(), [
+                {
+                    o: "completed",
+                    s: "Be brief.",
+                    d: '{"reasoning_effort":"none"}',
+                    p: 1,
+                    g: null,
+                    m: 1,
+                },
+                { o: "refused", ...nothing },
+                { o: "memory_refused", ...nothing },
+            ]);
+
+            assertEquals(log.stats().dropped, 0);
+        } finally {
+            upstream.restore();
+            log.close();
+        }
+    },
 });
 
 //  =====================================================================
