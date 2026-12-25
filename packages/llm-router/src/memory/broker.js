@@ -489,8 +489,8 @@ export function createBroker(options) {
     //  The same sizes read without regard to case (foldSizes), in the
     //  two scopes the exact lookups have. A model sized by name,
     //  before the backend lists it, reads the catalog and each pinned
-    //  model's own size_gib. A loaded row that is not pinned also
-    //  reads every semantic profile (sizeGibOfRow).
+    //  model's own size_gib. A row counted as loaded also reads every
+    //  semantic profile (sizeGibOfRow).
     let namedFloors = foldSizes([...catalogSizes, ...pinnedSizes]);
     let rowFloors = foldSizes([...catalogSizes, ...profileSizes]);
 
@@ -737,9 +737,10 @@ export function createBroker(options) {
     //  second build goes when the backend unloads it, so a job may
     //  wait for its space.
     //
-    //  Before this, a pinned name counted once, at its last row's
-    //  bytes, however many rows it had. Two builds at 40 and 5 GiB
-    //  read as 5 or 40, by the order they were listed in.
+    //  Looked up by name and counted once, a pinned name read as its
+    //  last row's bytes however many rows it had: two builds at 40
+    //  and 5 GiB came to 5 or to 40, by the order they were listed
+    //  in.
     function findPinnedRows(loaded) {
         const largest = new Map();
 
