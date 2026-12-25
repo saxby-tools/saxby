@@ -1000,11 +1000,22 @@ export function createBroker(options) {
 
     //  ---- Model loads -----------------------------------------------
 
-    function describeTarget(name, loadedByName, runners) {
+    //  The model a request wants loaded, as the gate judges it. A
+    //  pinned model is the budget's own pinned term, so the gate and
+    //  the budget hold one view of its size: sized again here from
+    //  the catalog alone, the active embedder, whose size_gib is on
+    //  its profile, would read as a pinned model of no known size.
+    function describeTarget(name, budget, loadedByName, runners) {
+        const held = budget.pinned.find((term) => term.model === name);
+
+        if (held !== undefined) {
+            return { pinned: true, ...held };
+        }
+
         const sizeGib = catalogSizes.get(name);
 
         return {
-            pinned: pinnedNames.has(name),
+            pinned: false,
             ...sizeTerm(name, sizeGib, loadedByName, runners),
         };
     }
@@ -1143,7 +1154,12 @@ export function createBroker(options) {
 
             const budget = budgetFrom(machine);
             const runners = runnerMap(machine);
-            const target = describeTarget(name, loadedByName, runners);
+            const target = describeTarget(
+                name,
+                budget,
+                loadedByName,
+                runners,
+            );
             const decision = decideLoad(budget, target);
 
             if (decision.fits) {
