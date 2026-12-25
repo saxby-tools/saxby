@@ -390,7 +390,7 @@ Deno.test("embedder — a save that adds one is applied and named", async () => 
     assertStringIncludes(h.warned[0], "Catalog model 'bge-m3'");
 });
 
-Deno.test("embedder — every reload names one still there", async () => {
+Deno.test("embedder — each applied reload names it again", async () => {
     const h = harness({ config: testConfig(EMBEDDER_IN_CATALOG) });
 
     //  An edit that has nothing to do with the catalog.
