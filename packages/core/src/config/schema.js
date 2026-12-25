@@ -79,8 +79,9 @@ const SIGNATURE_FROM_USER_AGENT = /^[a-z]/;
 const SIGNATURE_FROM_TITLE = /^[^-](.*[^-])?$/;
 
 //  Every part of the config that is a map keyed by a name its author
-//  chooses, as a path from the top. The validator leaves three names
-//  out of such a map (findLeftOutNames).
+//  chooses, as a path from the top. Everything else in the file is an
+//  object with fixed fields. A key the validator did not take is
+//  reported in the words that fit the kind it sat in (findUntakenKeys).
 const NAMED_MAPS = [
     ["personas"],
     ["catalog"],
@@ -368,8 +369,10 @@ export const MessagePrefixSchema = v.strictObject({
 /**
  * The whole config file. Unknown fields are refused rather than
  * ignored, so a misspelt key cannot pass for a setting that took.
+ * A strict object alone lets a field named `constructor` or
+ * `toString` through, which validateConfig closes (findUntakenKeys).
  * Checks across fields, such as every named model being in the
- * catalog, live in validateConfig.
+ * catalog, live in validateConfig too.
  */
 export const SaxbyConfigSchema = v.strictObject({
     listen_port: v.optional(
@@ -531,74 +534,103 @@ function validateReferentialIntegrity(config) {
 }
 
 /**
- * The value at a path of keys, or undefined when the path stops
- * short. Each step is an own key.
+ * The line for a field the schema does not have. One wording, whether
+ * valibot found the field or findUntakenKeys did.
  */
-function readPath(root, path) {
-    let value = root;
-
-    for (const key of path) {
-        if (value === null) {
-            return undefined;
-        }
-
-        if (typeof value !== "object") {
-            return undefined;
-        }
-
-        if (!Object.hasOwn(value, key)) {
-            return undefined;
-        }
-
-        value = value[key];
-    }
-
-    return value;
+function describeUnknownField(path) {
+    return `unknown field '${path}' — check the spelling`;
 }
 
 /**
- * One line per name the file gives a map and the validator left out.
- *
- * valibot drops a key named `constructor`, `prototype` or `__proto__`
- * from a record, as its own guard against a file that reaches into
- * JavaScript's objects. The entry then passed validation and was
- * gone: a client route that routed nothing, a persona no /command
- * reached. An entry that cannot take is refused, as an unknown field
- * is, so the file never says more than the running config does.
- *
- * What was written is compared with what came back, so this names
- * whatever the validator dropped and keeps no list of its own.
- * @param {Object} rawConfig - The file as parsed.
- * @param {Object} config - What the schema made of it.
- * @returns {string[]}
+ * The line for a name the validator leaves out of a map.
  */
-function findLeftOutNames(rawConfig, config) {
-    const lines = [];
+function describeLeftOutName(path, name) {
+    return `${path.join(".")}.${name}: '${name}' cannot be a name ` +
+        `here. The config validator leaves that name out, so the ` +
+        `entry would be dropped with nothing said. Use another name.`;
+}
 
-    for (const path of NAMED_MAPS) {
-        const written = readPath(rawConfig, path);
-
-        if (written === undefined) {
+/**
+ * Whether a path from the top of the config is one of NAMED_MAPS.
+ */
+function isNamedMap(path) {
+    for (const map of NAMED_MAPS) {
+        if (map.length !== path.length) {
             continue;
         }
 
-        const kept = readPath(config, path);
-
-        for (const name of Object.keys(written)) {
-            if (Object.hasOwn(kept, name)) {
-                continue;
-            }
-
-            lines.push(
-                `- ${path.join(".")}.${name}: '${name}' cannot be a name ` +
-                    `here. The config validator leaves that name out, ` +
-                    `so the entry would be dropped with nothing said. ` +
-                    `Use another name.`,
-            );
+        if (map.every((key, index) => key === path[index])) {
+            return true;
         }
     }
 
-    return lines;
+    return false;
+}
+
+/**
+ * Adds one line for every key the file holds and the validator did
+ * not take, at this value and below it.
+ *
+ * valibot lets two kinds of key through with nothing said, and both
+ * end the same way: the key is in the file and not in what comes
+ * back.
+ *
+ *   a map     a record drops a key named `constructor`, `prototype`
+ *             or `__proto__`, as its own guard. A client route under
+ *             such a name routed nothing, and a persona was reached
+ *             by no /command.
+ *   a field   a strict object asks whether a field is known with
+ *             `key in entries`, and every plain object answers to
+ *             `constructor`, `toString` and their kin. A field of
+ *             that name passed as known and was left out, the one
+ *             unknown field that did not stop the boot.
+ *
+ * So what was written is compared with what came back, key by key.
+ * No list of names is kept here to fall out of step with valibot's.
+ * A key that cannot take is refused, so the file never says more
+ * than the running config does.
+ * @param {unknown} written - A value from the file as parsed.
+ * @param {unknown} kept - What the schema made of that value.
+ * @param {Array<string | number>} path - Where the value sits.
+ * @param {string[]} lines - Collects the problems found.
+ */
+function findUntakenKeys(written, kept, path, lines) {
+    if (written === null) {
+        return;
+    }
+
+    if (typeof written !== "object") {
+        return;
+    }
+
+    if (Array.isArray(written)) {
+        for (let index = 0; index < written.length; index++) {
+            findUntakenKeys(
+                written[index],
+                kept[index],
+                [...path, index],
+                lines,
+            );
+        }
+
+        return;
+    }
+
+    const named = isNamedMap(path);
+
+    for (const key of Object.keys(written)) {
+        if (Object.hasOwn(kept, key)) {
+            findUntakenKeys(written[key], kept[key], [...path, key], lines);
+            continue;
+        }
+
+        if (named) {
+            lines.push(`- ${describeLeftOutName(path, key)}`);
+            continue;
+        }
+
+        lines.push(`- ${describeUnknownField([...path, key].join("."))}`);
+    }
 }
 
 /**
@@ -610,7 +642,7 @@ function describeIssue(issue) {
     const path = (issue.path || []).map((item) => item.key).join(".");
 
     if (issue.type === "strict_object") {
-        return `unknown field '${path}' — check the spelling`;
+        return describeUnknownField(path);
     }
 
     if (!path) {
@@ -637,10 +669,12 @@ export function validateConfig(rawConfig) {
     //  Before the checks across fields: a catalog entry that was left
     //  out would otherwise be reported as a model missing from the
     //  catalog, which sends the reader to the wrong line.
-    const leftOut = findLeftOutNames(rawConfig, result.output);
+    const untaken = [];
 
-    if (leftOut.length > 0) {
-        throw new Error(leftOut.join("\n"));
+    findUntakenKeys(rawConfig, result.output, [], untaken);
+
+    if (untaken.length > 0) {
+        throw new Error(untaken.join("\n"));
     }
 
     try {
