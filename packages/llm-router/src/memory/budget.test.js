@@ -114,6 +114,59 @@ Deno.test("budget — an unknown ceiling makes free unknown", () => {
     assertStringIncludes(budget.unknowns[0], "iogpu.wired_limit_mb is 0");
 });
 
+//  A ceiling the formula cannot use. Each of these is a number a probe
+//  or the config could hand over. Before the guard, the first five
+//  admitted a job of any size: no request is "more than" NaN, and
+//  nothing is more than Infinity or 1.93e25.
+const BROKEN_CEILINGS = [
+    [NaN, "a ceiling of NaN bytes is not a number"],
+    [undefined, "a ceiling of undefined bytes is not a number"],
+    ["103079215104", "a ceiling of 103079215104 bytes is not a number"],
+    [Infinity, "a ceiling of Infinity bytes is not finite"],
+    [
+        1.93e25,
+        "a ceiling of 1.93e+25 bytes is more than 65536.0 GiB, the most " +
+        "the broker takes for one machine",
+    ],
+    [
+        2 ** 46 + 1,
+        "a ceiling of 70368744177665 bytes is more than 65536.0 GiB, the " +
+        "most the broker takes for one machine",
+    ],
+    [-Infinity, "a ceiling of -Infinity bytes is not finite"],
+    [0, "a ceiling of 0 bytes is not above 0"],
+    [-1, "a ceiling of -1 bytes is not above 0"],
+];
+
+Deno.test("budget — a ceiling that cannot be one is unknown", () => {
+    for (const [ceilingBytes, fault] of BROKEN_CEILINGS) {
+        const budget = computeBudget(terms({
+            ceilingBytes,
+            ceilingSource: "fixture",
+        }));
+
+        //  Never carried on as a number: the views and the log read it.
+        assertEquals(budget.ceilingBytes, null);
+        assertEquals(budget.ceilingSource, `${fault}; it came from fixture`);
+
+        assertEquals(budget.freeBytes, null);
+        assertEquals(budget.roomBytes, null);
+        assertEquals(budget.configGap, true);
+        assertEquals(budget.unknowns, [
+            `the memory ceiling is unknown: ${fault}; it came from fixture`,
+        ]);
+    }
+});
+
+Deno.test("budget — the largest ceiling it takes is 64 TiB", () => {
+    const budget = computeBudget(terms({ ceilingBytes: 2 ** 46 }));
+
+    assertEquals(budget.ceilingBytes, 2 ** 46);
+    assertEquals(budget.ceilingSource, "iogpu.wired_limit_mb");
+    assertEquals(budget.unknowns, []);
+    assertEquals(budget.freeBytes, 2 ** 46 - gibToBytes(96 - FREE_GIB));
+});
+
 Deno.test("budget — a pinned model with no size makes free unknown", () => {
     const budget = computeBudget(terms({
         pinned: [{ model: "gemma4:31b-128k", bytes: null, source: "unknown" }],
@@ -276,6 +329,24 @@ Deno.test("reserve — a config gap refuses without waiting", () => {
     assert(got.neverFits);
 });
 
+Deno.test("reserve — a ceiling that cannot be one admits no job", () => {
+    for (const [ceilingBytes] of BROKEN_CEILINGS) {
+        const budget = computeBudget(terms({ ceilingBytes }));
+
+        //  1 GiB, which fits under any real ceiling, and 500, which a
+        //  ceiling of 1.93e25 bytes once let in.
+        for (const gib of [1, 500]) {
+            const got = decideReservation(budget, gibToBytes(gib));
+
+            assert(!got.fits);
+
+            //  No ceiling is a config gap: refused at once.
+            assert(got.neverFits);
+            assertStringIncludes(got.reason, "the memory ceiling is unknown");
+        }
+    }
+});
+
 Deno.test("reserve — a pinned model with no size is a config gap", () => {
     const budget = computeBudget(terms({
         pinned: [{ model: "gemma4:31b-128k", bytes: null, source: "unknown" }],
@@ -367,6 +438,17 @@ Deno.test("load — a config gap refuses a load without waiting", () => {
 
     assert(!got.fits);
     assert(got.neverFits);
+});
+
+Deno.test("load — a ceiling that cannot be one admits no load", () => {
+    for (const [ceilingBytes] of BROKEN_CEILINGS) {
+        const budget = computeBudget(terms({ ceilingBytes }));
+        const got = decideLoad(budget, target());
+
+        assert(!got.fits);
+        assert(got.neverFits);
+        assertStringIncludes(got.reason, "the memory ceiling is unknown");
+    }
 });
 
 Deno.test("load — a pinned model fits even with no budget", () => {
