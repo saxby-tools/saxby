@@ -377,6 +377,12 @@ routed, so nothing in it is measured. Its row, tier `bypass` or
 backend's two counts and `prompt_hash`, which is the hash of an empty
 prompt.
 
+Those zeros are not measurements, so the views leave them out of
+anything they average. `v_client_mix` counts a `bypass` or `raw` row
+in `requests`, because it is traffic, and leaves it out of
+`avg_est_tokens`. A client that only ever names its model has NULL
+there, not 0.
+
 ### Checking the estimate
 
 `est_tokens` is Saxby's guess, made before the request is sent.
@@ -413,10 +419,30 @@ equal `requests` and the ratios can read low on healthy traffic. Read
 `worst_gap` there. A shortfall of tens of tokens is noise.
 
 `bypass` and `raw` rows are left out, since they are never
-estimated. The view is split by month because the log does not record
-which version of Saxby wrote a row. A fix, or a client that changed
-what it sends, shows up as a change from one month to the next. One
-average over every row would blur it.
+estimated. The view is split by month so that a fix, or a client that
+changed what it sends, shows up as a change from one month to the
+next. One average over every row would blur it. To split at a release
+instead, use `saxby_version`, below.
+
+### Which release wrote a row
+
+A row holds the version of the Saxby that wrote it, in
+`saxby_version`: the number `saxbyd --version` prints, such as
+`0.9.10`. A fix changes what the rows after it mean, and this column
+is where its first row can be read:
+
+```bash
+sqlite3 -header -column ~/.config/saxby/decision-log.db \
+    "SELECT saxby_version, COUNT(*) AS requests,
+            MIN(received_at) AS first_row, MAX(received_at) AS last_row
+     FROM decision_log GROUP BY saxby_version ORDER BY first_row;"
+```
+
+Two limits. Rows written before the column was added have NULL, and
+nothing can say now which build wrote them. And the column tells
+releases apart, not builds: a build made from a checkout between two
+releases, as `deno task deploy` makes, carries the number of the
+earlier one. The rows of `memory_events` hold the same column.
 
 ## Examples
 
