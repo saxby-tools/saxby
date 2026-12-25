@@ -438,11 +438,15 @@ sqlite3 -header -column ~/.config/saxby/decision-log.db \
      FROM decision_log GROUP BY saxby_version ORDER BY first_row;"
 ```
 
-Two limits. Rows written before the column was added have NULL, and
-nothing can say now which build wrote them. And the column tells
-releases apart, not builds: a build made from a checkout between two
-releases, as `deno task deploy` makes, carries the number of the
-earlier one. The rows of `memory_events` hold the same column.
+Two limits. A row written by a build older than the column has NULL,
+and nothing can say now which build that was. v0.9.10 as released is
+one of those builds, and so is any older build that is run again on
+the same file later. And the column tells releases apart, not builds:
+a build made from a checkout between two releases, as
+`deno task deploy` makes, carries the number of the earlier one. So
+`0.9.10` in the column is a build from a checkout after that release,
+never the release itself. The rows of `memory_events` hold the same
+column.
 
 ## Examples
 
