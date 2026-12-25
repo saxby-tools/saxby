@@ -36,9 +36,14 @@
 //    environment   and the terminal are inherited, so the job sees
 //                  SAXBY_RESERVED_BYTES and keeps its own stdout.
 //
-//  One difference: a command that cannot be started is reported by
-//  systemd-run, with its own exit code, where `saxby reserve` alone
-//  exits 127.
+//  Two differences from a job started without it:
+//
+//    a command that cannot be started is reported by systemd-run,
+//    with its own exit code, where `saxby reserve` alone exits 127.
+//
+//    the scope belongs to the systemd user manager, which stops when
+//    the user's last session ends. A job left running after logout is
+//    stopped with it, unless lingering is on (systemd-run(1)).
 //
 //  WHEN IT APPLIES. Only when every check below passes. Otherwise the
 //  job runs without the cap, still under its reservation, and the
