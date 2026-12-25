@@ -202,6 +202,226 @@ Deno.test({
 });
 
 //  =====================================================================
+//  The estimate view
+//  =====================================================================
+//  v_token_estimate sets Saxby's est_tokens beside the backend's
+//  prompt_tokens (#46). The clients and sizes here are made up.
+
+const SELECT_ESTIMATE = "SELECT * FROM v_token_estimate";
+
+//  Records one request and closes it with the backend's count. With
+//  no `actual`, the row closes the way one does when the backend sent
+//  no usage. With no `signature`, the client's name is its signature,
+//  as it is for a client `client_names` does not rename.
+async function recordSized(log, sized) {
+    const entry = await entryFor(log, "hello");
+
+    entry.receivedAt = sized.receivedAt ?? "2026-11-20T00:00:00.000Z";
+    entry.client = {
+        id: sized.client,
+        signature: sized.signature ?? sized.client,
+        userAgent: null,
+    };
+    entry.decision.tier = sized.tier ?? 2;
+    entry.intent.metrics.estimatedTokens = sized.est;
+
+    const logId = log.record(entry);
+
+    log.complete(logId, {
+        outcome: "completed",
+        promptTokens: sized.actual,
+    });
+}
+
+Deno.test({
+    name: "log — the estimate view divides the estimate by the count",
+    sanitizeResources: false,
+    fn: async () => {
+        const log = await openLog();
+
+        await recordSized(log, { client: "agent", est: 8000, actual: 20000 });
+        await recordSized(log, { client: "agent", est: 12000, actual: 12000 });
+        await recordSized(log, { client: "agent", est: 30000, actual: 60000 });
+        await recordSized(log, { client: "chat", est: 330, actual: 300 });
+        log.flush();
+
+        assertEquals(log.db.prepare(SELECT_ESTIMATE).all(), [
+            {
+                month: "2026-11",
+                client_id: "agent",
+                client_signature: "agent",
+                prompt_size: "10k-50k",
+                requests: 2,
+                avg_ratio: 0.7,
+                min_ratio: 0.4,
+                max_ratio: 1,
+                under: 1,
+                worst_gap: 12000,
+            },
+            {
+                month: "2026-11",
+                client_id: "agent",
+                client_signature: "agent",
+                prompt_size: "50k+",
+                requests: 1,
+                avg_ratio: 0.5,
+                min_ratio: 0.5,
+                max_ratio: 0.5,
+                under: 1,
+                worst_gap: 30000,
+            },
+            //  An estimate that ran over: nothing under, and a gap
+            //  below zero.
+            {
+                month: "2026-11",
+                client_id: "chat",
+                client_signature: "chat",
+                prompt_size: "<1k",
+                requests: 1,
+                avg_ratio: 1.1,
+                min_ratio: 1.1,
+                max_ratio: 1.1,
+                under: 0,
+                worst_gap: -30,
+            },
+        ]);
+
+        log.close();
+    },
+});
+
+Deno.test({
+    name: "log — the estimate view skips rows with nothing to compare",
+    sanitizeResources: false,
+    fn: async () => {
+        const log = await openLog();
+
+        //  bypass and raw rows are never estimated: est_tokens is 0
+        //  there, whatever the backend counted.
+        await recordSized(log, {
+            client: "agent",
+            tier: "bypass",
+            est: 0,
+            actual: 20000,
+        });
+        await recordSized(log, {
+            client: "agent",
+            tier: "raw",
+            est: 0,
+            actual: 20000,
+        });
+
+        //  A routed row the backend sent no count for.
+        await recordSized(log, { client: "agent", est: 5000 });
+
+        //  A count of zero is no count either, and nothing divides
+        //  by it.
+        await recordSized(log, { client: "agent", est: 5000, actual: 0 });
+
+        await recordSized(log, { client: "agent", est: 5000, actual: 5000 });
+        log.flush();
+
+        const rows = log.db.prepare(SELECT_ESTIMATE).all();
+
+        assertEquals(rows.length, 1);
+        assertEquals(rows[0].requests, 1);
+        assertEquals(rows[0].avg_ratio, 1);
+
+        log.close();
+    },
+});
+
+Deno.test({
+    name: "log — the estimate view keeps one name's two signatures apart",
+    sanitizeResources: false,
+    fn: async () => {
+        const log = await openLog();
+
+        //  `client_names` can give two signatures one name. They are
+        //  still two programs, and what one sends says nothing about
+        //  the other, so their ratios must not be averaged.
+        await recordSized(log, {
+            client: "agent",
+            signature: "sdk-python",
+            est: 5000,
+            actual: 10000,
+        });
+        await recordSized(log, {
+            client: "agent",
+            signature: "sdk-js",
+            est: 10000,
+            actual: 10000,
+        });
+        log.flush();
+
+        const rows = log.db.prepare(
+            "SELECT client_id, client_signature, requests, avg_ratio " +
+                "FROM v_token_estimate",
+        ).all();
+
+        assertEquals(rows, [
+            {
+                client_id: "agent",
+                client_signature: "sdk-js",
+                requests: 1,
+                avg_ratio: 1,
+            },
+            {
+                client_id: "agent",
+                client_signature: "sdk-python",
+                requests: 1,
+                avg_ratio: 0.5,
+            },
+        ]);
+
+        log.close();
+    },
+});
+
+Deno.test({
+    name: "log — the estimate view lists newest month, then small to large",
+    sanitizeResources: false,
+    fn: async () => {
+        const log = await openLog();
+        const november = "2026-11-30T23:59:59.999Z";
+        const december = "2026-12-01T00:00:00.000Z";
+
+        //  One on each side of every size boundary, written largest
+        //  first so the order below is the view's and not arrival's.
+        for (const actual of [50000, 49999, 10000, 9999, 1000, 999]) {
+            await recordSized(log, {
+                client: "agent",
+                est: actual,
+                actual,
+                receivedAt: november,
+            });
+        }
+
+        await recordSized(log, {
+            client: "agent",
+            est: 100,
+            actual: 100,
+            receivedAt: december,
+        });
+        log.flush();
+
+        const rows = log.db.prepare(
+            "SELECT month, prompt_size, requests FROM v_token_estimate",
+        ).all();
+
+        assertEquals(rows, [
+            { month: "2026-12", prompt_size: "<1k", requests: 1 },
+            { month: "2026-11", prompt_size: "<1k", requests: 1 },
+            { month: "2026-11", prompt_size: "1k-10k", requests: 2 },
+            { month: "2026-11", prompt_size: "10k-50k", requests: 2 },
+            { month: "2026-11", prompt_size: "50k+", requests: 1 },
+        ]);
+
+        log.close();
+    },
+});
+
+//  =====================================================================
 //  Privacy
 //  =====================================================================
 

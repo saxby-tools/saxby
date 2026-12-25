@@ -9,6 +9,7 @@
 
 import { assert, assertEquals } from "@std/assert";
 import { extractIntent, replaceMessageText } from "./extract.js";
+import { CHARS_PER_TOKEN_CODE, CHARS_PER_TOKEN_PROSE } from "./detect.js";
 import { EMITTABLE_TAGS } from "@saxby/core";
 
 const CONFIG = {
@@ -179,6 +180,45 @@ Deno.test("weight — the same text weighs the same anywhere", () => {
     assertEquals(asQuestion, asSystem);
 });
 
+//  Which part of a request each logged number describes
+//  (docs/routing.md, "In the decision log"). #29 read `chars` as the
+//  length of the last message, the way `lines` is, and it is not.
+Deno.test("weight — lines read the last message, chars read them all", () => {
+    const system = "Be brief.\nOne line.\n```js\nlet x = 1;\n```";
+    const earlier = "first question";
+    const reply = "first answer";
+    const latest = "second question";
+
+    const result = extractIntent({
+        model: "saxby",
+        messages: [
+            { role: "system", content: system },
+            { role: "user", content: earlier },
+            { role: "assistant", content: reply },
+            { role: "user", content: latest },
+        ],
+    }, CONFIG);
+
+    //  The system prompt's five lines and its code fence are not the
+    //  last user message, so none of these see them.
+    assertEquals(result.metrics.lines, 1);
+    assertEquals(result.metrics.codeRatio, 0);
+    assertEquals(result.features, {});
+    assertEquals(result.tags, []);
+
+    assertEquals(
+        result.metrics.chars,
+        system.length + earlier.length + reply.length + latest.length,
+    );
+    assertEquals(
+        result.metrics.estimatedTokens,
+        Math.ceil(
+            (system.length + earlier.length + reply.length) /
+                CHARS_PER_TOKEN_PROSE,
+        ) + Math.ceil(latest.length / CHARS_PER_TOKEN_PROSE),
+    );
+});
+
 //  ---------------------------------------------------------------------
 //  Rewriting a message's text
 //  ---------------------------------------------------------------------
@@ -267,6 +307,130 @@ Deno.test("weight — a tool call with empty content is not empty", () => {
     }, CONFIG);
 
     assertEquals(result.metrics.estimatedTokens, 103);
+});
+
+//  Open WebUI's native function calling sends its tools the OpenAI
+//  way: a `tools` array of { type: "function", function: spec } beside
+//  `messages`. A two-word question weighed 3 tokens there while the
+//  backend counted about 6,000 (#29). Tool definitions are the likely
+//  cause, not a confirmed one: no request body was captured.
+//
+//  This fixture is built by hand from the OpenAI tools shape. It is
+//  not a captured request, and the tools are made up. One description
+//  names a file path on purpose: read as a prompt it would tag coder.
+
+const QUESTION = "What's 2+2?";
+
+function describeTool(name, description, properties) {
+    return {
+        type: "function",
+        function: {
+            name,
+            description,
+            parameters: {
+                type: "object",
+                properties,
+                required: Object.keys(properties),
+            },
+        },
+    };
+}
+
+const NATIVE_TOOLS = [
+    describeTool(
+        "calculate",
+        "Evaluates one arithmetic expression and returns the result.",
+        { expression: { type: "string", description: "For example 2+2." } },
+    ),
+    describeTool(
+        "search_notes",
+        "Searches the saved notes, such as notes/plan.md, and returns " +
+            "the closest matches with their titles.",
+        {
+            query: { type: "string", description: "What to look for." },
+            limit: { type: "integer", description: "How many to return." },
+        },
+    ),
+    describeTool(
+        "get_weather",
+        "Returns the current weather for one city.",
+        { city: { type: "string", description: "The city's name." } },
+    ),
+];
+
+Deno.test("weight — a short question carries its native tools", () => {
+    const bare = ask(QUESTION, { stream: true });
+    const withTools = ask(QUESTION, { stream: true, tools: NATIVE_TOOLS });
+
+    //  The whole array as the upstream receives it, at the code rate.
+    const toolTokens = Math.ceil(
+        JSON.stringify(NATIVE_TOOLS).length / CHARS_PER_TOKEN_CODE,
+    );
+
+    assertEquals(
+        withTools.metrics.estimatedTokens,
+        bare.metrics.estimatedTokens + toolTokens,
+    );
+});
+
+Deno.test("weight — native tools change the weight and nothing else", () => {
+    const bare = ask(QUESTION, { stream: true });
+    const withTools = ask(QUESTION, { stream: true, tools: NATIVE_TOOLS });
+
+    //  `chars` is message text. Lines, features, histogram and tags
+    //  describe the last user message. No tool's text reaches them.
+    assertEquals(withTools.metrics.chars, QUESTION.length);
+    assertEquals(withTools.metrics.lines, bare.metrics.lines);
+    assertEquals(withTools.features, bare.features);
+    assertEquals(withTools.histogram, bare.histogram);
+    assertEquals(withTools.tags, bare.tags);
+});
+
+Deno.test("weight — a native tool round trip is counted coming back", () => {
+    //  The second request of the exchange: the same tools, the
+    //  assistant's call and the tool's answer. The last USER message
+    //  is still the question, so intent still comes from it.
+    const args = JSON.stringify({ expression: "2+2" });
+    const answer = "4";
+
+    const result = extractIntent({
+        model: "saxby",
+        stream: true,
+        tools: NATIVE_TOOLS,
+        messages: [
+            { role: "user", content: QUESTION },
+            {
+                role: "assistant",
+                content: "",
+                tool_calls: [{
+                    id: "call_1",
+                    type: "function",
+                    function: { name: "calculate", arguments: args },
+                }],
+            },
+            { role: "tool", tool_call_id: "call_1", content: answer },
+        ],
+    }, CONFIG);
+
+    const bare = ask(QUESTION, { stream: true });
+
+    const jsonChars = JSON.stringify(NATIVE_TOOLS).length +
+        "calculate".length +
+        args.length;
+
+    assertEquals(result.promptIndex, 0);
+    assertEquals(result.cleanPrompt, QUESTION);
+    assertEquals(result.tags, bare.tags);
+
+    //  The tool's answer is message text, so it lands in `chars` and
+    //  weighs at the prose rate. The call and the tools are JSON.
+    assertEquals(result.metrics.chars, QUESTION.length + answer.length);
+    assertEquals(
+        result.metrics.estimatedTokens,
+        bare.metrics.estimatedTokens +
+            Math.ceil(answer.length / CHARS_PER_TOKEN_PROSE) +
+            Math.ceil(jsonChars / CHARS_PER_TOKEN_CODE),
+    );
 });
 
 Deno.test("weight — tools that are not an array are ignored", () => {

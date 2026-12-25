@@ -176,8 +176,11 @@ numbered. The file runs in WAL mode so a reader can open it while
 Saxby writes.
 
 **Views** for the questions asked most: `v_routing_funnel`,
-`v_client_mix`, `v_unclaimed_tags`, `v_incomplete`,
-`v_exemplar_cache` and `v_memory_events`.
+`v_client_mix`, `v_token_estimate`, `v_unclaimed_tags`,
+`v_incomplete`, `v_exemplar_cache` and `v_memory_events`.
+`v_token_estimate` sets Saxby's token estimate beside the backend's
+own count; [Routing](routing.md#in-the-decision-log) says how to read
+it, and which part of a request each `decision_log` column describes.
 
 **Stores no user text by default.** Prompt text is opt-in
 (`log_prompts`), and detector evidence is counts, booleans and names
