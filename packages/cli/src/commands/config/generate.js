@@ -116,8 +116,9 @@ const CONFIG_COMMENTS = {
 
 /**
  * The models among `models` that Ollama serves on its MLX runner.
- * The memory broker cannot size one of those from the backend, so the
- * generated file says which they are (describeMlxCatalog).
+ * The memory broker does not take the backend's number for the size
+ * of one of those, so the generated file says which they are
+ * (describeMlxCatalog).
  * @param {string[]} models - Names as the backend lists them.
  * @param {Map<string, string>} runners - From the adapter's
  *     fetchRunners, keyed by canonical name.
@@ -157,15 +158,17 @@ export function describeMlxCatalog(models) {
 /**
  * Comment lines for the semantic section when the embedder is on the
  * MLX runner. The broker pins the active embedder, so this one
- * refuses jobs whether it is loaded or not.
+ * refuses jobs whether it is loaded or not. Worded like the catalog's
+ * note, to hold for every Ollama build.
  * @param {string} model - The embedder.
  * @returns {string[]}
  */
 export function describeMlxEmbedder(model) {
     return [
         `${model} runs on Ollama's MLX runner. The memory broker`,
-        "holds space for the active embedder and cannot size this one",
-        'from the backend. Give its profile "size_gib", or saxby reserve',
+        "holds space for the active embedder, and does not take the",
+        "backend's number for its size: it may be only what that runner",
+        'holds so far. Give its profile "size_gib", or saxby reserve',
         "refuses every job.",
     ];
 }
