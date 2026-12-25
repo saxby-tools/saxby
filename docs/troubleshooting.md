@@ -73,10 +73,12 @@ a field anywhere else, each is an unknown field like any other.
 - client_routes.-agent: no client has this signature: none starts with '-', and only one that starts with a letter ends with '-'
 ```
 
-A key in `client_names`, `client_routes` or `client_defaults` must be
-a signature a client could have. `/saxby/v1/explain` shows the
-signature Saxby reads for a client; see
-[Requests go to the wrong model](#requests-go-to-the-wrong-model).
+A key in `client_routes` or `client_defaults` must be a signature a
+client could have. `/saxby/v1/explain` shows the signature Saxby
+reads for a client; see
+[Requests go to the wrong model](#requests-go-to-the-wrong-model). A
+`client_names` key that breaks the same rule does not stop the boot;
+see [A client name no client can have](#a-client-name-no-client-can-have).
 
 ### The port is taken
 
@@ -127,6 +129,31 @@ entry. Tier 3 reads the profile, not the catalog, so it keeps
 working; if the entry carried a `size_gib`, move that to the profile.
 The warning is printed at every boot, and each time a saved config is
 applied, until the entry is gone. Saxby still runs.
+
+### A client name no client can have
+
+```
+⚠️  client_names.OpenClaw: a client signature holds only lowercase letters, digits, '_', '.' and '-', such as 'leantype'. No client matches this key, so its name is never used and the log shows the client's own signature. Write the key as the signature, or take the entry out.
+```
+
+A `client_names` key is matched against a client's signature, and a
+signature is lowercase: `OpenClaw/2026.6.11` in a `User-Agent` is
+`openclaw`. So the name under `"OpenClaw"` is never used. Write the
+key as the signature. `/saxby/v1/explain` shows the signature Saxby
+reads for a client, and the `client_signature` column of the decision
+log holds it for every past request.
+
+A key can break a second rule, about how it starts and ends, and the
+warning then says so:
+
+```
+⚠️  client_names.-agent: no client has this signature: none starts with '-', and only one that starts with a letter ends with '-'. No client matches this key, so its name is never used and the log shows the client's own signature. Write the key as the signature, or take the entry out.
+```
+
+The warning is printed at every boot, and each time a saved config is
+applied, until the key is fixed or gone. Saxby still runs. The same
+key in `client_routes` or `client_defaults` is an error, since a
+route or a default that never applies is not harmless.
 
 ### Tier 3 is off
 
