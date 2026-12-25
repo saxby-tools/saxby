@@ -4,12 +4,12 @@ import { formatRow } from "./probe.js";
 //  =====================================================================
 //  Fixtures
 //  =====================================================================
-//  Each is an answer from /saxby/v1/explain, cut down to the three
-//  fields a probe row reads: `decision.tier`, `decision.refusal` and
-//  `semantic`. They are built by hand, since the CLI does not import
-//  the daemon. The tiers, and which answers carry a `semantic`, were
-//  read off the real route on Dec. 25, 2026, served in memory against
-//  a fixture catalog.
+//  Each is an answer from /saxby/v1/explain, cut down to the four
+//  fields a probe row reads: `decision.tier`, `decision.refusal`,
+//  `semantic` and `abstentions`. They are built by hand, since the CLI
+//  does not import the daemon. The tiers, which answers carry a
+//  `semantic`, and the two Tier 3 reasons below were read off the real
+//  route on Dec. 25, 2026, served in memory against a fixture catalog.
 
 const PROMPT = "hello there";
 
@@ -19,11 +19,30 @@ const HEAD = `  ${PROMPT}${" ".repeat(31)}`;
 const REFUSAL = "No model in this Saxby catalog fits a request of about " +
     "50000 tokens. The largest context window in the catalog is 32768.";
 
-function answer(tier, semantic = null, refusal = null) {
+//  Why Tier 3 is off, as the daemon records it for a request that
+//  reached Tier 3 and found none running (pipeline/resolve.js).
+const NOT_CONFIGURED = "semantic not configured";
+
+const NOT_RUNNING = "semantic configured but not running; see saxbyd's " +
+    "output from boot or the last reload";
+
+//  What Tier 2 records ahead of it on the same answer.
+const TIER_2_MISS = { tier: 2, reason: "no structural features detected" };
+
+function answer(tier, semantic = null, refusal = null, abstentions = []) {
     return {
         decision: { tier, refusal },
         semantic,
+        abstentions,
     };
+}
+
+//  The global fallback with Tier 3 off, as the daemon answers it.
+function fallbackWith(reason) {
+    return answer("fallback", null, null, [
+        TIER_2_MISS,
+        { tier: 3, reason },
+    ]);
 }
 
 function scored(overrides = {}) {
@@ -104,6 +123,81 @@ Deno.test("probe row — a tier named like an object key is unknown", () => {
     const row = formatRow(PROMPT, answer("constructor"));
 
     assertStringIncludes(row, "the answer holds no Tier 3 result");
+});
+
+//  =====================================================================
+//  The fallback says why Tier 3 is off
+//  =====================================================================
+//  saxbyd runs no Tier 3 when the config asks for none, and when it
+//  asks for one that could not be started. The daemon records which,
+//  and the row passes its words on, so the two never fall out of step.
+
+Deno.test("probe row — Tier 3 off because the config asks for none", () => {
+    assertEquals(
+        formatRow(PROMPT, fallbackWith(NOT_CONFIGURED)),
+        `${HEAD}tier fallback  (no score — Tier 3 is off: ` +
+            `semantic not configured)`,
+    );
+});
+
+Deno.test("probe row — Tier 3 off though the config asks for it", () => {
+    const row = formatRow(PROMPT, fallbackWith(NOT_RUNNING));
+
+    assertEquals(
+        row,
+        `${HEAD}tier fallback  (no score — Tier 3 is off: ` +
+            `semantic configured but not running; see saxbyd's output ` +
+            `from boot or the last reload)`,
+    );
+
+    //  The line that sent a reader to a config that was plainly
+    //  configured.
+    assertEquals(row.includes("not configured"), false);
+});
+
+Deno.test("probe row — only Tier 3's own reason is passed on", () => {
+    //  Tier 2's reason sits ahead of it in the list and is about
+    //  something else.
+    const row = formatRow(PROMPT, fallbackWith(NOT_CONFIGURED));
+
+    assertEquals(row.includes(TIER_2_MISS.reason), false);
+});
+
+Deno.test("probe row — with no Tier 3 reason sent, no more is said", () => {
+    //  A saxbyd that sends no list, an empty one, or one whose Tier 3
+    //  entry is not text.
+    const answers = [
+        { decision: { tier: "fallback" }, semantic: null },
+        answer("fallback", null, null, []),
+        answer("fallback", null, null, [TIER_2_MISS]),
+        answer("fallback", null, null, "semantic not configured"),
+        answer("fallback", null, null, [null, { tier: 3 }]),
+        answer("fallback", null, null, [{ tier: 3, reason: { why: 1 } }]),
+    ];
+
+    for (const result of answers) {
+        assertEquals(
+            formatRow(PROMPT, result),
+            `${HEAD}tier fallback  (no score — Tier 3 is off)`,
+        );
+    }
+});
+
+Deno.test("probe row — no other tier borrows a Tier 3 reason", () => {
+    //  Tier 3 did not run for these, so a Tier 3 line on the answer
+    //  would not be why they have no score.
+    const stray = [{ tier: 3, reason: NOT_CONFIGURED }];
+
+    for (const { tier, why } of NO_SCORE_CASES) {
+        if (tier === "fallback") {
+            continue;
+        }
+
+        assertEquals(
+            formatRow(PROMPT, answer(tier, null, null, stray)),
+            `${HEAD}tier ${String(tier).padEnd(9)} (no score — ${why})`,
+        );
+    }
 });
 
 //  =====================================================================
