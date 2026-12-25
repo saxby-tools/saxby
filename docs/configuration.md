@@ -516,7 +516,9 @@ characters and lines, an estimated token count, how much of it was
 code, and counts of what the structural detectors saw, such as how
 many file paths or code fences it held. Never the paths, never the
 code, never a heading. A fence's language name is kept when it looks
-like one (`js`, `c++`), and dropped when it does not.
+like one (`js`, `c++`), and dropped when it does not. Some of those
+numbers describe the last user message and some the whole request;
+[Routing](routing.md#in-the-decision-log) says which.
 
 **Who called through a proxy is off unless you turn it on.** A
 request that came in through a [trusted proxy](#trusted-proxies)
