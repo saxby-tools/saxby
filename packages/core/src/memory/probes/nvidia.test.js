@@ -344,7 +344,8 @@ Deno.test("nvidia — no card listed is unknown", async () => {
 //  read(): one more try
 //  =====================================================================
 //  A reading that fails in a way the next may not is tried once more
-//  before it is called unknown. No total is kept between readings.
+//  before it is called unknown. The probe keeps no total between
+//  readings.
 
 const ONE_CARD_READING = {
     ceilingBytes: 4096 * MIB,
