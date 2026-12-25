@@ -1475,8 +1475,10 @@ Deno.test({
             await entryFrom(log, "fine", "req_00000000000000c2"),
         );
 
-        //  A backend's usage block is passed on as it came. A count
-        //  that is not a number fails the column's type.
+        //  The response reader hands on only whole-number counts
+        //  (observability/stream.js), so a backend cannot cause
+        //  this. complete() itself stores what it is given, and a
+        //  count that is not a number fails the column's type.
         log.complete(odd, { outcome: "completed", promptTokens: "many" });
         log.complete(fine, { outcome: "completed", promptTokens: 12 });
 

@@ -87,6 +87,44 @@ terminal color codes out of its log.
 On Linux, with `XDG_CONFIG_HOME` set, install writes the unit file
 under that folder, in `systemd/user/`, and not under `~/.config`.
 
+On Linux, the unit file does not always hold a path letter for
+letter. systemd reads `%` as the start of a placeholder, so `%h` is
+your home folder, and a plain percent sign is written `%%`. Install
+writes a folder named `100%local` as `100%%local`, and systemd reads
+back the folder you meant. In `XDG_CONFIG_HOME`, a double quote and a
+backslash get a backslash in front, and a line break is written `\n`
+or `\r`. Through v0.9.10 a `%` and a line break were written as they
+came. The unit then named another path, failed to load, or lost its
+`XDG_CONFIG_HOME` line.
+
+The path to `saxbyd` itself meets a stricter rule, and the rule is
+systemd's. systemd will not start a program whose path holds a double
+quote, an apostrophe, a backslash or a control character, such as a
+tab or a line break, however the unit file is written. So install
+stops before it writes anything:
+
+```
+❌ "/home/you/it's here/saxbyd" cannot run as a systemd service: its path holds an apostrophe.
+   systemd does not start a program whose path holds a quote, an apostrophe, a backslash or a control character, such as a tab or a line break.
+   Link or move the program to a path with none of them, and pass that path with --bin.
+```
+
+A link is enough, since the service runs the path it is given and
+install keeps a link as a link:
+
+```bash
+ln -s "/home/you/it's here/saxbyd" ~/.local/bin/saxbyd
+saxby service install --bin ~/.local/bin/saxbyd
+```
+
+systemd's man pages give part of this rule. systemd.service(5) says
+"control characters are not allowed" in the command a service runs.
+The quotes and the backslash are not in the man pages. That part, and
+that DEL is refused as well, was read in systemd's source at version
+257. Through v0.9.10 install wrote the unit for such a path and
+systemd refused it. `XDG_CONFIG_HOME` may hold any of these
+characters.
+
 On macOS, the service file and the logs live under your home folder,
 so the `saxby service` commands need `HOME` and stop with a message
 when it is not set.

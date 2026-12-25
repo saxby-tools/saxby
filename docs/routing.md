@@ -447,6 +447,11 @@ could not score the prompt, as when the embedder is down or the
 prompt is empty; or the row's tier is `refused`, even if Tier 3 had
 scored the prompt first.
 
+`prompt_tokens` and `completion_tokens` are NULL when the backend
+sent no count, and when what it sent is not a whole number, zero or
+more. Saxby stores the backend's count or nothing. It does not round
+a fraction or read a number out of a string.
+
 A request for `saxby/<model>`, or for any other model by name, is not
 routed, so nothing in it is measured. Its row, tier `bypass` or
 `raw`, holds zeros and empty values in every column above, except the

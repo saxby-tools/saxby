@@ -51,6 +51,20 @@ const ROUTE_CLIENT_PREFIX = "client:";
 const HELD_BACK_REASON = "large enough, but kept out of automatic " +
     "routing: no capabilities, and not a default model";
 
+//  Why Tier 3 did not run for a request that reached it, as the
+//  decision records it. Two cases, and a reader must be able to tell
+//  them apart: a config that asks for no Tier 3, and a config that
+//  asks for one while saxbyd runs none. The second happens when the
+//  decision log could not be opened, when no persona has an exemplar,
+//  or when the embedder did not answer at boot or at a reload. The
+//  resolver is handed the Tier 3 state and not why it is missing, so
+//  the reason cannot name which. saxbyd prints that when it happens
+//  (main.js and config/reload.js), and the reason points there.
+//  Both cases once recorded the first text.
+const TIER3_NOT_CONFIGURED = "semantic not configured";
+const TIER3_NOT_RUNNING = "semantic configured but not running; see " +
+    "saxbyd's output from boot or the last reload";
+
 /**
  * The catalog's entry for a model, or null.
  *
@@ -407,6 +421,20 @@ export function resolveIntent(extracted, config, client = null) {
         scores: [],
         abstentions,
     };
+}
+
+/**
+ * Why Tier 3 is off, for a request that reached it and found no
+ * Tier 3 state. The config says which of the two cases this is: with
+ * no `semantic` block nobody asked for Tier 3, and with one it was
+ * asked for and is not running.
+ */
+function describeTier3Off(config) {
+    if (!config.semantic) {
+        return TIER3_NOT_CONFIGURED;
+    }
+
+    return TIER3_NOT_RUNNING;
 }
 
 /**
@@ -833,7 +861,8 @@ function resolveClientRoute(intent, extracted, config, client) {
  * @param {Object} extracted - What extractIntent read from the body.
  * @param {Object} config
  * @param {Object | null} semantic - {profile, candidates, upstreamUrl},
- *     or null when Tier 3 is unconfigured or failed to warm.
+ *     or null when Tier 3 is unconfigured or failed to warm. The
+ *     recorded reason says which, read from `config.semantic`.
  * @param {{signature: string} | null} client - The caller, as
  *     identifyClient names it. Null when the caller is not known, and
  *     then no client route applies.
@@ -886,7 +915,7 @@ export async function resolvePipeline(
         if (!semantic) {
             intent.abstentions.push({
                 tier: 3,
-                reason: "semantic not configured",
+                reason: describeTier3Off(config),
             });
         }
 
