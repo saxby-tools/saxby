@@ -17,10 +17,24 @@ const DEFAULT_TAG = "latest";
  * Ollama's name for its MLX runner, as /api/ps, /api/tags and
  * /api/show spell it. The other two are "ggml" and "llamacpp".
  *
- * The memory broker treats this one apart. For a model on the MLX
- * runner, size_vram is what the runner holds at the moment Ollama is
- * asked: the weights right after a load, and more as its caches fill.
- * It is a reading, not the model's size.
+ * The memory broker treats this one apart, because of what size_vram
+ * means for a model on it, which depends on the build:
+ *
+ *   stock       the runner's last reading of what it holds. Ollama
+ *               pings the runner each time /api/ps is asked and keeps
+ *               the last answer that came back, so a runner too busy
+ *               to answer leaves an older number. Right after a load
+ *               it is the weights, and it grows as the caches fill.
+ *   predicting  with upstream pull request 19419, the larger of that
+ *               reading and a prediction made at load of the size
+ *               once the caches fill. Not merged; the reference
+ *               machine's build carries it as a patch.
+ *
+ * Nothing in the answer says which kind a number is, so the broker
+ * takes neither for the model's size (broker.js, isUnsized).
+ *
+ * Read in Ollama's source at v0.40.25 and in the pull request's
+ * patch. Not watched on a loaded model.
  */
 export const RUNNER_MLX = "mlx";
 
