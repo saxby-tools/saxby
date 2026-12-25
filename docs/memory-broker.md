@@ -696,13 +696,13 @@ the NVIDIA driver is loaded, a ceiling that came from an AMD device
 turns unknown, and the reason says to restart saxbyd. A machine that
 had neither says the same.
 
-| The machine has                                        | The ceiling             | Read from             |
-| ------------------------------------------------------ | ----------------------- | --------------------- |
-| The NVIDIA driver and one card                         | The card's total memory | `nvidia-smi`          |
-| One AMD card, on the `amdgpu` driver                   | Its VRAM                | `mem_info_vram_total` |
-| One AMD shared-memory chip, such as Strix Halo         | Its GTT size            | `mem_info_gtt_total`  |
-| More than one NVIDIA card, or more than one AMD device | Unknown                 | —                     |
-| Anything else                                          | Unknown                 | —                     |
+| The machine has                                        | The ceiling                           | Read from             |
+| ------------------------------------------------------ | ------------------------------------- | --------------------- |
+| The NVIDIA driver and one card                         | The card's total memory               | `nvidia-smi`          |
+| One AMD card, on the `amdgpu` driver                   | Its VRAM                              | `mem_info_vram_total` |
+| One AMD shared-memory chip, such as Strix Halo         | Its GTT size, if no more than the RAM | `mem_info_gtt_total`  |
+| More than one NVIDIA card, or more than one AMD device | Unknown                               | —                     |
+| Anything else                                          | Unknown                               | —                     |
 
 **An unknown ceiling means every job is refused until you set
 `memory.ceiling_gib`.** The boot line and every refusal say why it is
@@ -745,6 +745,16 @@ cannot be lowered from the config:
 - A card whose vendor cannot be read. It might be a second AMD
   device.
 
+**A GTT limit set above the machine's RAM reads as unknown.** Of the
+four, this is the one a real machine is most likely to meet. The
+usual cause is a kernel parameter, `ttm.pages_limit` or
+`amdgpu.gttsize`, set to the size on the box: 128 GiB on a machine
+sold as 128 GB, where Linux counts a little less as RAM. On some
+kernels the file then shows the limit as it was set, and Saxby
+refuses it. On others the driver holds a chip's GTT to the RAM, and
+the reading is used. The refusal gives both sizes. If you get it, set
+`memory.ceiling_gib`, or set the limit at or under `MemTotal`.
+
 The files do not say which kind a device is, so Saxby goes by size: a
 device with less than 1 GiB of VRAM is read as a shared-memory chip.
 That gets two cases wrong:
@@ -752,7 +762,9 @@ That gets two cases wrong:
 - A chip whose firmware sets aside 1 GiB or more is read as a card,
   and its ceiling is that carve-out: too low, never too high.
   `memory.ceiling_gib` cannot raise it, because a measured ceiling
-  wins. A smaller carve-out in the firmware's settings can.
+  wins. A smaller carve-out in the firmware's settings can. Its usage
+  in the log is low as well: only what sits in the carve-out is
+  counted, and what the chip holds in GTT is left out.
 - A card with less than 1 GiB of VRAM would be read as a chip, and
   its ceiling would be too high.
 
