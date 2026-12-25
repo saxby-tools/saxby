@@ -938,8 +938,12 @@ Deno.test("audio — a /command is stripped and the clip leads", async () => {
 });
 
 //  The note goes on before the move. On a message that is audio alone
-//  it is a new text part at the front, which is the order that fails,
-//  so the move has to come after it.
+//  it is a new text part at the front, so text would lead the clip.
+//  What was measured failing was a request's own text ahead of its
+//  clip. A note ahead of a clip was never measured, and neither was
+//  what goes out here for such a message, the clip and then a part
+//  holding only the note. The move comes after the note so that one
+//  rule holds for every message: the clip leads.
 Deno.test("audio — the time note stays behind the clip", async () => {
     for (const model of EVERY_MODE) {
         const sent = await sentWithNotes(noteConfig(AUDIO_CONFIG), {
@@ -989,14 +993,16 @@ Deno.test("audio — the decision log is told how many moved", async () => {
 //  alone has the note's text put in front of it, and moving the clip
 //  ahead of that counts like any other move.
 Deno.test("audio — a clip moved ahead of its note is counted", async () => {
-    const { log, entries } = fakeLog();
+    for (const model of EVERY_MODE) {
+        const { log, entries } = fakeLog();
 
-    await sentWithNotes(noteConfig(AUDIO_CONFIG), {
-        model: "saxby",
-        messages: [{ role: "user", content: [CLIP_A] }],
-    }, log);
+        await sentWithNotes(noteConfig(AUDIO_CONFIG), {
+            model,
+            messages: [{ role: "user", content: [CLIP_A] }],
+        }, log);
 
-    assertEquals(entries[0].audioMoved, 1);
+        assertEquals(entries[0].audioMoved, 1, model);
+    }
 });
 
 Deno.test("audio — nothing moved is logged as none", async () => {
@@ -1017,5 +1023,92 @@ Deno.test("audio — nothing moved is logged as none", async () => {
 
             assertEquals(entries[0].audioMoved, 0, `${name}, ${model}`);
         }
+    }
+});
+
+//  The move runs before routing can refuse and before the memory gate,
+//  as the time note does, so the row of a request that never left
+//  Saxby still carries a count. Kept on purpose, and pinned here so it
+//  stays a choice: the count describes the body Saxby built, and the
+//  row's outcome says whether that body was sent.
+
+const TEXT_THEN_CLIP = [{
+    role: "user",
+    content: [words("transcribe this"), CLIP_A],
+}];
+
+async function stoppedAtSaxby(config, broker, body) {
+    const upstream = stubUpstream();
+    const { log, entries } = fakeLog();
+    const server = new Hono();
+
+    server.use("*", async (c, next) => {
+        c.set("config", config);
+        c.set("log", log);
+        c.set("semantic", null);
+        c.set("broker", broker);
+        await next();
+    });
+
+    registerChatRoutes(server);
+
+    try {
+        const res = await quietly(() =>
+            server.request("/v1/chat/completions", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(body),
+            })
+        );
+
+        const answer = await res.json();
+
+        return {
+            status: res.status,
+            code: answer.error.code,
+            sent: upstream.requests,
+            entry: entries[0],
+        };
+    } finally {
+        upstream.restore();
+    }
+}
+
+Deno.test("audio — a request routing refuses keeps its count", async () => {
+    const { broker } = fakeBroker({ hasJobs: false });
+
+    //  No model in this catalog claims TAG_AUDIO.
+    const stopped = await stoppedAtSaxby(PERSONA_CONFIG, broker, {
+        model: "saxby",
+        messages: TEXT_THEN_CLIP,
+    });
+
+    assertEquals(stopped.status, 400);
+    assertEquals(stopped.code, "unmet_requirement");
+    assertEquals(stopped.sent, []);
+    assertEquals(stopped.entry.decision.tier, "refused");
+    assertEquals(stopped.entry.audioMoved, 1);
+});
+
+Deno.test("audio — a request memory refuses keeps its count", async () => {
+    const { broker } = fakeBroker({
+        hasJobs: true,
+        verdict: {
+            admitted: false,
+            code: "memory_unavailable",
+            reason: "'voxtral:32k' needs 10.0 GiB; 2.0 GiB free",
+        },
+    });
+
+    for (const model of EVERY_MODE) {
+        const stopped = await stoppedAtSaxby(AUDIO_CONFIG, broker, {
+            model,
+            messages: TEXT_THEN_CLIP,
+        });
+
+        assertEquals(stopped.status, 503, model);
+        assertEquals(stopped.code, "memory_unavailable", model);
+        assertEquals(stopped.sent, [], model);
+        assertEquals(stopped.entry.audioMoved, 1, model);
     }
 });
