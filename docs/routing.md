@@ -134,13 +134,15 @@ to turn it off.
 
 After a tier picks its candidates, Saxby checks that the request
 fits. It estimates the size of the **whole** request — system prompt
-and every earlier turn, not just the last message — at roughly four
+and every turn, not just the last user message — at roughly four
 characters per token. Code blocks in the last user message are
-charged at a denser rate, three characters per token. Earlier turns
-count at four whatever they hold. The tool schemas sent with the
-request and the tool calls on earlier assistant turns are JSON, so
-they count at the code rate too. Any candidate whose `max_context` is
-smaller is skipped, with the reason recorded.
+charged at a denser rate, three characters per token. Every other
+message counts at four whatever it holds. That includes a tool's
+answer, which in an agent's loop comes after the last user message.
+The tool schemas sent with the request and the tool calls on any
+assistant turn are JSON, so they count at the code rate too. Any
+candidate whose `max_context` is smaller is skipped, with the reason
+recorded.
 
 If every candidate is too small, Saxby falls back to the global
 default, but only if it fits and meets any requirement. Otherwise it
@@ -155,7 +157,7 @@ else adds to it:
 - Images and audio are counted in the request but do not yet add to
   its size.
 - No other field of a message is read, such as reasoning text a
-  client sends back with an earlier turn.
+  client sends back with an assistant turn.
 - The estimate is made before Saxby adds a model's `system_prefix` or
   the [time note](configuration.md#message-prefix), so neither is in
   it.
@@ -218,7 +220,7 @@ request, so some columns describe one and some the other:
 | `tags`                               | The last user message, plus `stream: false` on the request  |
 | `features`, `histogram`              | The last user message                                       |
 | `lines`, `code_ratio`                | The last user message                                       |
-| `confidence`                         | The last user message: Tier 3's best score, when it ran     |
+| `confidence`                         | The last user message: Tier 3's best score for it, or NULL  |
 | `prompt_hash`, `prompt`              | The last user message                                       |
 | `chars`                              | The text of every message, and nothing else                 |
 | `est_tokens`                         | The whole request: message text, `tools` and tool calls     |
@@ -233,10 +235,16 @@ than its `chars`. What the estimate leaves out is listed under
 user message is measured and hashed after a Tier 1 `/command` is
 removed.
 
-A request for `saxby/<model>`, or for any other model by name, is
-never read. Its row, tier `bypass` or `raw`, holds zeros and empty
-values in every column above, except the backend's two counts and
-`prompt_hash`, which is the hash of an empty prompt.
+`confidence` is NULL in three cases: Tier 3 did not run; it ran and
+could not score the prompt, as when the embedder is down or the
+prompt is empty; or the row's tier is `refused`, even if Tier 3 had
+scored the prompt first.
+
+A request for `saxby/<model>`, or for any other model by name, is not
+routed, so nothing in it is measured. Its row, tier `bypass` or
+`raw`, holds zeros and empty values in every column above, except the
+backend's two counts and `prompt_hash`, which is the hash of an empty
+prompt.
 
 ### Checking the estimate
 
@@ -267,6 +275,11 @@ can send a request to a larger model than it needed. Below 1 is the
 unsafe side: the fit check passed a number smaller than the prompt.
 Read `min_ratio` and `worst_gap` before `avg_ratio`. A good average
 can hide a few requests that ran far under.
+
+Small prompts are the exception. The chat template's few fixed tokens
+are a visible share of a short prompt, so in a `<1k` row `under` can
+equal `requests` and the ratios can read low on healthy traffic. Read
+`worst_gap` there. A shortfall of tens of tokens is noise.
 
 `bypass` and `raw` rows are left out, since they are never
 estimated. The view is split by month because the log does not record
