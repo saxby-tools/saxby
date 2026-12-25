@@ -4,8 +4,9 @@
 //  The broker decides whether a model may load (broker.js). This is
 //  the part every route that forwards a load shares: turn the broker's
 //  answer into an HTTP outcome, and keep the hold it handed out until
-//  the response's first byte. Two routes forward loads, chat and the
-//  catch-all, and a gate one had and the other lacked was issue #33.
+//  the response's first byte, or until the request ends any other
+//  way. Two routes forward loads, chat and the catch-all, and a gate
+//  one had and the other lacked was issue #33.
 //
 //  The caller checks broker.hasJobs() itself, before anything here is
 //  called, so with no job held the fast path never awaits.
@@ -31,18 +32,48 @@ export const OUTCOME_ABANDONED = "abandoned";
 export const OUTCOME_REFUSED = "refused";
 
 /**
+ * What the broker hands a route for one request's share of a hold.
+ * @typedef {Object} HoldHandle
+ * @property {() => void} release
+ * @property {(ended: Promise<unknown>) => void} watch
+ */
+
+/**
  * Keeps the hold the broker handed out, and releases it once. The
  * release is called from the first byte, from the end of the stream
  * and from every early return, whichever comes first, so a hold
  * released twice would charge the ledger a release it never took.
- * @returns {{ take: (hold: { release: () => void } | null) => void,
+ *
+ * The hold has no time limit: it stays for as long as the request
+ * waits. So that a path which forgets the release does not leave it
+ * for good, the route passes in `ended`, and the broker is shown it
+ * with each hold taken. It is how the broker's sweep tells a hold
+ * that was left behind from one a request still waits on. Nothing is
+ * released by it.
+ * @param {Promise<unknown>} [ended] - Settles when the HTTP server is
+ *     done with the request, however it ended: `completed` on the
+ *     info Deno.serve hands a handler, which Hono passes on as
+ *     `c.env`. It settles the same way with and without Deno's
+ *     legacy abort. Left out, as in a test with no server, the hold
+ *     is never taken for left behind.
+ * @returns {{ take: (hold: HoldHandle | null) => void,
  *     release: () => void, taken: () => boolean }}
  */
-export function createLoadHold() {
+export function createLoadHold(ended) {
     let hold = null;
 
     function take(next) {
         hold = next;
+
+        if (!hold) {
+            return;
+        }
+
+        if (!ended) {
+            return;
+        }
+
+        hold.watch(ended);
     }
 
     function release() {
@@ -83,7 +114,7 @@ function refusalBody(gate) {
  * @param {string} model - The model the request will be sent to.
  * @param {{ requestId: string, signal?: AbortSignal }} context
  * @returns {Promise<
- *     { outcome: "admitted", hold: { release: () => void } | null } |
+ *     { outcome: "admitted", hold: HoldHandle | null } |
  *     { outcome: "abandoned" } |
  *     { outcome: "refused", reason: string, body: Object }>}
  */
