@@ -36,21 +36,22 @@
 //  The line is wrong in two known ways:
 //
 //    a chip whose carve-out is 1 GiB or more is read as a card, and
-//    its ceiling is the carve-out. Too low, never too high. A
-//    measured ceiling wins over memory.ceiling_gib, so the config
-//    cannot raise it; a smaller carve-out in the firmware can. Its
-//    usage is read as a card's too, VRAM used alone, so whatever the
-//    chip holds in GTT is missing from the log.
+//    its ceiling is the carve-out. Too low, never too high. The
+//    config can only lower a measured ceiling, so it cannot raise
+//    this one; a smaller carve-out in the firmware can. Its usage is
+//    read as a card's too, VRAM used alone, so whatever the chip
+//    holds in GTT is missing from the log. `saxby reserve` takes it
+//    for a card as well, and sets no RAM cap.
 //
 //    a card with less than 1 GiB of VRAM would be read as a chip and
 //    given its GTT as the ceiling. Too high, which is the unsafe
 //    direction, accepted because a card that small cannot hold the
-//    jobs the broker exists for.
+//    jobs the broker exists for. memory.ceiling_gib lowers it.
 //
 //  More than one AMD device: the ceiling is UNKNOWN and the reason
 //  lists each one, for the reason memory/probes/nvidia.js gives. One
-//  budget cannot stand for two devices, and a measured ceiling could
-//  not be corrected from the config.
+//  budget cannot stand for two devices, and the config could lower a
+//  measured ceiling but never raise one.
 //
 //  Usage: VRAM used on a card. On a shared-memory chip, VRAM used
 //  plus GTT used, since both come out of the same RAM. Summed over
@@ -62,14 +63,16 @@
 //
 //  A VRAM total of 0 is one of them, though 0 is under the line. A
 //  zero is a file that said nothing, not a sign of a chip, and the
-//  two ways of being wrong are not equal: an unknown is filled by
-//  memory.ceiling_gib, while a GTT taken as the ceiling of what was
-//  really a card could not be lowered. Whether a real chip ever
-//  reports 0 there is for the run on hardware to say.
+//  two ways of being wrong are not equal: an unknown asks for
+//  memory.ceiling_gib out loud, while a GTT taken as the ceiling of
+//  what was really a card is wrong in silence until someone lowers
+//  it. Whether a real chip ever reports 0 there is for the run on
+//  hardware to say.
 //
-//  So is a number too large to be real. Too high is the error that
-//  cannot be undone, since a measured ceiling wins over
-//  memory.ceiling_gib:
+//  So is a number too large to be real. Too high is the worse error:
+//  jobs are admitted into memory that is not there, and the config
+//  lowers a measured ceiling only for someone who already knows it
+//  is wrong:
 //
 //    any count       JavaScript cannot hold exactly, such as a -1
 //                    printed as an unsigned 64-bit number
@@ -106,7 +109,7 @@
 //  hybrid laptop in integrated mode, an external card, a modprobe by
 //  hand. This probe is the one picked, and it would go on reporting
 //  the chip's GTT while the backend loads on the smaller card. That
-//  ceiling is too high, and the config cannot lower it. So every
+//  ceiling is too high, and nothing would say so. So every
 //  reading first checks for the NVIDIA driver's folder, a file check
 //  that starts nothing, and is unknown with "restart saxbyd" when the
 //  driver is there. It is unknown too when the check cannot be made.
