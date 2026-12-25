@@ -1975,3 +1975,120 @@ Deno.test("body — what Saxby can do without still goes upstream", async () => 
         }
     }
 });
+
+//  =====================================================================
+//  The config is read by its own keys
+//  =====================================================================
+//  `client_defaults` is keyed by a client's signature and the catalog
+//  by a model's name, and a caller supplies both: one in a header, the
+//  other in the body. A plain property read answers for any name an
+//  object inherits, which is how `constructor` and `toString` come to
+//  look like entries.
+//
+//  Object.prototype holds no `reasoning_effort` and no
+//  `system_prefix`, so those names did no harm by luck. Each fixture
+//  below inherits an entry that does hold one, to stand in for a name
+//  that would.
+
+const INHERITED_NAMES = ["constructor", "toString", "__proto__"];
+
+//  A signature is lowercased, so of those only these two can be one.
+const INHERITED_SIGNATURES = ["constructor", "__proto__"];
+
+function inheriting(inherited, own) {
+    return Object.assign(Object.create(inherited), own);
+}
+
+Deno.test("own — a default is not read from an inherited name", async () => {
+    const config = {
+        ...DEFAULTS_CONFIG,
+        client_defaults: inheriting(
+            { ghostclient: { reasoning_effort: "none" } },
+            DEFAULTS_CONFIG.client_defaults,
+        ),
+    };
+
+    const upstream = stubUpstream();
+    const { log, entries } = fakeLog();
+
+    try {
+        for (const title of ["ghostclient", ...INHERITED_SIGNATURES]) {
+            const res = await quietly(() =>
+                appWithRoutes(config, log).request("/v1/chat/completions", {
+                    method: "POST",
+                    headers: {
+                        "Content-Type": "application/json",
+                        "X-Title": title,
+                    },
+                    body: JSON.stringify({
+                        model: "saxby/voxtral:32k",
+                        messages: [{ role: "user", content: "hello" }],
+                    }),
+                })
+            );
+
+            await res.text();
+
+            const sent = upstream.requests.at(-1).body;
+            const entry = entries.at(-1);
+
+            assertEquals(entry.client.signature, title);
+            assertEquals("reasoning_effort" in sent, false, title);
+            assertEquals(entry.clientDefaults, null, title);
+        }
+
+        //  The entry the config does hold still applies.
+        const res = await quietly(() =>
+            send(appWithRoutes(config, log), KEYBOARD)
+        );
+
+        await res.text();
+
+        assertEquals(upstream.requests.at(-1).body.reasoning_effort, "none");
+    } finally {
+        upstream.restore();
+    }
+});
+
+Deno.test("own — a prefix is not read from an inherited name", async () => {
+    const config = {
+        ...CONFIG,
+        catalog: inheriting(
+            {
+                "ghost-model": {
+                    name: "ghost-model",
+                    max_context: 32768,
+                    system_prefix: "Never sent.",
+                },
+            },
+            {
+                "voxtral:32k": {
+                    name: "voxtral:32k",
+                    max_context: 32768,
+                    system_prefix: "Be brief.",
+                },
+            },
+        ),
+    };
+
+    const messages = [{ role: "user", content: "hello" }];
+
+    for (const name of ["ghost-model", ...INHERITED_NAMES]) {
+        //  Bypass and raw: the two ways a caller names a model.
+        for (const model of [`saxby/${name}`, name]) {
+            const { log, entries } = fakeLog();
+            const sent = await sentWithNotes(config, { model, messages }, log);
+
+            assertEquals(sent.messages, messages, model);
+            assertEquals(entries[0].systemPrefix, null, model);
+        }
+    }
+
+    //  The entry the catalog does hold still applies.
+    const sent = await sentWithNotes(config, {
+        model: "saxby/voxtral:32k",
+        messages,
+    });
+
+    assertEquals(sent.messages[0], { role: "system", content: "Be brief." });
+});
