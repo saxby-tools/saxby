@@ -475,9 +475,25 @@ them, and they are filled in when the body is rewritten and sent. A
 request Saxby stopped was never rewritten, so its row goes on saying
 nothing was added: `system_prefix`, `client_defaults` and the gap are
 empty, and `message_prefix` and `audio_moved` are 0. That is every row
-whose `outcome` is `refused` or `memory_refused`, an `aborted` row
-whose client left while the request waited for memory, and the open
-row of a request that was still waiting when saxbyd stopped.
+whose `outcome` is `refused`, `memory_refused` or `router_error`, an
+`aborted` row whose client left while the request waited for memory,
+and the open row of a request that was still waiting when saxbyd
+stopped.
+
+`router_error` is the outcome of a request whose body Saxby itself
+failed to rewrite. The client got a 500 and nothing was sent. The row
+is closed with that outcome so it does not read as a request that was
+in flight when saxbyd stopped. It should not happen: a row that says
+it is a bug in Saxby, and worth an issue.
+
+One kind of row can say less than what happened. The log's writes are
+queued and written about every half second. If saxbyd is killed
+outright just after a request went upstream, by `SIGKILL`, a crash or
+a power cut, the row may be on disk already while the write that
+fills these four columns is lost. That row is open, with no
+`outcome`, and says nothing was added to a request that was in fact
+rewritten and sent. A normal stop writes the queue first, so it
+leaves no such row.
 
 `est_tokens` is worked out at the decision, before anything is added.
 So a stopped row's estimate still counts the time note, and the
