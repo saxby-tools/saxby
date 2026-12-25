@@ -35,6 +35,7 @@ function app() {
         backend: {
             canonicalName: (name) => name,
             fetchResidency: () => Promise.resolve([]),
+            fetchRunners: () => Promise.resolve(new Map()),
         },
         upstreamUrl: "http://ollama.test",
         isAlive: (pid) => Promise.resolve(pid === WRAPPER || pid === CHILD),

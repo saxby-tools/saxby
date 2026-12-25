@@ -19,17 +19,32 @@
 //  Any term that cannot be known makes `free` null, and nothing is
 //  admitted against a null: an unknown is never read as free memory.
 //  A forwarded load whose model has no known size is one such term.
+//  So is a model on Ollama's MLX runner with no size_gib, wherever it
+//  counts: the broker hands it over with no bytes (broker.js,
+//  sizeModel), and the sentences here say why and what to set.
 //
 //  Pure: terms in, numbers and sentences out. The broker gathers the
 //  terms and decides what to do with the answer.
 
-import { formatGib } from "@saxby/core";
+import { formatGib, RUNNER_MLX } from "@saxby/core";
+
+//  Why the backend's number cannot size a model on the MLX runner,
+//  and the one fix. Every sentence about such a model ends with it,
+//  so a refusal always says what to do.
+const MLX_GAP = `Ollama reports what that runner holds now, not what ` +
+    `it grows to; give it size_gib in the config, sized at the ` +
+    `context length it is loaded with`;
 
 /**
- * @typedef {Object} PinnedTerm
+ * One model as the budget counts it, pinned or loaded.
+ * @typedef {Object} ModelTerm
  * @property {string} model - Canonical name.
- * @property {number | null} bytes - Null when no size is known.
+ * @property {number | null} bytes - Null when no size is known. For a
+ *     model on the MLX runner with no size_gib that is always, since
+ *     the backend's number for it is not a size.
  * @property {"loaded" | "measured" | "size_gib" | "unknown"} source
+ * @property {string | null} runner - The runner the backend names for
+ *     the model, or null when it names none.
  */
 
 /**
@@ -37,14 +52,17 @@ import { formatGib } from "@saxby/core";
  * @property {number | null} ceilingBytes
  * @property {string} ceilingSource
  * @property {number} marginBytes
- * @property {PinnedTerm[]} pinned
- * @property {{ model: string, bytes: number }[]} loaded - Not pinned.
+ * @property {ModelTerm[]} pinned
+ * @property {ModelTerm[]} loaded - Not pinned.
  * @property {number} reservedBytes - Every job, plus every forwarded
  *     load of known size the backend does not list yet.
- * @property {string[]} unknownLoads - Forwarded loads the backend does
- *     not list yet whose models have no known size.
+ * @property {{ model: string, runner: string | null }[]} unknownLoads -
+ *     Forwarded loads the backend does not list yet whose models have
+ *     no known size.
  * @property {string | null} residencyError - Why the backend could
  *     not say what it has loaded, or null when it did.
+ * @property {string | null} runnersError - Why the backend could not
+ *     say which runner serves each model, or null when it did.
  * @property {number | null} usedBytes - Observed, never budgeted.
  * @property {string} usedSource
  */
@@ -53,22 +71,88 @@ function sum(values) {
     return values.reduce((total, value) => total + value, 0);
 }
 
+//  A term with no bytes adds nothing. It is named in `unknowns`
+//  instead, which leaves `free` null: it is never summed as 0.
+function sumKnown(sized) {
+    const known = sized
+        .map((term) => term.bytes)
+        .filter((bytes) => bytes !== null);
+
+    return sum(known);
+}
+
+function isOnMlx(term) {
+    return term.runner === RUNNER_MLX;
+}
+
+/**
+ * The sentence for a model on the MLX runner with no size_gib, said
+ * of the model alone. Exported so the reservations report gives the
+ * same reason before a job is refused as the refusal gives after.
+ * @param {string} model - Canonical name.
+ * @returns {string}
+ */
+export function describeMlxGap(model) {
+    return `'${model}' is on Ollama's MLX runner and has no size_gib: ` +
+        MLX_GAP;
+}
+
 /**
  * The sentence for a pinned model with no size. Exported so the boot
- * announcement says it the same way.
- * @param {PinnedTerm} term
+ * announcement says it the same way. "Load it once" is not offered
+ * for a model on the MLX runner, where no load ever measures it.
+ * @param {ModelTerm} term
  * @returns {string}
  */
 export function describePinnedGap(term) {
+    if (isOnMlx(term)) {
+        return `pinned model ${describeMlxGap(term.model)}`;
+    }
+
     return `pinned model '${term.model}' has no known size; load it ` +
         `once, whole, or give it size_gib`;
+}
+
+/**
+ * The sentence for a loaded model the budget cannot count. Exported
+ * for the boot announcement, like describePinnedGap.
+ * @param {ModelTerm} term
+ * @returns {string}
+ */
+export function describeLoadedGap(term) {
+    if (isOnMlx(term)) {
+        return `'${term.model}' is loaded on Ollama's MLX runner and ` +
+            `has no size_gib: ${MLX_GAP}`;
+    }
+
+    return `'${term.model}' is loaded with no known size`;
+}
+
+function describeLoadingGap(load) {
+    if (isOnMlx(load)) {
+        return `'${load.model}' is loading on Ollama's MLX runner and ` +
+            `has no size_gib: ${MLX_GAP}`;
+    }
+
+    return `'${load.model}' is loading with no known size: it has not ` +
+        `been seen loaded and has no size_gib`;
+}
+
+function describeTargetGap(target) {
+    if (isOnMlx(target)) {
+        return describeMlxGap(target.model);
+    }
+
+    return `'${target.model}' has no known size: it has not been seen ` +
+        `loaded and has no size_gib`;
 }
 
 //  Two kinds of unknown. A config gap (no ceiling, a pinned model with
 //  no size) stays until someone edits the config, so waiting on it
 //  only delays the refusal. A backend that did not answer may answer
-//  on the next poll, and a load of unknown size ends with its
-//  request, so those are waited on.
+//  on the next poll, a load of unknown size ends with its request,
+//  and a loaded model the budget cannot count goes when the backend
+//  unloads it, so those are waited on.
 function findConfigGaps(terms) {
     const gaps = [];
 
@@ -87,21 +171,40 @@ function findConfigGaps(terms) {
     return gaps;
 }
 
-function findUnknowns(terms, configGaps) {
-    const unknowns = [...configGaps];
-
+//  Both questions go to the one backend. When it could not say what
+//  is loaded, that sentence stands for the runners too: the budget is
+//  unknown either way, and the same failure said twice buries it.
+function findBackendGaps(terms) {
     if (terms.residencyError !== null) {
-        unknowns.push(
+        return [
             `the backend could not say what is loaded: ` +
-                terms.residencyError,
-        );
+            terms.residencyError,
+        ];
     }
 
-    for (const model of terms.unknownLoads) {
-        unknowns.push(
-            `'${model}' is loading with no known size: it has not been ` +
-                `seen loaded and has no size_gib`,
-        );
+    if (terms.runnersError !== null) {
+        return [
+            `the backend could not say which runner serves each model: ` +
+            terms.runnersError,
+        ];
+    }
+
+    return [];
+}
+
+function findUnknowns(terms, configGaps) {
+    const unknowns = [...configGaps, ...findBackendGaps(terms)];
+
+    for (const term of terms.loaded) {
+        if (term.bytes !== null) {
+            continue;
+        }
+
+        unknowns.push(describeLoadedGap(term));
+    }
+
+    for (const load of terms.unknownLoads) {
+        unknowns.push(describeLoadingGap(load));
     }
 
     return unknowns;
@@ -115,12 +218,8 @@ export function computeBudget(terms) {
     const configGaps = findConfigGaps(terms);
     const unknowns = findUnknowns(terms, configGaps);
 
-    const knownPinned = terms.pinned
-        .map((term) => term.bytes)
-        .filter((bytes) => bytes !== null);
-
-    const pinnedBytes = sum(knownPinned);
-    const loadedBytes = sum(terms.loaded.map((model) => model.bytes));
+    const pinnedBytes = sumKnown(terms.pinned);
+    const loadedBytes = sumKnown(terms.loaded);
 
     let freeBytes = null;
 
@@ -211,7 +310,7 @@ export function decideReservation(budget, bytes) {
  * space is already held out of `free`, so loading it changes nothing.
  * @param {ReturnType<typeof computeBudget>} budget
  * @param {{ model: string, pinned: boolean, bytes: number | null,
- *     source: string }} target
+ *     source: string, runner: string | null }} target
  * @returns {{ fits: boolean, neverFits: boolean, reason: string }}
  */
 export function decideLoad(budget, target) {
@@ -229,12 +328,10 @@ export function decideLoad(budget, target) {
         );
     }
 
+    //  Waited on, not refused at once: the load is let through as
+    //  soon as no job holds a reservation.
     if (target.bytes === null) {
-        return verdict(
-            false,
-            `${name} has no known size: it has not been seen loaded and ` +
-                `has no size_gib`,
-        );
+        return verdict(false, describeTargetGap(target));
     }
 
     const needed = formatGib(target.bytes);
