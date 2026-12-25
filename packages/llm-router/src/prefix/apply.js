@@ -21,7 +21,7 @@
 //  right.
 //
 //  The hash is of everything the message holds: its text, and its
-//  images, clips and any other part (hashMessage, below). Through
+//  images, clips and any other part (hashConversation, below). Through
 //  v0.9.10 it was of the text alone. A message with no text hashed as
 //  an empty one, so every spoken message was the same message, and
 //  every conversation that opened with one was the same conversation:
@@ -113,59 +113,82 @@ export function readConversation(body) {
 }
 
 /**
- * One message's keyed hash, under the prompt hash's scheme.
+ * The keyed hash of a message that holds more than text: the hash of
+ * its text, then the hash of each other part, hashed once more as one
+ * list.
  *
- * A message that is text and nothing else hashes as its text, as
- * every message did before media was covered. The rows already in
- * message_seen were written that way, and they have to keep
- * matching.
+ * Two clips are then two messages, and a clip the client sends back
+ * next turn is the same message it was. A part is hashed as the JSON
+ * it arrived as, whatever its kind, so a kind Saxby has no name for
+ * counts too. The part hashes are sorted, so the same parts in
+ * another order are the same message: Saxby itself sends a clip
+ * upstream ahead of an image the client put first
+ * (pipeline/audio-first.js).
  *
- * A message with any other part hashes a short list instead: the
- * hash of its text, then the hash of each other part. Two clips are
- * then two messages, and a clip the client sends back next turn is
- * the same message it was. A part is hashed as the JSON it arrived
- * as, whatever its kind, so a kind Saxby has no name for counts too.
- * The part hashes are sorted, so the same parts in another order are
- * the same message: Saxby itself sends a clip upstream ahead of an
- * image the client put first (pipeline/audio-first.js).
- *
- * Every byte of every part is read, on every request with the note
- * on, since the client sends the whole conversation each time.
- * Measured on Dec. 25, 2026, on an M5 Max: 0.65 ms for one message
- * with a 30-second WAV clip, a 1.2 MiB body, and 4.3 ms for twenty
- * of them, 24 MiB. The same conversations with the clips taken out
- * took 0.04 ms and 0.5 ms. With the note off nothing is hashed.
+ * One part at a time. Hashing a part makes a copy of it as text and
+ * another as bytes, so all at once holds the conversation's media
+ * twice over while it runs. Hashing twenty clips at once was about
+ * 7 ms faster, and over 30 requests back to back the process grew by
+ * about 270 MiB, against 56 MiB this way.
  *
  * Only the last hash is kept. The list is hashed again, so
  * message_seen holds no part's own hash either.
- * @param {{ text: string, media: Object[] }} message
+ * @param {string} textHash - the keyed hash of the message's text
+ * @param {Object[]} media - its parts that are not text
  * @param {Object} log - the decision log
  * @returns {Promise<string>}
  */
-async function hashMessage(message, log) {
-    if (message.media.length === 0) {
-        return log.hashPrompt(message.text);
-    }
+async function hashWithMedia(textHash, media, log) {
+    const parts = [];
 
-    const parts = await Promise.all(
-        message.media.map((part) => log.hashPrompt(JSON.stringify(part))),
-    );
+    for (const part of media) {
+        parts.push(await log.hashPrompt(JSON.stringify(part)));
+    }
 
     parts.sort();
 
-    const text = await log.hashPrompt(message.text);
-
-    return log.hashPrompt([text, ...parts].join(HASH_JOIN));
+    return log.hashPrompt([textHash, ...parts].join(HASH_JOIN));
 }
 
 /**
- * One keyed hash per user message, in order.
+ * One keyed hash per user message, in order, under the prompt hash's
+ * scheme.
+ *
+ * First the text of every message, as every message was hashed
+ * before media was covered. For a message that is text and nothing
+ * else that is its hash, unchanged: the rows already in message_seen
+ * were written that way, and they have to keep matching.
+ *
+ * Then a message with any other part has those parts counted in
+ * (hashWithMedia), one message at a time.
+ *
+ * Every byte of every part is read, on every request with the note
+ * on, since the client sends the whole conversation each time.
+ * Measured on Dec. 25, 2026, on an M5 Max, for user messages that
+ * each hold a 30-second WAV clip of 1.2 MiB: 0.65 ms for one, and
+ * 11.6 ms for twenty, a 24 MiB request. About half a millisecond for
+ * each MiB of media. The same conversations with the clips taken out
+ * took 0.04 ms and 0.5 ms. With the note off nothing is hashed.
+ * @param {Array<{ text: string, media: Object[] }>} conversation
+ * @param {Object} log - the decision log
  * @returns {Promise<string[]>}
  */
-function hashConversation(conversation, log) {
-    return Promise.all(
-        conversation.map((message) => hashMessage(message, log)),
+async function hashConversation(conversation, log) {
+    const hashes = await Promise.all(
+        conversation.map((message) => log.hashPrompt(message.text)),
     );
+
+    for (let i = 0; i < conversation.length; i++) {
+        const media = conversation[i].media;
+
+        if (media.length === 0) {
+            continue;
+        }
+
+        hashes[i] = await hashWithMedia(hashes[i], media, log);
+    }
+
+    return hashes;
 }
 
 /**
