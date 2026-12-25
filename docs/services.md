@@ -60,6 +60,16 @@ never starts with `#!`. Any other executable file is taken as given,
 a launcher script of your own included. A file install cannot read is
 taken too, with a warning that it was not checked.
 
+`deno install -g --compile` is a different case. With `--compile`,
+Deno writes a compiled program in place of the script, and install
+takes it like any other binary. The permission flags given to that
+command are fixed inside the program, so it needs the ones
+[Getting started](getting-started.md#from-jsr) lists. That much was
+checked with Deno 2.9.8 on macOS, on a small test script. A `saxbyd`
+built that way from JSR has not been run as a service, so treat it as
+untested. For a service, use a binary from a release, Homebrew or the
+AUR.
+
 If `XDG_CONFIG_HOME` is set when you install, it is written into the
 service so the service reads the same config `saxby` does. Every
 service also gets `NO_COLOR=1`, which keeps terminal color codes out
