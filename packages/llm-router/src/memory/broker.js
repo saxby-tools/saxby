@@ -32,7 +32,7 @@
 
 import { formatGib, gibToBytes, RUNNER_MLX } from "@saxby/core";
 import { computeBudget, decideLoad, decideReservation } from "./budget.js";
-import { resolveCeiling } from "./ceiling.js";
+import { createCeilingResolver } from "./ceiling.js";
 import { createLedger } from "./ledger.js";
 
 //  How often a waiting job or load looks again.
@@ -359,9 +359,15 @@ export function createBroker(options) {
     const heartbeatMs = memory.heartbeat_interval_s * MS_PER_S;
     const defaultWaitMs = memory.wait_timeout_s * MS_PER_S;
 
-    //  Whether memory.ceiling_gib may lower what the probe measures.
-    //  The probe says, since the answer is its platform's (ceiling.js).
-    const configLowers = options.probe?.configLowersCeiling === true;
+    //  Resolves the ceiling at each decision, and keeps the last one
+    //  the probe measured, to hold memory.ceiling_gib down when a
+    //  later reading gives none. The probe says whether the config
+    //  may lower its ceiling, since the answer is its platform's
+    //  (ceiling.js).
+    const resolveCeiling = createCeilingResolver(
+        memory,
+        options.probe?.configLowersCeiling === true,
+    );
 
     const ledger = createLedger(now);
 
@@ -661,7 +667,7 @@ export function createBroker(options) {
             .map((row) => sizeRow(row, runners));
 
         return computeBudget({
-            ...resolveCeiling(machine.reading, memory, configLowers),
+            ...resolveCeiling(machine.reading),
             marginBytes,
             pinned: pinnedTerms,
             loaded: others,
