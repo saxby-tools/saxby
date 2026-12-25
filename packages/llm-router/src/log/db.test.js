@@ -1,9 +1,10 @@
-import { assertEquals, assertNotEquals } from "@std/assert";
+import { assertEquals, assertMatch, assertNotEquals } from "@std/assert";
 import { join } from "@std/path";
 import { DatabaseSync } from "node:sqlite";
 import { openDecisionLog } from "./db.js";
 import { MIGRATIONS } from "./schema.js";
 import { resolvePipeline } from "../pipeline/resolve.js";
+import packageConfig from "../../deno.json" with { type: "json" };
 
 //  An in-memory database needs no file permission and leaves nothing
 //  behind. The writer adds signal listeners for a clean shutdown, so
@@ -1022,6 +1023,91 @@ Deno.test({
 
         assertEquals(keys, ["back", "new"]);
         assertEquals(log.findFirstSeen("back").size, 2);
+
+        log.close();
+    },
+});
+
+//  =====================================================================
+//  Which release wrote a row
+//  =====================================================================
+//  The writer stamps its own build's version on every row, read from
+//  the package's deno.json: the file `saxbyd --version` and the status
+//  route read. No route hands it over, so no route can leave it out.
+
+const VERSION_SHAPE = /^\d+\.\d+\.\d+/;
+
+const SELECT_VERSION = "SELECT saxby_version AS v FROM decision_log " +
+    "ORDER BY id";
+
+Deno.test({
+    name: "log — a row names the version of the build that wrote it",
+    sanitizeResources: false,
+    fn: async () => {
+        const log = await openLog();
+
+        log.record(await entryFor(log, "hello"));
+        log.flush();
+
+        assertMatch(packageConfig.version, VERSION_SHAPE);
+        assertEquals(log.db.prepare(SELECT_VERSION).all(), [
+            { v: packageConfig.version },
+        ]);
+
+        log.close();
+    },
+});
+
+Deno.test({
+    name: "log — a row from before the column names no version",
+    sanitizeResources: false,
+    fn: async () => {
+        const dir = await Deno.makeTempDir();
+        const path = join(dir, "decision-log.db");
+
+        writeV4Log(path);
+
+        const log = await openDecisionLog(path, { log_prompts: false });
+
+        log.record(await entryFor(log, "hello"));
+        log.flush();
+
+        assertEquals(log.db.prepare(SELECT_VERSION).all(), [
+            { v: null },
+            { v: packageConfig.version },
+        ]);
+
+        log.close();
+        await Deno.remove(dir, { recursive: true });
+    },
+});
+
+Deno.test({
+    name: "log — a memory event names the version too",
+    sanitizeResources: false,
+    fn: async () => {
+        const log = await openLog();
+
+        log.memory({
+            at: "2026-10-27T23:00:00.000Z",
+            subject: "job",
+            event: "admit",
+            reason: "1.0 GiB fits",
+            reservationId: "res-1",
+            label: "sleep",
+            pid: 4242,
+            bytes: GIB,
+            waitMs: 0,
+            budget: BUDGET,
+        });
+
+        log.flush();
+
+        const row = log.db.prepare(
+            "SELECT saxby_version AS v FROM memory_events",
+        ).get();
+
+        assertEquals(row.v, packageConfig.version);
 
         log.close();
     },
