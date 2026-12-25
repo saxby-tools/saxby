@@ -404,6 +404,11 @@ export const VIEWS = `
     --  est_tokens is 0, and averaging those in read a client's prompts
     --  as smaller the more of its requests named a model. NULL means
     --  none of the client's rows was estimated, which is not 0.
+    --
+    --  A body Saxby could not read is the third kind of row that was
+    --  never estimated (routes/v1/chat.js). Its tier is 'refused',
+    --  like a refusal that was estimated, so it is told apart by its
+    --  route, which starts 'invalid:'.
     DROP VIEW IF EXISTS v_client_mix;
     CREATE VIEW v_client_mix AS
     SELECT
@@ -411,7 +416,11 @@ export const VIEWS = `
         client_signature,
         COUNT(*)                AS requests,
         ROUND(AVG(
-            CASE WHEN tier NOT IN ('bypass', 'raw') THEN est_tokens END
+            CASE
+                WHEN tier IN ('bypass', 'raw') THEN NULL
+                WHEN route LIKE 'invalid:%'   THEN NULL
+                ELSE est_tokens
+            END
         ))                      AS avg_est_tokens,
         SUM(CASE WHEN tier = 'fallback' THEN 1 ELSE 0 END) AS fell_back
     FROM decision_log
