@@ -1746,6 +1746,9 @@ function tokensFor(chars) {
 
 //  Two models, and a default too small for a request once the note
 //  is on it: 2 tokens fit in 60, and about 100 more do not.
+//
+//  The large model is a persona's default, which is what lets routing
+//  fall back to it: a model no tier could pick is not a last resort.
 function weightConfig(overrides = {}) {
     return {
         upstream_url: "http://ollama.test",
@@ -1754,7 +1757,9 @@ function weightConfig(overrides = {}) {
             "small-model": { name: "small-model", max_context: 60 },
             "large-model": { name: "large-model", max_context: 32768 },
         },
-        personas: {},
+        personas: {
+            general: { default_model: "large-model", tags: [] },
+        },
         client_names: {},
         ...overrides,
     };
