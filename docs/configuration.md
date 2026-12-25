@@ -493,6 +493,27 @@ prints a `NOTE` line saying so. A request Saxby refuses is not
 stamped, so it leaves no time behind: a message is first seen when a
 request that carries it is sent.
 
+A message's hash covers everything the message holds: its text, and
+every image, sound clip or other part. Two voice messages are two
+messages, and the same clip sent back on the next turn is the same
+message it was. Nothing of an image or a clip is stored, and no hash
+of one by itself: the table holds one hash for the whole message.
+Through v0.9.10 the hash covered the text alone. Every message with
+no text was then the same message, so a new conversation that opened
+with a voice message was stamped with the time of the oldest one and
+could be told it had resumed after weeks away. A message that is text
+alone hashes as it always has. One that holds an image or a clip
+hashes differently now. If an older build saw it first, it gets the
+time of the next request that carries it, once. If it is the
+conversation's first message, every message does.
+
+Covering them means reading them. A client sends every image and clip
+in the conversation back on each turn, and with the note on Saxby
+hashes them all each time. Measured on Dec. 25, 2026, on an M5 Max:
+0.65 ms for a message with a 30-second WAV clip, and 4.3 ms for a
+conversation of twenty such messages, a request of 24 MiB. With the
+note off, nothing is hashed.
+
 A message with a sound clip keeps the clip first. The note goes in
 front of the message's text, behind the audio; see
 [Audio goes first](routing.md#audio-goes-first).
