@@ -77,30 +77,31 @@ const MEMORY_CONTROLLER = "memory";
 
 const WHITESPACE_PATTERN = /\s+/;
 
-function pathExists(path) {
-    try {
-        Deno.statSync(path);
-
-        return true;
-    } catch {
-        return false;
-    }
-}
-
-function readEnv(name) {
-    try {
-        return Deno.env.get(name);
-    } catch {
-        return undefined;
-    }
-}
-
 //  What the limiter asks of the machine. Passed in, so tests answer
-//  for a Linux host from any OS.
+//  for a Linux host from any OS. A variable or a path that cannot be
+//  asked about reads as not there; readText and uid throw, and their
+//  callers say why.
 const REAL_HOST = {
-    env: readEnv,
-    exists: pathExists,
+    env: (name) => {
+        try {
+            return Deno.env.get(name);
+        } catch {
+            return undefined;
+        }
+    },
+
+    exists: (path) => {
+        try {
+            Deno.statSync(path);
+
+            return true;
+        } catch {
+            return false;
+        }
+    },
+
     readText: (path) => Deno.readTextFileSync(path),
+
     uid: () => Deno.uid(),
 };
 
