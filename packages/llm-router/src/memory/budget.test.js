@@ -711,6 +711,59 @@ Deno.test("load — with no ceiling nothing is called over", () => {
     assert(decideLoad(budget, target({ pinned: true })).fits);
 });
 
+Deno.test("load — a tiny overrun is given in bytes", () => {
+    const TERMS = "(ceiling 96.0 GiB - margin 8.0 GiB - pinned 31.0 GiB - " +
+        "loaded 25.0 GiB - reserved 32.0 GiB)";
+
+    //  How far over, and what the two figures in the reason must read.
+    //  One decimal of a GiB shows nothing under about 51 MiB.
+    const cases = [
+        [1, "1 byte", "-1 byte"],
+        [5 * 2 ** 20, "5242880 bytes", "-5242880 bytes"],
+    ];
+
+    for (const [bytes, over, free] of cases) {
+        const budget = computeBudget(terms({
+            reservedBytes: gibToBytes(FREE_GIB) + bytes,
+        }));
+
+        const got = decideLoad(budget, target({ pinned: true }));
+
+        //  The decision is the one a whole GiB over gets.
+        assert(!got.fits);
+        assert(!got.neverFits);
+        assertEquals(
+            got.reason,
+            `'voxtral:32k' is pinned, but the budget is over by ${over}, ` +
+                `so its space is not free; ${free} free ${TERMS}`,
+        );
+
+        //  A job refused against the same budget reads the same way.
+        const job = decideReservation(budget, gibToBytes(1));
+
+        assertEquals(job.reason, `1.0 GiB wanted; ${free} free ${TERMS}`);
+    }
+});
+
+Deno.test("load — an overrun that shows in GiB stays in GiB", () => {
+    const tenth = computeBudget(terms({
+        reservedBytes: gibToBytes(FREE_GIB + 0.1),
+    }));
+
+    const got = decideLoad(tenth, target({ pinned: true }));
+
+    assertStringIncludes(got.reason, "over by 0.1 GiB");
+    assertStringIncludes(got.reason, "-0.1 GiB free");
+
+    //  Nothing left over is still "0.0 GiB free", not bytes.
+    const full = computeBudget(terms({
+        reservedBytes: gibToBytes(FREE_GIB),
+    }));
+
+    assertStringIncludes(describeBudget(full), "0.0 GiB free (");
+    assert(!describeBudget(full).includes("-0.0"));
+});
+
 Deno.test("load — a model of unknown size waits", () => {
     const got = decideLoad(
         computeBudget(terms()),
