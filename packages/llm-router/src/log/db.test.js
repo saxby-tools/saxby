@@ -625,6 +625,59 @@ Deno.test({
     },
 });
 
+//  A client route's rows carry a tier and a route of their own
+//  (pipeline/resolve.js), so the funnel counts them apart from bypass
+//  rows and from the tiers, and one WHERE finds everything a route
+//  decided, refusals included.
+Deno.test({
+    name: "log — a client route's rows are a GROUP BY apart",
+    sanitizeResources: false,
+    fn: async () => {
+        const log = await openLog();
+        const route = "client:grammar-check";
+
+        const decisions = [
+            { tier: "client", route, model: "model-a" },
+            { tier: "client", route, model: "model-a" },
+            { tier: "refused", route, model: null },
+            { tier: "bypass", route: "bypass", model: "model-a" },
+            { tier: 2, route: "capability", model: "model-a" },
+        ];
+
+        for (const decision of decisions) {
+            const entry = await entryFor(log, "hello");
+
+            entry.decision = { ...entry.decision, ...decision };
+            log.record(entry);
+        }
+
+        log.flush();
+
+        const funnel = log.db.prepare(
+            "SELECT tier, requests FROM v_routing_funnel ORDER BY tier",
+        ).all();
+
+        assertEquals(funnel, [
+            { tier: "2", requests: 1 },
+            { tier: "bypass", requests: 1 },
+            { tier: "client", requests: 2 },
+            { tier: "refused", requests: 1 },
+        ]);
+
+        const routed = log.db.prepare(
+            "SELECT tier, selected_model AS model, COUNT(*) AS requests " +
+                "FROM decision_log WHERE route = ? GROUP BY tier ORDER BY tier",
+        ).all(route);
+
+        assertEquals(routed, [
+            { tier: "client", model: "model-a", requests: 2 },
+            { tier: "refused", model: "", requests: 1 },
+        ]);
+
+        log.close();
+    },
+});
+
 //  =====================================================================
 //  Audio first
 //  =====================================================================
