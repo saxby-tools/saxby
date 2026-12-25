@@ -224,9 +224,10 @@ function isUnsizedAtRest(entry) {
  * about: pinning it was a choice, and every job is refused until it
  * is fixed, so it is better found now than at the first job. An
  * unmeasured ceiling is only noted, because on a Mac at the macOS
- * default and on every Linux box it is the normal state, and it only
- * matters to someone about to run `saxby reserve`. A backend that did
- * not answer is noted too; it is read again at every request.
+ * default, and on a Linux box with no one card or chip Saxby can
+ * read, it is the normal state, and it only matters to someone about
+ * to run `saxby reserve`. A backend that did not answer is noted too;
+ * it is read again at every request.
  *
  * A model on Ollama's MLX runner with no size_gib gets the same two
  * kinds of line. Pinned or loaded, it is refusing jobs now and is
