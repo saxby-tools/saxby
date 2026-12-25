@@ -1450,6 +1450,123 @@ Deno.test("mlx — a size_gib added by a reload sizes the model", async () => {
 });
 
 //  =====================================================================
+//  A semantic profile that is not the active one
+//  =====================================================================
+//  Only the active profile's model is pinned. Another profile's model
+//  can still be loaded, and an embedder is never in the catalog, so
+//  its profile is the one place its size_gib can live. While the
+//  model is loaded, that size_gib is its floor.
+//
+//  bge-m3 is the active embedder, pinned at 1 GiB. SPARE is the model
+//  of a second profile.
+
+const SPARE = "fixture-spare:latest";
+
+function spareHarness(profile, rows, options = {}) {
+    return harness({
+        config: {
+            catalog: {},
+            semantic: {
+                active: "bge-m3",
+                profiles: {
+                    "bge-m3": { model: "bge-m3", size_gib: 1 },
+                    spare: { model: "fixture-spare", ...profile },
+                    ...options.profiles,
+                },
+            },
+        },
+        loaded: rows,
+        runners: options.runners ?? new Map([[SPARE, "mlx"]]),
+    });
+}
+
+function spareRow(gib, runner) {
+    return { name: SPARE, bytes: gibToBytes(gib), partial: false, runner };
+}
+
+Deno.test("profile — its size_gib sizes its model on MLX", async () => {
+    const { broker } = spareHarness({ size_gib: 2 }, [spareRow(1, "mlx")]);
+    const { budget } = await broker.snapshot();
+
+    //  Not "give it size_gib": the profile already has.
+    assertEquals(budget.unknowns, []);
+    assertEquals(budget.loaded, [{
+        model: SPARE,
+        runner: "mlx",
+        bytes: gibToBytes(2),
+        source: "size_gib",
+    }]);
+    assertEquals(budget.freeBytes, gibToBytes(96 - 8 - 1 - 2));
+});
+
+Deno.test("profile — its size_gib floors any loaded model", async () => {
+    const under = spareHarness({ size_gib: 2 }, [spareRow(1, "llamacpp")]);
+    const over = spareHarness({ size_gib: 2 }, [spareRow(3, "llamacpp")]);
+
+    //  Never less than the backend's number, which is all it was
+    //  counted at before.
+    assertEquals(
+        (await under.broker.snapshot()).budget.loadedBytes,
+        gibToBytes(2),
+    );
+    assertEquals(
+        (await over.broker.snapshot()).budget.loadedBytes,
+        gibToBytes(3),
+    );
+});
+
+Deno.test("profile — with no size_gib an MLX model is unknown", async () => {
+    const { broker } = spareHarness({}, [spareRow(1, "mlx")]);
+    const { budget } = await broker.snapshot();
+
+    assertEquals(budget.freeBytes, null);
+    assertStringIncludes(budget.unknowns[0], `'${SPARE}' is loaded on`);
+});
+
+Deno.test("profile — two profiles of one model keep the larger", async () => {
+    for (const sizes of [[2, 5], [5, 2]]) {
+        const { broker } = spareHarness(
+            { size_gib: sizes[0] },
+            [spareRow(1, "mlx")],
+            {
+                profiles: {
+                    twin: { model: "fixture-spare", size_gib: sizes[1] },
+                },
+            },
+        );
+
+        const { budget } = await broker.snapshot();
+
+        assertEquals(budget.loadedBytes, gibToBytes(5));
+    }
+});
+
+Deno.test("profile — a load not yet listed is not sized by it", async () => {
+    let hold = null;
+
+    const { broker, events } = spareHarness({ size_gib: 2 }, [], {
+        runners: new Map(),
+    });
+
+    //  Before its model loads, a profile that is not active sizes
+    //  nothing: the load is of unknown size, as it always was, and a
+    //  job waits for it to finish.
+    hold = track(broker, SPARE);
+
+    const refused = await reserve(broker, 1, { timeoutMs: 0 });
+
+    assertEquals(refused.admitted, false);
+    assertStringIncludes(
+        events.at(-1).reason,
+        `'${SPARE}' is loading with no known size`,
+    );
+
+    hold.release();
+
+    assert((await reserve(broker, 1)).admitted);
+});
+
+//  =====================================================================
 //  One name listed twice
 //  =====================================================================
 //  A tag may hold a build per runner, and the backend lists each
