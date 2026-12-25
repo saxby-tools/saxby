@@ -231,6 +231,17 @@ function describePinnedTargetGap(target) {
         `it once, whole, while no job holds memory` + describeAlias(target);
 }
 
+//  True when the terms add up to more than the ceiling less the
+//  margin, so free is below zero. A budget that is unknown is not
+//  called over: nothing says it is.
+function isOverBudget(budget) {
+    if (budget.freeBytes === null) {
+        return false;
+    }
+
+    return budget.freeBytes < 0;
+}
+
 //  Why a number cannot be the ceiling, worded to end "a ceiling of N
 //  bytes ...", or null when it can be one.
 //
@@ -461,10 +472,12 @@ export function decideReservation(budget, bytes) {
 
 /**
  * Whether loading a model fits now. A pinned model of known size
- * always fits: its space is already held out of `free`, so loading it
- * changes nothing. A pinned model of no known size never does: no
- * space was held for it, so its load would land in memory nothing
- * set aside, beside a job that is using its own.
+ * fits while the budget is not over: its space is already held out
+ * of `free`, so loading it changes nothing. A pinned model of no
+ * known size never does: no space was held for it, so its load would
+ * land in memory nothing set aside, beside a job that is using its
+ * own. And while the budget is over, a pinned model's space is held
+ * on paper only, so its load waits like any other.
  * @param {ReturnType<typeof computeBudget>} budget
  * @param {{ model: string, pinned: boolean, bytes: number | null,
  *     source: string, runner: string | null, alias?: string,
@@ -482,6 +495,23 @@ export function decideLoad(budget, target) {
     if (target.pinned) {
         if (target.bytes === null) {
             return verdict(false, describePinnedTargetGap(target), true);
+        }
+
+        //  "Its space is already held" is true only while everything
+        //  counted still fits. Free already has this model's bytes
+        //  taken out, so free below zero means that much of what is
+        //  counted is not there: some of this model's space is in use
+        //  by something else. That is the state after a reload pins a
+        //  model under a running job, after a job registers again
+        //  over budget, and after a loaded model grows past the room
+        //  left. Waited on, since a job may end or a model unload.
+        if (isOverBudget(budget)) {
+            return verdict(
+                false,
+                `${name} is pinned, but the budget is over by ` +
+                    `${formatGib(-budget.freeBytes)}, so its space is ` +
+                    `not free; ${describeBudget(budget)}`,
+            );
         }
 
         return verdict(true, `${name} is pinned; its space is already held`);
