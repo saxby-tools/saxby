@@ -212,10 +212,11 @@ export class SystemdRunLimiter {
      * machine has systemd-run, a user manager and the memory
      * controller is wrap()'s question, so that a "no" is said out
      * loud at each run.
+     * @param {string} [os] - Injected by tests.
      * @returns {boolean}
      */
-    static isSupported() {
-        return Deno.build.os === "linux";
+    static isSupported(os = Deno.build.os) {
+        return os === "linux";
     }
 
     /**

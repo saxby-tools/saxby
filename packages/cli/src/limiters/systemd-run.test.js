@@ -161,3 +161,13 @@ Deno.test("systemd-run — the first failed check is the one named", () => {
 
     assertEquals(got.problem, "/usr/bin/systemd-run is not there");
 });
+
+//  =====================================================================
+//  Which OS it is for
+//  =====================================================================
+
+Deno.test("systemd-run — it is for Linux, and for nothing else", () => {
+    assertEquals(SystemdRunLimiter.isSupported("linux"), true);
+    assertEquals(SystemdRunLimiter.isSupported("darwin"), false);
+    assertEquals(SystemdRunLimiter.isSupported("windows"), false);
+});
