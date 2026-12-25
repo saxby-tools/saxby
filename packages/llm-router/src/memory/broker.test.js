@@ -1208,6 +1208,500 @@ Deno.test("track — a gated load joins a forwarded hold", async () => {
 });
 
 //  =====================================================================
+//  How long a hold lives
+//  =====================================================================
+//  A hold stands for a load the backend has not listed yet, so it
+//  lives for as long as a request waits on that load. Through v0.9.10
+//  the sweep dropped any hold ten minutes old. On the reference
+//  machine that dropped 18 in six weeks, each with a request still
+//  waiting for its first byte, and the model's space then read as
+//  free. The sweep now collects a hold only when every request
+//  sharing it is over AND has had its ten minutes: a hold some path
+//  forgot to release.
+
+const TEN_MINUTES_MS = 10 * 60 * 1000;
+const HOUR_MS = 60 * 60 * 1000;
+
+//  A request's end as the HTTP server reports it (Deno.serve's
+//  `completed`): a promise the test settles by hand. Awaiting it
+//  afterwards lets the broker's own reaction run first, since the
+//  broker attached its reaction before the test did.
+function requestEnd() {
+    let finish = null;
+    let fail = null;
+
+    const ended = new Promise((resolve, reject) => {
+        finish = resolve;
+        fail = reject;
+    });
+
+    return {
+        ended,
+        finish: async () => {
+            finish();
+            await ended;
+        },
+        fail: async () => {
+            fail(new Error("the client left"));
+            await ended.catch(() => {});
+        },
+    };
+}
+
+async function sweepAfter(control, ms) {
+    control.advance(ms);
+    await control.broker.sweep();
+}
+
+async function heldFor(broker) {
+    const { budget, holds } = await broker.snapshot();
+
+    return { holds: holds.length, reservedBytes: budget.reservedBytes };
+}
+
+//  The case the log showed: a request waits an hour for its first
+//  byte, and a job asks meanwhile. 32 free - 10 held = 22, so a job
+//  of 25 must not fit. With the hold dropped at ten minutes it did.
+Deno.test("hold — a job is kept out of a load an hour late", async () => {
+    const control = harness();
+
+    track(control.broker, "voxtral:32k");
+
+    await sweepAfter(control, HOUR_MS);
+
+    const got = await reserve(control.broker, 25, { timeoutMs: 0 });
+
+    assertEquals(got.admitted, false);
+    assertStringIncludes(got.reason, "reserved 10.0 GiB");
+    assertEquals(kinds(control.events), ["job:refuse"]);
+});
+
+Deno.test("hold — a watched request still waiting keeps it", async () => {
+    const control = harness();
+    const end = requestEnd();
+
+    track(control.broker, "voxtral:32k").watch(end.ended);
+
+    await sweepAfter(control, HOUR_MS);
+
+    assertEquals(await heldFor(control.broker), {
+        holds: 1,
+        reservedBytes: gibToBytes(10),
+    });
+    assertEquals(control.events, []);
+});
+
+Deno.test("hold — a gated load keeps its hold as long", async () => {
+    const control = harness();
+
+    await reserve(control.broker, 1);
+
+    const got = await gate(control.broker, "voxtral:32k");
+
+    assert(got.admitted);
+
+    await sweepAfter(control, HOUR_MS);
+
+    assertEquals(await heldFor(control.broker), {
+        holds: 1,
+        reservedBytes: gibToBytes(11),
+    });
+});
+
+//  A hold's age is its first request's. One of the 18 was dropped 3
+//  seconds after a request joined it, and two were dropped after the
+//  request that opened them had its answer.
+Deno.test("hold — a late sharer is not dropped for its age", async () => {
+    const control = harness();
+    const first = track(control.broker, "voxtral:32k", "req_1");
+
+    control.advance(TEN_MINUTES_MS - 3000);
+    track(control.broker, "voxtral:32k", "req_2");
+
+    //  The first request's first byte.
+    first.release();
+
+    await sweepAfter(control, 5000);
+
+    assertEquals(await heldFor(control.broker), {
+        holds: 1,
+        reservedBytes: gibToBytes(10),
+    });
+    assertEquals(control.events, []);
+});
+
+//  While a request waits, the backend may list its model and then
+//  drop it again. Listed, the model counts as loaded and not again as
+//  held. Not listed, the hold is all that counts it.
+Deno.test("hold — listed or not, a waiting load counts once", async () => {
+    const control = harness();
+
+    track(control.broker, "voxtral:32k");
+
+    await sweepAfter(control, HOUR_MS);
+
+    control.setLoaded([QWEN, VOXTRAL]);
+
+    const listed = await control.broker.snapshot();
+
+    assertEquals(listed.budget.loadedBytes, gibToBytes(35));
+    assertEquals(listed.budget.reservedBytes, 0);
+    assertEquals(listed.budget.freeBytes, gibToBytes(22));
+
+    control.setLoaded([QWEN]);
+
+    const dropped = await control.broker.snapshot();
+
+    assertEquals(dropped.budget.loadedBytes, gibToBytes(25));
+    assertEquals(dropped.budget.reservedBytes, gibToBytes(10));
+    assertEquals(dropped.budget.freeBytes, gibToBytes(22));
+});
+
+//  The first byte ends the hold, as it always did. A response that
+//  then streams for an hour holds nothing, and the sweep finds
+//  nothing to collect.
+Deno.test("hold — after its first byte a stream holds nothing", async () => {
+    const control = harness();
+    const end = requestEnd();
+    const hold = track(control.broker, "voxtral:32k");
+
+    hold.watch(end.ended);
+    hold.release();
+
+    await sweepAfter(control, HOUR_MS);
+    await end.finish();
+    await sweepAfter(control, HOUR_MS);
+
+    assertEquals(await heldFor(control.broker), { holds: 0, reservedBytes: 0 });
+    assertEquals(control.events, []);
+});
+
+//  A hold can outlive what was known when it was opened. Had the
+//  later request opened a hold of its own, as it did when holds were
+//  dropped at ten minutes, that hold would have had the later size.
+//  So a shared hold counts at the largest size of its requests.
+Deno.test("hold — a later request raises it to its own size", async () => {
+    const control = harness();
+
+    //  5 GiB by size_gib, and never seen loaded.
+    track(control.broker, "other:7b", "req_1");
+
+    assertEquals((await heldFor(control.broker)).reservedBytes, gibToBytes(5));
+
+    //  Seen loaded whole at 7 GiB, then unloaded again.
+    control.setLoaded([QWEN, { name: "other:7b", bytes: gibToBytes(7) }]);
+    await control.broker.snapshot();
+    control.setLoaded([QWEN]);
+
+    track(control.broker, "other:7b", "req_2");
+
+    assertEquals(await heldFor(control.broker), {
+        holds: 1,
+        reservedBytes: gibToBytes(7),
+    });
+});
+
+Deno.test("hold — a later request of no known size hides it", async () => {
+    const { broker } = harness();
+
+    track(broker, "voxtral:32k", "req_1");
+
+    //  A saved config takes the model's size_gib away.
+    const next = testConfig();
+
+    next.catalog["voxtral:32k"] = { pinned: false };
+    next.upstream_url = "http://ollama.test";
+
+    broker.reconfigure(next);
+    track(broker, "voxtral:32k", "req_2");
+
+    const { budget } = await broker.snapshot();
+
+    assertEquals(budget.freeBytes, null);
+    assertStringIncludes(
+        budget.unknowns.join("; "),
+        "'voxtral:32k' is loading with no known size",
+    );
+});
+
+//  While a job holds memory, a request for a model that is loading
+//  joins its hold without the budget being asked, for the hold's first
+//  ten minutes. A hold that old used to be gone, and the request was
+//  judged as a load of its own. It still is, so a hold that now lives
+//  longer lets nothing through that was refused before. The model's
+//  own hold is left out of that one sum: it is the same load.
+//
+//  32 free - 10 held - 20 reserved = 2 here, and voxtral is 10 GiB.
+async function longHeld(control) {
+    track(control.broker, "voxtral:32k", "req_first");
+
+    await reserve(control.broker, 20);
+    await sweepAfter(control, TEN_MINUTES_MS);
+}
+
+Deno.test("hold — past ten minutes a sharer must fit, once", async () => {
+    const control = harness();
+
+    await longHeld(control);
+
+    const got = await gate(control.broker, "voxtral:32k");
+
+    assert(got.admitted);
+
+    //  Judged with 12 free, the 2 and its own 10, and counted once.
+    const admit = control.events.at(-1);
+
+    assertEquals(admit.event, "admit");
+    assertEquals(admit.budget.freeBytes, gibToBytes(12));
+    assertEquals(admit.budget.reservedBytes, gibToBytes(20));
+    assertStringIncludes(admit.reason, "needs 10.0 GiB and fits");
+    assertStringIncludes(
+        admit.reason,
+        "sharing the hold of request req_first, which that sum leaves out",
+    );
+
+    const { budget, holds } = await control.broker.snapshot();
+
+    assertEquals(holds.length, 1);
+    assertEquals(holds[0].holders.length, 2);
+    assertEquals(budget.reservedBytes, gibToBytes(30));
+});
+
+Deno.test("hold — past ten minutes a sharer that can't fit waits", async () => {
+    const control = harness();
+
+    await longHeld(control);
+
+    //  A client that skips Saxby loads 7 GiB: the budget is 5 over.
+    control.setLoaded([QWEN, { name: "other:7b", bytes: gibToBytes(7) }]);
+
+    const got = await gate(control.broker, "voxtral:32k");
+
+    assertEquals(got.admitted, false);
+    assertStringIncludes(got.reason, "waited 10 s");
+    assertStringIncludes(got.reason, "'voxtral:32k' needs 10.0 GiB");
+    assertStringIncludes(got.reason, "5.0 GiB free");
+
+    //  The first request still waits, and its load still counts.
+    assertEquals(await heldFor(control.broker), {
+        holds: 1,
+        reservedBytes: gibToBytes(30),
+    });
+});
+
+Deno.test("hold — under ten minutes a sharer is not asked", async () => {
+    const control = harness();
+
+    track(control.broker, "voxtral:32k", "req_first");
+
+    await reserve(control.broker, 20);
+    await sweepAfter(control, TEN_MINUTES_MS - 1000);
+
+    control.setLoaded([QWEN, { name: "other:7b", bytes: gibToBytes(7) }]);
+
+    const got = await gate(control.broker, "voxtral:32k");
+
+    assert(got.admitted);
+    assertStringIncludes(control.events.at(-1).reason, "sharing its hold");
+});
+
+//  A saved config can pin a model while it loads. Its hold stops
+//  counting, since a pinned model's space is held anyway, but a
+//  request for it still joins the hold, as one did before the hold's
+//  tenth minute. Unpinned again, the hold counts for every request
+//  still waiting on it.
+Deno.test("hold — a model pinned while loading keeps sharers", async () => {
+    const control = harness();
+
+    await longHeld(control);
+
+    const next = testConfig();
+
+    next.catalog["voxtral:32k"] = { pinned: true, size_gib: 10 };
+    next.upstream_url = "http://ollama.test";
+
+    control.broker.reconfigure(next);
+
+    const got = await gate(control.broker, "voxtral:32k");
+
+    assert(got.admitted);
+    assert(got.hold !== null);
+
+    const { holds } = await control.broker.snapshot();
+
+    assertEquals(holds.length, 1);
+    assertEquals(holds[0].holders.length, 2);
+});
+
+//  The leak guard. A request that is over and never released its hold
+//  can only be a path that forgot to. The row names that request.
+Deno.test("hold — one left behind is collected once gone", async () => {
+    const control = harness();
+    const end = requestEnd();
+
+    track(control.broker, "voxtral:32k", "req_lost").watch(end.ended);
+
+    await end.finish();
+    await sweepAfter(control, TEN_MINUTES_MS);
+
+    assertEquals(await heldFor(control.broker), { holds: 0, reservedBytes: 0 });
+    assertEquals(kinds(control.events), ["load:reap"]);
+    assertEquals(control.events[0].requestId, "req_lost");
+    assertEquals(control.events[0].model, "voxtral:32k");
+    assertEquals(control.events[0].bytes, gibToBytes(10));
+    assertEquals(
+        control.events[0].reason,
+        "every request sharing the load hold (1) ended without " +
+            "releasing it; collected after 600 s",
+    );
+});
+
+//  Never sooner than releases through v0.9.10 dropped it, so no hold
+//  ends earlier than it did before.
+Deno.test("hold — one left behind is kept ten minutes", async () => {
+    const control = harness();
+    const end = requestEnd();
+
+    track(control.broker, "voxtral:32k").watch(end.ended);
+
+    await end.finish();
+    await sweepAfter(control, TEN_MINUTES_MS - 1000);
+
+    assertEquals((await heldFor(control.broker)).holds, 1);
+
+    await sweepAfter(control, 1000);
+
+    assertEquals((await heldFor(control.broker)).holds, 0);
+});
+
+//  The ten minutes are each request's own. A hold is as old as its
+//  first request, so by the hold's age a request that joined late
+//  and was left behind would be collected at once.
+Deno.test("hold — a late sharer left behind has its own time", async () => {
+    const control = harness();
+    const end = requestEnd();
+    const first = track(control.broker, "voxtral:32k", "req_1");
+
+    control.advance(TEN_MINUTES_MS - 1000);
+    track(control.broker, "voxtral:32k", "req_lost").watch(end.ended);
+    first.release();
+
+    await end.finish();
+    await sweepAfter(control, 2000);
+
+    assertEquals((await heldFor(control.broker)).holds, 1);
+
+    await sweepAfter(control, TEN_MINUTES_MS - 2000);
+
+    assertEquals((await heldFor(control.broker)).holds, 0);
+    assertEquals(control.events[0].requestId, "req_lost");
+});
+
+//  Deno settles the promise either way. A request that failed is as
+//  over as one that was answered.
+Deno.test("hold — a request that ended badly is gone too", async () => {
+    const control = harness();
+    const end = requestEnd();
+
+    track(control.broker, "voxtral:32k").watch(end.ended);
+
+    await end.fail();
+    await sweepAfter(control, TEN_MINUTES_MS);
+
+    assertEquals((await heldFor(control.broker)).holds, 0);
+    assertEquals(kinds(control.events), ["load:reap"]);
+});
+
+Deno.test("hold — one sharer still waiting keeps it for all", async () => {
+    const control = harness();
+    const lost = requestEnd();
+    const waiting = requestEnd();
+
+    track(control.broker, "voxtral:32k", "req_lost").watch(lost.ended);
+    track(control.broker, "voxtral:32k", "req_waiting").watch(waiting.ended);
+
+    await lost.finish();
+    await sweepAfter(control, HOUR_MS);
+
+    assertEquals((await heldFor(control.broker)).holds, 1);
+    assertEquals(control.events, []);
+
+    await waiting.finish();
+    await control.broker.sweep();
+
+    assertEquals((await heldFor(control.broker)).holds, 0);
+    assertEquals(control.events[0].requestId, "req_lost");
+    assertStringIncludes(control.events[0].reason, "load hold (2) ended");
+});
+
+//  The row names a request that left the hold behind, not the one
+//  that opened it: that one may have let go long before.
+Deno.test("hold — the row names who left it, not who opened", async () => {
+    const control = harness();
+    const end = requestEnd();
+    const opener = track(control.broker, "voxtral:32k", "req_opener");
+
+    track(control.broker, "voxtral:32k", "req_lost").watch(end.ended);
+    opener.release();
+
+    await end.finish();
+    await sweepAfter(control, TEN_MINUTES_MS);
+
+    assertEquals(control.events[0].requestId, "req_lost");
+    assertStringIncludes(control.events[0].reason, "load hold (1) ended");
+});
+
+//  A handle lets go of its own share and no other. Through v0.9.10 a
+//  second release took the next request's share with it.
+Deno.test("hold — a second release takes no other share", async () => {
+    const { broker } = harness();
+    const first = track(broker, "voxtral:32k", "req_1");
+
+    track(broker, "voxtral:32k", "req_2");
+
+    first.release();
+    first.release();
+
+    assertEquals(await heldFor(broker), {
+        holds: 1,
+        reservedBytes: gibToBytes(10),
+    });
+});
+
+Deno.test("hold — a late release leaves the next hold alone", async () => {
+    const control = harness();
+    const end = requestEnd();
+    const lost = track(control.broker, "voxtral:32k", "req_lost");
+
+    lost.watch(end.ended);
+
+    await end.finish();
+    await sweepAfter(control, TEN_MINUTES_MS);
+
+    track(control.broker, "voxtral:32k", "req_next");
+    lost.release();
+
+    assertEquals(await heldFor(control.broker), {
+        holds: 1,
+        reservedBytes: gibToBytes(10),
+    });
+});
+
+//  saxbyd stopping leaves nothing behind. The ledger is memory, the
+//  sweep's timer is the only thing the broker starts, and a request
+//  that never ends is only a promise nobody settles. Deno's test
+//  runner fails this test if a timer is still running at its end.
+Deno.test("hold — stopping with a request waiting leaks nothing", () => {
+    const { broker } = harness();
+
+    broker.start();
+
+    track(broker, "voxtral:32k").watch(new Promise(() => {}));
+
+    broker.stop();
+});
+
+//  =====================================================================
 //  The size_gib floor
 //  =====================================================================
 //  A loaded model is counted at the larger of what the backend reports
