@@ -45,12 +45,14 @@ comments; it does not forgive broken structure.
 - unknown field 'listen_prot' — check the spelling
 ```
 
-Every problem with the file's shape is listed at once, each with its
-path. Unknown fields are errors on purpose, so a typo cannot be
-silently ignored. A model named anywhere — `global_default_model`, a
-persona's `default_model`, a client route — must exist in the
-catalog, and `semantic.active` must name one of `semantic.profiles`.
-See [Configuration](configuration.md).
+Wrong values are all listed at once, each with its path. Unknown
+fields are listed one for each object that has any: two misspelled
+fields in the same entry show one line, and fixing it shows the
+next. They are errors on purpose, so a typo cannot be silently
+ignored. A model named anywhere — `global_default_model`, a persona's
+`default_model`, a client route — must exist in the catalog, and
+`semantic.active` must name one of `semantic.profiles`. See
+[Configuration](configuration.md).
 
 Two checks run only on a file whose shape is right: first the keys
 the validator would leave out with nothing said, all listed together,
