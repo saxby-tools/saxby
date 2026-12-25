@@ -25,7 +25,12 @@
 //  asks. The answer says who that was, so a route that did not apply
 //  can be told from a signature that did not match. To ask as another
 //  client, send its signature in an `X-Title` header.
+//
+//  A body Saxby cannot read gets a 400 that names the field that is
+//  wrong (pipeline/body-check.js). Through v0.9.10 a null entry in
+//  `messages`, or a `model` that was not a string, was a 500 here.
 
+import { checkChatBody } from "../../../pipeline/body-check.js";
 import { extractIntent } from "../../../pipeline/extract.js";
 import { resolvePipeline } from "../../../pipeline/resolve.js";
 import { classifyModel } from "../../../pipeline/model-name.js";
@@ -94,6 +99,12 @@ export function registerExplainRoutes(app) {
                 { error: { message: "Body must be valid JSON." } },
                 400,
             );
+        }
+
+        const problem = checkChatBody(body);
+
+        if (problem) {
+            return c.json({ error: { message: problem.message } }, 400);
         }
 
         if (!Array.isArray(body.messages)) {
