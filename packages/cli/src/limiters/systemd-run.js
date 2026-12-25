@@ -1,24 +1,44 @@
 //  =====================================================================
-//  systemd-run RAM cap (Linux)
+//  systemd-run RAM cap (Linux, shared-memory chips only)
 //  =====================================================================
-//  WHAT THIS CAPS, AND WHAT IT DOES NOT. MemoryMax is a cgroup limit
-//  on the job's SYSTEM RAM. It does not cap memory on a GPU card: a
-//  card's memory is not charged to the job's cgroup, so a job on an
-//  NVIDIA or AMD card can still grow past its reservation there.
-//  Whether a shared-memory chip's GPU memory is charged to the cgroup
-//  depends on the kernel and the driver, and nothing here counts on
-//  it. On a machine with a card, then, the reservation is kept by the
-//  ledger alone, and this cap only keeps the job's own RAM in bounds.
+//  WHAT THIS CAPS, AND WHERE. MemoryMax is a cgroup limit on the job's
+//  SYSTEM RAM, set to the reservation's size. That size is a number
+//  chosen for GPU memory, so the cap is the right size only where GPU
+//  memory IS system RAM: a shared-memory chip, such as Strix Halo.
 //
-//  The cap's size is the reservation's, a number chosen for GPU
-//  memory. A job that needs more system RAM than it reserved on the
-//  GPU reaches the cap, whatever it holds on the card. What happens
-//  there depends on swap. With swap on, the kernel first pushes the
-//  job's memory out to swap: the job slows down and keeps growing
-//  there. Only when nothing more can be pushed out, or with no swap
-//  at all, does the out-of-memory killer stop it. A hard stop at the
-//  cap would need MemorySwapMax=0 beside it, which this limiter does
-//  not set.
+//  ON A MACHINE WITH A GPU CARD NO CAP IS SET. A card's memory is its
+//  own and is not charged to the job's cgroup, so MemoryMax caps
+//  nothing on the card. What it would do there is hold the job's
+//  system RAM to a number that was never about system RAM. A PyTorch
+//  job that reserves 3 GiB on a 4 GiB card can hold more than 3 GiB of
+//  RAM while doing nothing wrong, and the cap would push it into swap
+//  or stop it. No cap, said plainly, beats a cap that is wrong
+//  (limiters/mps.js). So on a card the reservation is kept by the
+//  ledger alone, nothing caps what the job holds on the card, and
+//  `saxby reserve` says so in one line. The job is still handed its
+//  size in SAXBY_RESERVED_BYTES (reserve/run.js), for a job that can
+//  cap itself. Decided Dec. 25, 2026; through the first draft of this
+//  limiter the cap was set on every machine.
+//
+//  The machine is known by the ceiling's source, which is all `saxby
+//  reserve` is told about it. The cap is set only when the ceiling
+//  was read from a chip's GTT (isSharedMemoryCeiling in @saxby/core),
+//  as the PyTorch cap is set only when the ceiling was read from
+//  iogpu.wired_limit_mb. A chip whose GTT could not be used, so that
+//  its ceiling came from memory.ceiling_gib alone, gets no cap
+//  either: nothing was read from it.
+//
+//  Even on a chip, whether GPU memory is charged to the job's cgroup
+//  depends on the kernel and the driver, and nothing here counts on
+//  it. The cap is known to hold the job's own RAM; the ledger is what
+//  keeps the reservation.
+//
+//  What happens at the cap depends on swap. With swap on, the kernel
+//  first pushes the job's memory out to swap: the job slows down and
+//  keeps growing there. Only when nothing more can be pushed out, or
+//  with no swap at all, does the out-of-memory killer stop it. A hard
+//  stop at the cap would need MemorySwapMax=0 beside it, which this
+//  limiter does not set.
 //
 //  NOT YET RUN. Built from systemd's documentation and source and
 //  checked against fixtures only: the checks, the arguments and the
@@ -61,6 +81,11 @@
 //  reason is said out loud: no cap, said plainly, beats a cap that is
 //  wrong (limiters/mps.js).
 //
+//    the machine is a chip     the ceiling was read from a
+//                              shared-memory chip, as above. Asked
+//                              first: on a card nothing below matters,
+//                              and "systemd-run is not there" would
+//                              send someone to install it for nothing.
 //    systemd-run is there      at /usr/bin/systemd-run.
 //    a user manager answers    XDG_RUNTIME_DIR is set and holds the
 //                              manager's socket. Without one,
@@ -73,6 +98,8 @@
 //                              enforces nothing: a cap in name only.
 //                              The file exists only on the unified
 //                              (v2) cgroup hierarchy.
+
+import { isSharedMemoryCeiling } from "@saxby/core";
 
 const SYSTEMD_RUN_PATH = "/usr/bin/systemd-run";
 
@@ -87,6 +114,12 @@ const CONTROLLERS_FILE = "cgroup.controllers";
 const MEMORY_CONTROLLER = "memory";
 
 const WHITESPACE_PATTERN = /\s+/;
+
+//  The end of every "not set" line that is about the machine, not
+//  about systemd: where the cap is for, and what that leaves uncapped.
+const CHIPS_ONLY = "the RAM cap is set only when the ceiling was read " +
+    "from a shared-memory chip, where GPU memory is system RAM; " +
+    "nothing caps what the job holds on a GPU card";
 
 //  What the limiter asks of the machine. Passed in, so tests answer
 //  for a Linux host from any OS. A variable or a path that cannot be
@@ -120,6 +153,28 @@ const REAL_HOST = {
 function controllersPath(uid) {
     return `${CGROUP_ROOT}/user.slice/user-${uid}.slice/` +
         `user@${uid}.service/${CONTROLLERS_FILE}`;
+}
+
+function describeCeiling(plan) {
+    if (!plan.ceilingSource) {
+        return "nothing says where the ceiling came from";
+    }
+
+    if (!plan.ceilingBytes) {
+        return `the ceiling is unknown (${plan.ceilingSource})`;
+    }
+
+    return `the ceiling came from ${plan.ceilingSource}`;
+}
+
+//  Why this machine gets no RAM cap, or null when it is a
+//  shared-memory chip. See ON A MACHINE WITH A GPU CARD above.
+function findMachineProblem(plan) {
+    if (isSharedMemoryCeiling(plan.ceilingSource)) {
+        return null;
+    }
+
+    return `${describeCeiling(plan)}, and ${CHIPS_ONLY}`;
 }
 
 function findSizeProblem(plan) {
@@ -190,6 +245,12 @@ function findControllerProblem(host) {
 
 //  The first check that fails, in the order a person would fix them.
 function findProblem(plan, host) {
+    const machineProblem = findMachineProblem(plan);
+
+    if (machineProblem !== null) {
+        return machineProblem;
+    }
+
     const sizeProblem = findSizeProblem(plan);
 
     if (sizeProblem !== null) {
@@ -207,9 +268,10 @@ function findProblem(plan, host) {
 
 /**
  * Caps a job's system RAM at its reservation by starting it inside a
- * `systemd-run --user --scope` with MemoryMax. It does not cap memory
- * on a GPU card. Static only, so MEMORY_LIMITERS holds the class
- * itself and nothing is constructed.
+ * `systemd-run --user --scope` with MemoryMax, on a shared-memory
+ * chip only. On a machine with a GPU card it sets no cap and says so.
+ * Static only, so MEMORY_LIMITERS holds the class itself and nothing
+ * is constructed.
  */
 export class SystemdRunLimiter {
     /** The short name code picks this limiter by. */
@@ -232,8 +294,9 @@ export class SystemdRunLimiter {
 
     /**
      * The program and arguments to put in front of the job's command,
-     * or why the cap cannot be set on this machine.
-     * @param {{ reservedBytes: number }} plan
+     * or why the cap is not set on this machine.
+     * @param {{ reservedBytes: number, ceilingBytes: number | null,
+     *     ceilingSource: string | null }} plan
      * @param {typeof REAL_HOST} [host] - Injected by tests.
      * @returns {{ prefix: string[], summary: string } |
      *     { problem: string }}
@@ -255,8 +318,8 @@ export class SystemdRunLimiter {
                 `--property=${limit}`,
                 "--",
             ],
-            summary: `${limit} on the job's system RAM; memory on a GPU ` +
-                `card is not capped`,
+            summary: `${limit} on the job's system RAM, which on a ` +
+                `shared-memory chip is where GPU memory comes from`,
         };
     }
 }

@@ -91,6 +91,26 @@ const SYSTEMD_RUN_ON_FAKE_HOST = {
     wrap: (limitPlan) => SystemdRunLimiter.wrap(limitPlan, SYSTEMD_HOST),
 };
 
+//  What saxbyd answers on a Linux machine, by where its ceiling came
+//  from. The systemd-run limiter caps on the first and not the second.
+const ADMITTED_ON_A_CHIP = {
+    status: 201,
+    body: {
+        ...ADMITTED.body,
+        ceiling_bytes: 120 * GIB,
+        ceiling_source: "amdgpu card0 mem_info_gtt_total (shared memory)",
+    },
+};
+
+const ADMITTED_ON_A_CARD = {
+    status: 201,
+    body: {
+        ...ADMITTED.body,
+        ceiling_bytes: 4 * GIB,
+        ceiling_source: "nvidia-smi memory.total",
+    },
+};
+
 function harness(options = {}) {
     const calls = { create: [], heartbeat: [], release: [], spawn: [] };
     const lines = [];
@@ -123,7 +143,7 @@ function harness(options = {}) {
 
     const deps = {
         client,
-        probe: {
+        probe: options.probe ?? {
             read: () =>
                 Promise.resolve({
                     ceilingBytes: 96 * GIB,
@@ -548,9 +568,13 @@ Deno.test("reserve — a wrapper that can't start is named", async () => {
 });
 
 Deno.test("reserve — the systemd-run limiter's whole command", async () => {
-    //  The real limiter on a made-up Linux host: what systemd-run would
-    //  be started with. Nothing is started.
-    const control = harness({ limiters: [SYSTEMD_RUN_ON_FAKE_HOST] });
+    //  The real limiter on a made-up Linux host with a shared-memory
+    //  chip: what systemd-run would be started with. Nothing is
+    //  started.
+    const control = harness({
+        limiters: [SYSTEMD_RUN_ON_FAKE_HOST],
+        onCreate: () => Promise.resolve(ADMITTED_ON_A_CHIP),
+    });
 
     const job = plan({
         command: "/opt/my tools/job",
@@ -574,8 +598,92 @@ Deno.test("reserve — the systemd-run limiter's whole command", async () => {
         env: { SAXBY_RESERVED_BYTES: String(GIB) },
     });
     assertStringIncludes(control.output(), "systemd-run RAM cap:");
-    assertStringIncludes(control.output(), "GPU card is not capped");
+    assertStringIncludes(control.output(), `MemoryMax=${GIB}`);
 
     control.exit(0);
     await running;
+});
+
+Deno.test("reserve — on a GPU card the job runs with no RAM cap", async () => {
+    //  The same limiter and host, with the ceiling read from an NVIDIA
+    //  card. systemd-run is there and would work; it is not used.
+    const control = harness({
+        limiters: [SYSTEMD_RUN_ON_FAKE_HOST],
+        onCreate: () => Promise.resolve(ADMITTED_ON_A_CARD),
+    });
+
+    const running = runReserved(plan(), control.deps);
+
+    await settle();
+
+    //  The job itself is what starts, under its reservation, and it is
+    //  still handed its size.
+    assertEquals(control.calls.create.length, 1);
+    assertEquals(control.calls.spawn[0], {
+        command: "sleep",
+        args: ["5"],
+        env: { SAXBY_RESERVED_BYTES: String(GIB) },
+    });
+
+    //  One line says no cap was set, and why.
+    const said = control.lines.filter((line) => line.includes("RAM cap"));
+
+    assertEquals(said, [
+        "⚠️  saxby reserve: systemd-run RAM cap not set: the ceiling " +
+        "came from nvidia-smi memory.total, and the RAM cap is set only " +
+        "when the ceiling was read from a shared-memory chip, where GPU " +
+        "memory is system RAM; nothing caps what the job holds on a GPU " +
+        "card.",
+    ]);
+
+    control.exit(0);
+
+    assertEquals(await running, 0);
+    assertEquals(control.calls.release, [RESERVATION.id]);
+});
+
+Deno.test("reserve — --no-broker caps on a chip it reads itself", async () => {
+    //  With no saxbyd to say where the ceiling came from, the wrapper
+    //  reads the probe, and the same rule applies to that reading.
+    const control = harness({
+        limiters: [SYSTEMD_RUN_ON_FAKE_HOST],
+        probe: {
+            read: () =>
+                Promise.resolve({
+                    ceilingBytes: 120 * GIB,
+                    ceilingSource:
+                        "amdgpu card0 mem_info_gtt_total (shared memory)",
+                }),
+        },
+    });
+
+    const running = runReserved(plan({ useBroker: false }), control.deps);
+
+    await settle();
+    control.exit(0);
+
+    assertEquals(await running, 0);
+    assertEquals(control.calls.spawn[0].command, "/usr/bin/systemd-run");
+});
+
+Deno.test("reserve — --no-broker sets no RAM cap on a card", async () => {
+    const control = harness({
+        limiters: [SYSTEMD_RUN_ON_FAKE_HOST],
+        probe: {
+            read: () =>
+                Promise.resolve({
+                    ceilingBytes: 4 * GIB,
+                    ceilingSource: "nvidia-smi memory.total",
+                }),
+        },
+    });
+
+    const running = runReserved(plan({ useBroker: false }), control.deps);
+
+    await settle();
+    control.exit(0);
+
+    assertEquals(await running, 0);
+    assertEquals(control.calls.spawn[0].command, "sleep");
+    assertStringIncludes(control.output(), "systemd-run RAM cap not set");
 });
