@@ -1,9 +1,10 @@
-import { assertEquals, assertNotEquals } from "@std/assert";
+import { assertEquals, assertMatch, assertNotEquals } from "@std/assert";
 import { join } from "@std/path";
 import { DatabaseSync } from "node:sqlite";
 import { openDecisionLog } from "./db.js";
 import { MIGRATIONS } from "./schema.js";
 import { resolvePipeline } from "../pipeline/resolve.js";
+import packageConfig from "../../deno.json" with { type: "json" };
 
 //  An in-memory database needs no file permission and leaves nothing
 //  behind. The writer adds signal listeners for a clean shutdown, so
@@ -423,6 +424,43 @@ Deno.test({
 });
 
 //  =====================================================================
+//  The client mix
+//  =====================================================================
+//  bypass and raw rows are traffic, so v_client_mix counts them. They
+//  are never estimated, so est_tokens is 0 there, and the average
+//  estimate must not take those zeros for small prompts.
+
+const SELECT_MIX = "SELECT client_id, requests, avg_est_tokens " +
+    "FROM v_client_mix ORDER BY client_id";
+
+Deno.test({
+    name: "log — the client mix averages only the rows that were estimated",
+    sanitizeResources: false,
+    fn: async () => {
+        const log = await openLog();
+
+        //  Two routed requests, and two that named their model.
+        await recordSized(log, { client: "agent", est: 100 });
+        await recordSized(log, { client: "agent", est: 300 });
+        await recordSized(log, { client: "agent", tier: "bypass", est: 0 });
+        await recordSized(log, { client: "agent", tier: "raw", est: 0 });
+
+        //  A client that only ever names its model.
+        await recordSized(log, { client: "direct", tier: "raw", est: 0 });
+        log.flush();
+
+        assertEquals(log.db.prepare(SELECT_MIX).all(), [
+            { client_id: "agent", requests: 4, avg_est_tokens: 200 },
+
+            //  Nothing was estimated, which is not an estimate of 0.
+            { client_id: "direct", requests: 1, avg_est_tokens: null },
+        ]);
+
+        log.close();
+    },
+});
+
+//  =====================================================================
 //  Privacy
 //  =====================================================================
 
@@ -577,7 +615,7 @@ Deno.test({
         const log = await openDecisionLog(path, { log_prompts: false });
 
         assertEquals(log.migration.from, 4);
-        assertEquals(log.migration.to, 9);
+        assertEquals(log.migration.to, 10);
 
         const old = log.db.prepare(
             "SELECT prompt_hash, prompt_hash_scheme FROM decision_log",
@@ -1024,5 +1062,454 @@ Deno.test({
         assertEquals(log.findFirstSeen("back").size, 2);
 
         log.close();
+    },
+});
+
+//  =====================================================================
+//  Which release wrote a row
+//  =====================================================================
+//  The writer stamps its own build's version on every row, read from
+//  the package's deno.json: the file `saxbyd --version` and the status
+//  route read. No route hands it over, so no route can leave it out.
+
+const VERSION_SHAPE = /^\d+\.\d+\.\d+/;
+
+const SELECT_VERSION = "SELECT saxby_version AS v FROM decision_log " +
+    "ORDER BY id";
+
+Deno.test({
+    name: "log — a row names the version of the build that wrote it",
+    sanitizeResources: false,
+    fn: async () => {
+        const log = await openLog();
+
+        log.record(await entryFor(log, "hello"));
+        log.flush();
+
+        assertMatch(packageConfig.version, VERSION_SHAPE);
+        assertEquals(log.db.prepare(SELECT_VERSION).all(), [
+            { v: packageConfig.version },
+        ]);
+
+        log.close();
+    },
+});
+
+Deno.test({
+    name: "log — a row from before the column names no version",
+    sanitizeResources: false,
+    fn: async () => {
+        const dir = await Deno.makeTempDir();
+        const path = join(dir, "decision-log.db");
+
+        writeV4Log(path);
+
+        const log = await openDecisionLog(path, { log_prompts: false });
+
+        log.record(await entryFor(log, "hello"));
+        log.flush();
+
+        assertEquals(log.db.prepare(SELECT_VERSION).all(), [
+            { v: null },
+            { v: packageConfig.version },
+        ]);
+
+        log.close();
+        await Deno.remove(dir, { recursive: true });
+    },
+});
+
+Deno.test({
+    name: "log — a memory event names the version too",
+    sanitizeResources: false,
+    fn: async () => {
+        const log = await openLog();
+
+        log.memory({
+            at: "2026-10-27T23:00:00.000Z",
+            subject: "job",
+            event: "admit",
+            reason: "1.0 GiB fits",
+            reservationId: "res-1",
+            label: "sleep",
+            pid: 4242,
+            bytes: GIB,
+            waitMs: 0,
+            budget: BUDGET,
+        });
+
+        log.flush();
+
+        const row = log.db.prepare(
+            "SELECT saxby_version AS v FROM memory_events",
+        ).get();
+
+        assertEquals(row.v, packageConfig.version);
+
+        log.close();
+    },
+});
+
+//  =====================================================================
+//  A row that cannot be stored
+//  =====================================================================
+//  A batch is one transaction, so one write SQLite refuses undoes all
+//  of it. The writer then stores the batch row by row, and the refused
+//  row is the only one lost. What it prints about that row names the
+//  request and the reason, and nothing the caller wrote.
+
+const SECRET = "PRIVATE WORDS";
+
+//  What log/client.js once made of `User-Agent: constructor/1.0`: the
+//  name lookup found Object's own constructor and used that function
+//  as the client's id.
+const FUNCTION_CLIENT = {
+    id: Object,
+    signature: "constructor",
+    userAgent: `constructor/1.0 ${SECRET}`,
+};
+
+const SELECT_CLIENTS = "SELECT client_id AS c, outcome AS o " +
+    "FROM decision_log ORDER BY id";
+
+function errorsPrintedBy(fn) {
+    const original = console.error;
+    const lines = [];
+
+    console.error = (line) => lines.push(String(line));
+
+    try {
+        fn();
+    } finally {
+        console.error = original;
+    }
+
+    return lines;
+}
+
+//  An entry from one named client, with a request id of its own.
+async function entryFrom(log, clientId, requestId) {
+    const entry = await entryFor(log, SECRET);
+
+    entry.requestId = requestId;
+    entry.client = { id: clientId, signature: clientId, userAgent: null };
+
+    return entry;
+}
+
+Deno.test({
+    name: "log — a row that cannot be stored costs only itself",
+    sanitizeResources: false,
+    fn: async () => {
+        const log = await openDecisionLog(":memory:", { log_prompts: true });
+        const bad = await entryFrom(log, "bad", "req_00000000000000bd");
+
+        bad.client = FUNCTION_CLIENT;
+
+        log.record(await entryFrom(log, "first", "req_00000000000000a1"));
+        log.record(bad);
+        log.record(await entryFrom(log, "last", "req_00000000000000a2"));
+
+        const printed = errorsPrintedBy(() => log.flush());
+
+        assertEquals(log.db.prepare(SELECT_CLIENTS).all(), [
+            { c: "first", o: null },
+            { c: "last", o: null },
+        ]);
+        assertEquals(log.stats().written, 2);
+        assertEquals(log.stats().dropped, 1);
+
+        //  The dropped row is named by its request and by the column
+        //  that held the function.
+        const about = printed.filter((line) =>
+            line.includes("req_00000000000000bd")
+        );
+
+        assertEquals(about.length, 1);
+        assertMatch(about[0], /client_id/);
+        assertMatch(about[0], /function/);
+
+        //  Nothing the caller wrote is printed: not the prompt, which
+        //  this log stores, and not the User-Agent.
+        for (const line of printed) {
+            assertEquals(line.includes(SECRET), false);
+            assertEquals(line.includes("constructor/1.0"), false);
+        }
+
+        log.close();
+    },
+});
+
+Deno.test({
+    name: "log — a dropped row's line prints only an id of Saxby's shape",
+    sanitizeResources: false,
+    fn: async () => {
+        const log = await openLog();
+        const shaped = await entryFrom(log, "bad", "req_00000000000000bd");
+        const odd = await entryFrom(log, "bad", `req_${SECRET}`);
+
+        shaped.client = FUNCTION_CLIENT;
+        odd.client = FUNCTION_CLIENT;
+
+        log.record(shaped);
+        log.record(odd);
+
+        const printed = errorsPrintedBy(() => log.flush());
+
+        //  A line for each dropped row, then the count.
+        assertEquals(log.stats().dropped, 2);
+        assertEquals(printed.length, 3);
+
+        //  An id as observability/trace.js makes one is printed.
+        assertMatch(printed[0], /decision_log row \[req_00000000000000bd\]: /);
+
+        //  Any other string in its place is not. The line names the
+        //  kind of row and goes straight to the reason.
+        assertMatch(printed[1], /decision_log row: value 4 /);
+        assertEquals(printed[1].includes(SECRET), false);
+
+        log.close();
+    },
+});
+
+Deno.test({
+    name: "log — an outcome that cannot be stored leaves the rest written",
+    sanitizeResources: false,
+    fn: async () => {
+        const log = await openLog();
+
+        const odd = log.record(
+            await entryFrom(log, "odd", "req_00000000000000c1"),
+        );
+        const fine = log.record(
+            await entryFrom(log, "fine", "req_00000000000000c2"),
+        );
+
+        //  A backend's usage block is passed on as it came. A count
+        //  that is not a number fails the column's type.
+        log.complete(odd, { outcome: "completed", promptTokens: "many" });
+        log.complete(fine, { outcome: "completed", promptTokens: 12 });
+
+        const printed = errorsPrintedBy(() => log.flush());
+
+        //  The row itself was stored; only its outcome was refused, so
+        //  it reads as a request that never closed.
+        assertEquals(log.db.prepare(SELECT_CLIENTS).all(), [
+            { c: "odd", o: null },
+            { c: "fine", o: "completed" },
+        ]);
+        assertEquals(log.stats().written, 3);
+        assertEquals(log.stats().dropped, 1);
+
+        //  SQLite names the column, never the value.
+        const about = printed.filter((line) => line.includes("prompt_tokens"));
+
+        assertEquals(about.length, 1);
+        assertEquals(about[0].includes("many"), false);
+
+        log.close();
+    },
+});
+
+Deno.test({
+    name: "log — a locked file ends the row-by-row pass at once",
+    sanitizeResources: false,
+    fn: async () => {
+        const dir = await Deno.makeTempDir();
+        const path = join(dir, "decision-log.db");
+        const log = await openDecisionLog(path, { log_prompts: false });
+        const bad = await entryFrom(log, "bad", "req_00000000000000bd");
+
+        bad.client = FUNCTION_CLIENT;
+
+        //  No waiting on the lock: the test must not sleep, and the
+        //  writer must not try the lock once per row.
+        log.db.exec("PRAGMA busy_timeout = 0");
+
+        const other = new DatabaseSync(path);
+
+        other.exec("BEGIN IMMEDIATE");
+
+        //  The bad row comes first. It fails before SQLite is asked
+        //  for the lock, so the batch is tried row by row, and the
+        //  next row is the first to find the file locked.
+        log.record(bad);
+        log.record(await entryFrom(log, "second", "req_00000000000000a1"));
+        log.record(await entryFrom(log, "third", "req_00000000000000a2"));
+
+        const printed = errorsPrintedBy(() => log.flush());
+
+        assertEquals(log.stats().written, 0);
+        assertEquals(log.stats().dropped, 3);
+
+        //  One line for the bad row, one for the two the lock cost.
+        assertEquals(printed.length, 2);
+        assertMatch(printed[0], /req_00000000000000bd/);
+        assertMatch(printed[1], /0 of 3 rows written, last 2 dropped/);
+        assertMatch(printed[1], /locked/);
+
+        other.exec("ROLLBACK");
+        other.close();
+
+        //  The writer carries on once the file is free.
+        log.record(await entryFrom(log, "after", "req_00000000000000a3"));
+        log.flush();
+
+        assertEquals(log.db.prepare(SELECT_CLIENTS).all(), [
+            { c: "after", o: null },
+        ]);
+
+        log.close();
+        await Deno.remove(dir, { recursive: true });
+    },
+});
+
+Deno.test({
+    name: "log — a flush that cannot start drops its batch and does not throw",
+    sanitizeResources: false,
+    fn: async () => {
+        const log = await openLog();
+
+        //  A transaction already open on the connection makes the
+        //  writer's own BEGIN fail.
+        log.db.exec("BEGIN");
+        log.record(await entryFrom(log, "lost", "req_00000000000000a1"));
+
+        const printed = errorsPrintedBy(() => log.flush());
+
+        assertEquals(log.stats().dropped, 1);
+        assertEquals(printed.length, 1);
+        assertMatch(printed[0], /1 rows dropped/);
+
+        //  The failed flush left no transaction behind.
+        log.record(await entryFrom(log, "kept", "req_00000000000000a2"));
+        log.flush();
+
+        assertEquals(log.db.prepare(SELECT_CLIENTS).all(), [
+            { c: "kept", o: null },
+        ]);
+
+        log.close();
+    },
+});
+
+//  =====================================================================
+//  A file that cannot take the batch
+//  =====================================================================
+//  A full disk without filling one: SQLite's own page limit, set a few
+//  pages past what the new file holds. Past it, a write fails with
+//  "database or disk is full", the same error a real full disk gives.
+
+const UNLIMITED_PAGES = 1000000;
+
+async function openCramped(sparePages) {
+    const dir = await Deno.makeTempDir();
+    const path = join(dir, "decision-log.db");
+    const log = await openDecisionLog(path, { log_prompts: true });
+    const pages = log.db.prepare("PRAGMA page_count").get().page_count;
+
+    log.db.exec(`PRAGMA max_page_count = ${pages + sparePages}`);
+
+    return { dir, log };
+}
+
+function requestIdOf(n) {
+    return `req_${n.toString(16).padStart(16, "0")}`;
+}
+
+//  An entry whose stored prompt takes a few pages by itself.
+async function bulkyEntry(log, clientId, n, chars) {
+    const entry = await entryFrom(log, clientId, requestIdOf(n));
+
+    entry.prompt = "p".repeat(chars);
+
+    return entry;
+}
+
+Deno.test({
+    name: "log — a full file costs the batch, and the flush does not throw",
+    sanitizeResources: false,
+    fn: async () => {
+        const { dir, log } = await openCramped(3);
+
+        for (let n = 0; n < 20; n++) {
+            log.record(await bulkyEntry(log, "agent", n, 20000));
+        }
+
+        //  When the file fills, SQLite rolls the transaction back
+        //  itself. The writer's own ROLLBACK then finds none open and
+        //  throws, and that throw must not leave the flush.
+        const printed = errorsPrintedBy(() => log.flush());
+
+        assertEquals(printed.length, 1);
+        assertMatch(printed[0], /flush failed \(20 rows dropped\)/);
+        assertMatch(printed[0], /full/);
+        assertEquals(log.stats().written, 0);
+        assertEquals(log.stats().dropped, 20);
+        assertEquals(log.db.prepare(SELECT_CLIENTS).all(), []);
+
+        //  With room again, the next batch is stored.
+        log.db.exec(`PRAGMA max_page_count = ${UNLIMITED_PAGES}`);
+        log.record(await entryFrom(log, "after", requestIdOf(99)));
+        log.flush();
+
+        assertEquals(log.db.prepare(SELECT_CLIENTS).all(), [
+            { c: "after", o: null },
+        ]);
+
+        log.close();
+        await Deno.remove(dir, { recursive: true });
+    },
+});
+
+//  The line a stopped pass prints, in two halves: how many rows it
+//  had stored, and how many it dropped and why.
+const PARTWAY_KEPT = /flush failed partway \((\d+) of 20 rows written, /;
+const PARTWAY_LOST = /, last (\d+) dropped\): database or disk is full$/;
+
+Deno.test({
+    name: "log — a file that fills partway keeps its rows and counts them",
+    sanitizeResources: false,
+    fn: async () => {
+        const { dir, log } = await openCramped(12);
+        const bad = await bulkyEntry(log, "bad", 0, 9000);
+
+        bad.client = FUNCTION_CLIENT;
+
+        //  The bad row comes first, so the batch is stored row by row.
+        //  The file then fills some rows in. How many fit is SQLite's
+        //  business; the line must agree with the table either way.
+        log.record(bad);
+
+        for (let n = 1; n < 20; n++) {
+            log.record(await bulkyEntry(log, "agent", n, 9000));
+        }
+
+        const printed = errorsPrintedBy(() => log.flush());
+
+        const stored = log.db.prepare(
+            "SELECT COUNT(*) AS n FROM decision_log",
+        ).get().n;
+
+        //  Some rows fit and some did not, or this tests nothing.
+        assertEquals(stored > 0, true);
+        assertEquals(stored < 19, true);
+
+        //  One line for the bad row, one for where the pass stopped.
+        assertEquals(printed.length, 2);
+        assertMatch(printed[0], /req_0000000000000000/);
+
+        const kept = printed[1].match(PARTWAY_KEPT);
+        const lost = printed[1].match(PARTWAY_LOST);
+
+        assertEquals(Number(kept?.[1]), stored);
+        assertEquals(Number(lost?.[1]), 19 - stored);
+
+        assertEquals(log.stats().written, stored);
+        assertEquals(log.stats().dropped, 20 - stored);
+
+        log.db.exec(`PRAGMA max_page_count = ${UNLIMITED_PAGES}`);
+        log.close();
+        await Deno.remove(dir, { recursive: true });
     },
 });

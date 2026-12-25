@@ -30,7 +30,7 @@
  * The schema version a fully migrated file carries in its meta table.
  * Equals the number of migrations.
  */
-export const SCHEMA_VERSION = 9;
+export const SCHEMA_VERSION = 10;
 
 /**
  * The migrations, applied in order; the index plus one is the version
@@ -343,6 +343,37 @@ export const MIGRATIONS = [
     `
     ALTER TABLE decision_log ADD COLUMN audio_moved INTEGER;
     `,
+    //  ---- v10 -------------------------------------------------------
+    //  Which release wrote the row. A fix changes what the rows after
+    //  it mean, and with no column for it the boundary of the token
+    //  estimate fix (#46) had to be worked out from a side effect: the
+    //  first row with a value in a column that a migration in the
+    //  same release had added.
+    //
+    //  saxby_version is the version of the build that wrote the row,
+    //  "0.9.10" with no "v": the one `saxbyd --version` prints and
+    //  /saxby/v1/status reports. The writer stamps it (db.js), never a
+    //  route, so no row a build writes can go without it. NULL is a
+    //  row written by a build older than this column: before the
+    //  migration, or after it by an older build run on the same file,
+    //  which writes its rows and leaves the column empty.
+    //
+    //  It tells releases apart, not builds. A build made from a
+    //  checkout between two releases carries the earlier one's number,
+    //  so "0.9.10" here is such a build and never the 0.9.10 release,
+    //  which has no stamp.
+    //
+    //  memory_events gets the column for the same reason: a change to
+    //  how the budget is worked out changes what its rows mean.
+    //
+    //  The same release widened request_id (observability/trace.js).
+    //  A row with no version holds an id of `req_` and 4 characters,
+    //  which repeats across a log, so a join on request_id that
+    //  reaches those rows needs a time window too.
+    `
+    ALTER TABLE decision_log ADD COLUMN saxby_version TEXT;
+    ALTER TABLE memory_events ADD COLUMN saxby_version TEXT;
+    `,
 ];
 
 //  ---------------------------------------------------------------------
@@ -367,13 +398,21 @@ export const VIEWS = `
     GROUP BY tier
     ORDER BY requests DESC;
 
+    --  requests counts every row, bypass and raw included: they are
+    --  traffic. avg_est_tokens averages only the rows that were
+    --  estimated. A bypass or raw row is never estimated, so its
+    --  est_tokens is 0, and averaging those in read a client's prompts
+    --  as smaller the more of its requests named a model. NULL means
+    --  none of the client's rows was estimated, which is not 0.
     DROP VIEW IF EXISTS v_client_mix;
     CREATE VIEW v_client_mix AS
     SELECT
         client_id,
         client_signature,
         COUNT(*)                AS requests,
-        ROUND(AVG(est_tokens))  AS avg_est_tokens,
+        ROUND(AVG(
+            CASE WHEN tier NOT IN ('bypass', 'raw') THEN est_tokens END
+        ))                      AS avg_est_tokens,
         SUM(CASE WHEN tier = 'fallback' THEN 1 ELSE 0 END) AS fell_back
     FROM decision_log
     GROUP BY client_id, client_signature
@@ -390,9 +429,12 @@ export const VIEWS = `
     --  estimated, so est_tokens is 0 there. A row with no count from
     --  the backend, or a count of 0, has nothing to divide by.
     --
-    --  By month, in UTC, because no column says which version wrote a
-    --  row, and an average over every row would hide a fix or a
-    --  regression behind the rows from before it.
+    --  By month, in UTC, because an average over every row would hide
+    --  a fix or a regression behind the rows from before it. The view
+    --  was built when no column said which version wrote a row. Now
+    --  saxby_version does, but rows older than it have none, and a
+    --  month also shows a client that changed what it sends. For a
+    --  release's own boundary, group decision_log by saxby_version.
     DROP VIEW IF EXISTS v_token_estimate;
     CREATE VIEW v_token_estimate AS
     SELECT

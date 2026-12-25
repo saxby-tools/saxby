@@ -17,6 +17,12 @@
 //
 //  None of the built-in prompts are exemplars. A prompt that IS an
 //  exemplar scores 1.000 and proves nothing.
+//
+//  Tier 3 runs only when Tier 1, the client route and Tier 2 all
+//  abstain, so many decisions carry no score. Each such row says why.
+//  Every one of them once read "lexical tiers matched", which was
+//  false for the global fallback with Tier 3 off, for a client route
+//  and for a refusal.
 
 import { Command } from "@cliffy/command";
 import {
@@ -32,6 +38,40 @@ const COLUMN_WIDTH = 42;
 
 //  Below this the personas are effectively tied.
 const TIGHT_MARGIN = 0.05;
+
+//  `decision.tier` in an explain answer, as text. The values are the
+//  daemon's (pipeline/resolve.js and pipeline/model-name.js), the same
+//  ones the decision log stores.
+const TIER_BYPASS = "bypass";
+const TIER_RAW = "raw";
+const TIER_OVERRIDE = "1";
+const TIER_CLIENT = "client";
+const TIER_TAGS = "2";
+const TIER_FALLBACK = "fallback";
+const TIER_REFUSED = "refused";
+
+//  Why a decision has no Tier 3 score, by the tier that made it. The
+//  first five never reach Tier 3. The fallback does reach it, and
+//  comes back with no result only when this saxbyd runs no Tier 3:
+//  the config asks for none, there is nothing to match or no decision
+//  log to keep the vectors in, or the embedder did not answer when
+//  saxbyd warmed it.
+const NO_SCORE_REASONS = new Map([
+    [TIER_BYPASS, "saxby/<model> skips routing"],
+    [TIER_RAW, "a model asked for by name skips routing"],
+    [TIER_OVERRIDE, "a /command chose the persona"],
+    [TIER_CLIENT, "a client route chose the model"],
+    [TIER_TAGS, "Tier 2 matched on tags"],
+    [TIER_FALLBACK, "Tier 3 is off"],
+]);
+
+//  For a tier this build does not know. It claims only what the
+//  answer shows.
+const NO_SCORE_UNKNOWN = "the answer holds no Tier 3 result";
+
+//  A refusal always carries its message. This stands in for one from
+//  a saxbyd that sends none.
+const NO_REFUSAL_TEXT = "saxbyd gave no reason";
 
 //  Grouped by the default personas from `config generate`.
 const PROMPTS = [
@@ -77,15 +117,35 @@ async function explain(baseUrl, prompt) {
     return await response.json();
 }
 
-function formatRow(prompt, result) {
+function describeNoScore(tier) {
+    return NO_SCORE_REASONS.get(tier) ?? NO_SCORE_UNKNOWN;
+}
+
+/**
+ * One line of probe output for one answer from /saxby/v1/explain: the
+ * prompt, then the tier, persona, score and margin. A decision with
+ * no Tier 3 score says why it has none, and a refused one prints the
+ * message the client would get. A refusal is checked first: its
+ * answer never carries a score, even when Tier 3 ran before it.
+ * @param {string} prompt - What was asked, cut to the column's width.
+ * @param {Object} result - The explain answer.
+ * @returns {string}
+ */
+export function formatRow(prompt, result) {
     const tier = String(result.decision.tier);
     const semantic = result.semantic;
 
     const head = `  ${prompt.slice(0, PROMPT_WIDTH).padEnd(COLUMN_WIDTH)}`;
 
+    if (tier === TIER_REFUSED) {
+        const refusal = result.decision.refusal ?? NO_REFUSAL_TEXT;
+
+        return `${head}REFUSED ${refusal}`;
+    }
+
     if (!semantic) {
-        return `${head}tier ${tier.padEnd(9)} (no semantic — ` +
-            `lexical tiers matched)`;
+        return `${head}tier ${tier.padEnd(9)} ` +
+            `(no score — ${describeNoScore(tier)})`;
     }
 
     if (semantic.error) {

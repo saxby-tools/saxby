@@ -195,10 +195,45 @@ whichever comes first — in one transaction. The insert and the update
 share one queue, so an update can never land before its row exists.
 On `SIGINT` or `SIGTERM` the queue is flushed before exit.
 
+The flush itself runs on the event loop, from a timer or from the
+request that queued the 50th row. It is fast when the file can be
+written. When another program holds the file, the flush waits for it
+for about five seconds (`busy_timeout`), and nothing else is served
+in that time. One flush against a locked file held the loop for
+about 5.4 seconds when it was measured on Dec. 25, 2026. That wait
+is a known gap.
+
+**One bad row costs only itself.** A batch is one transaction, so a
+write SQLite refuses undoes every row in it. When the refusal is the
+row's own fault, such as a value of a type SQLite cannot store, the
+batch is written again row by row and only that row is dropped.
+saxbyd prints a line for it with the reason, and with the request id
+when the write carries one. Nothing from the row is printed. When
+the fault is the file's, such as a lock or a full disk, the writer
+stops at once and drops every row it has not stored: the whole
+batch, or what is left of it once the row-by-row pass has begun.
+Every row would fail, and each try could wait on the lock. A flush
+never throws, so a failed write cannot fail a request. The messages
+are in [Troubleshooting](troubleshooting.md#the-decision-log).
+
 **Strict and migrated.** Tables are `STRICT`, so a bad write fails
 loudly instead of being coerced. Migrations are append-only and
 numbered. The file runs in WAL mode so a reader can open it while
 Saxby writes.
+
+**Every row names its release.** The writer stamps `saxby_version`,
+the number `saxbyd --version` prints, on each `decision_log` and
+`memory_events` row, so the first row a fix wrote can be read from
+the log. A row written by a build older than the column has NULL.
+[Routing](routing.md#which-release-wrote-a-row) says how to use it,
+and what it cannot tell apart.
+
+**Request ids join the tables.** Each request gets an id, `req_` and
+16 hex characters, that starts its lines in saxbyd's output and is
+stored as `request_id` on its `decision_log` row and on any
+`memory_events` row about it. Through v0.9.10 the id had 4
+characters and repeated within a log; a row with no `saxby_version`
+has one of those.
 
 **Views** for the questions asked most: `v_routing_funnel`,
 `v_client_mix`, `v_token_estimate`, `v_unclaimed_tags`,
