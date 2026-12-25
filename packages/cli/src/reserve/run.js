@@ -4,7 +4,8 @@
 //  1. Ask saxbyd for the memory. The request is held open while saxbyd
 //     waits for room. Ctrl-C here stops the wait; nothing has run.
 //  2. Put the reservation's size and each limiter's cap in the job's
-//     environment.
+//     environment, and a limiter's wrapper, such as systemd-run, in
+//     front of the job's command.
 //  3. Start the job, tell saxbyd its pid, and check in every heartbeat
 //     interval. A 404 means saxbyd restarted: register again.
 //  4. When the job exits, release the reservation and exit with the
@@ -69,41 +70,78 @@ function errorMessage(reply) {
     return reply.body?.error?.message ?? `HTTP ${reply.status}`;
 }
 
-/**
- * The job's environment: the reservation's size, for a job that caps
- * itself, then each supported limiter's cap, merged. A limiter that
- * can't apply says why and is skipped; the reservation still stands.
- * @param {number} reservedBytes
- * @param {{ bytes: number | null, source: string | null }} ceiling
- */
-function buildLimitEnv(reservedBytes, ceiling, deps) {
-    const env = { [RESERVED_BYTES_VAR]: String(reservedBytes) };
+//  A limiter that can't apply says why and is skipped. The job still
+//  runs, under its reservation and without that cap.
+function sayNotSet(limiter, problem, deps) {
+    deps.say(`⚠️  ${PREFIX} ${limiter.displayName} not set: ${problem}.`);
+}
 
-    for (const limiter of deps.limiters) {
-        const result = limiter.environment({
-            reservedBytes,
-            ceilingBytes: ceiling.bytes,
-            ceilingSource: ceiling.source,
-        });
+//  Adds one limiter's variables to the job's environment.
+function applyEnvironment(limiter, limitPlan, env, deps) {
+    const result = limiter.environment(limitPlan);
 
-        if (result.problem) {
-            deps.say(
-                `⚠️  ${PREFIX} ${limiter.displayName} not set: ` +
-                    `${result.problem}.`,
-            );
-            continue;
-        }
-
-        Object.assign(env, result.env);
-
-        const pairs = Object.entries(result.env)
-            .map(([name, value]) => `${name}=${value}`)
-            .join(" ");
-
-        deps.say(`${PREFIX} ${limiter.displayName}: ${pairs}`);
+    if (result.problem) {
+        sayNotSet(limiter, result.problem, deps);
+        return;
     }
 
-    return env;
+    Object.assign(env, result.env);
+
+    const pairs = Object.entries(result.env)
+        .map(([name, value]) => `${name}=${value}`)
+        .join(" ");
+
+    deps.say(`${PREFIX} ${limiter.displayName}: ${pairs}`);
+}
+
+//  One limiter's wrapper: the program and arguments that go in front
+//  of the job's command, or nothing when it can't apply.
+function applyWrap(limiter, limitPlan, deps) {
+    const result = limiter.wrap(limitPlan);
+
+    if (result.problem) {
+        sayNotSet(limiter, result.problem, deps);
+        return [];
+    }
+
+    deps.say(`${PREFIX} ${limiter.displayName}: ${result.summary}`);
+
+    return result.prefix;
+}
+
+/**
+ * What caps the job: its environment and what goes in front of its
+ * command. The environment holds the reservation's size, for a job
+ * that caps itself, then each limiter's variables, merged. A limiter
+ * caps through the environment, through a wrapper, or both
+ * (limiters/index.js); a later limiter's wrapper goes outside an
+ * earlier one's.
+ * @param {number} reservedBytes
+ * @param {{ bytes: number | null, source: string | null }} ceiling
+ * @returns {{ env: Record<string, string>, prefix: string[] }}
+ */
+function buildLimits(reservedBytes, ceiling, deps) {
+    const limitPlan = {
+        reservedBytes,
+        ceilingBytes: ceiling.bytes,
+        ceilingSource: ceiling.source,
+    };
+
+    const env = { [RESERVED_BYTES_VAR]: String(reservedBytes) };
+
+    let prefix = [];
+
+    for (const limiter of deps.limiters) {
+        if (limiter.environment) {
+            applyEnvironment(limiter, limitPlan, env, deps);
+        }
+
+        if (limiter.wrap) {
+            prefix = [...applyWrap(limiter, limitPlan, deps), ...prefix];
+        }
+    }
+
+    return { env, prefix };
 }
 
 /**
@@ -265,13 +303,22 @@ function createSession(plan, deps, reservation, intervalS) {
 //  Running the job
 //  ---------------------------------------------------------------------
 
-async function runChild(plan, env, deps, signals, session) {
+async function runChild(plan, limits, deps, signals, session) {
+    //  The command and each argument stay separate from end to end, so
+    //  a space in one needs no quoting. With a wrapper in front, the
+    //  wrapper is what starts, and the job's command is its argument.
+    const [program, ...args] = [
+        ...limits.prefix,
+        plan.command,
+        ...plan.args,
+    ];
+
     let child;
 
     try {
-        child = deps.spawn(plan.command, plan.args, env);
+        child = deps.spawn(program, args, limits.env);
     } catch (err) {
-        deps.say(`${PREFIX} could not start '${plan.command}': ${err.message}`);
+        deps.say(`${PREFIX} could not start '${program}': ${err.message}`);
         await session?.finish();
 
         return EXIT_NOT_FOUND;
@@ -304,9 +351,9 @@ async function runWithoutBroker(plan, deps, signals) {
         source: reading?.ceilingSource ?? null,
     };
 
-    const env = buildLimitEnv(gibToBytes(plan.gib), ceiling, deps);
+    const limits = buildLimits(gibToBytes(plan.gib), ceiling, deps);
 
-    return await runChild(plan, env, deps, signals, null);
+    return await runChild(plan, limits, deps, signals, null);
 }
 
 function refuse(reply, deps) {
@@ -391,7 +438,7 @@ async function runWithBroker(plan, deps, signals) {
             (waited > 0 ? ` after waiting ${waited} s` : ""),
     );
 
-    const env = buildLimitEnv(
+    const limits = buildLimits(
         body.reservation.bytes,
         { bytes: body.ceiling_bytes, source: body.ceiling_source ?? null },
         deps,
@@ -404,7 +451,7 @@ async function runWithBroker(plan, deps, signals) {
         body.heartbeat_interval_s,
     );
 
-    return await runChild(plan, env, deps, signals, session);
+    return await runChild(plan, limits, deps, signals, session);
 }
 
 /**
