@@ -65,12 +65,19 @@ const APP_HEADERS = [
 //  lowercased, so it is a key client_names can hold: each run of
 //  anything else becomes one hyphen, and the ends are trimmed.
 //  "My Agent (dev)" -> "my-agent-dev"
+//
+//  Unlike a product token it may start with a digit, "_" or ".", as
+//  "3D Studio" -> "3d-studio" does. The config's check on a signature
+//  key (core's config/schema.js) takes both shapes and is written
+//  from the patterns here; change one and change it too.
 const TITLE_OTHER = /[^a-z0-9_.-]+/g;
 const TITLE_EDGE = /^-+|-+$/g;
 
-//  Prefix of a browser extension's signature: "ext-<id>". The prefix
-//  keeps a Firefox id, which may start with a digit, in the shape
-//  the config accepts for a signature.
+//  Prefix of a browser extension's signature: "ext-<id>". It says the
+//  name was read from an Origin. It was added when a signature key in
+//  the config had to start with a letter, which a Firefox id may not.
+//  The config now takes a key that starts with a digit, and the
+//  prefix stays, since the log's rows already carry it.
 const EXTENSION_PREFIX = "ext-";
 
 //  Product token, i.e. everything before the first slash or space.
