@@ -423,6 +423,15 @@ The service runs a compiled binary. Build and install one first, as
 [Releasing](releasing.md) describes.
 
 ```
+❌ /Users/you/bin/saxbyd is not an executable file.
+```
+
+The path given to `--bin` is missing, is a folder, or is a file that
+is not marked executable. The message shows the full path install
+looked at, which helps when you passed a relative one. Point `--bin`
+at the `saxbyd` binary itself.
+
+```
 ❌ /Users/you/.deno/bin/saxbyd is a 'deno install' wrapper script, not a compiled saxbyd.
    A service starts with a short PATH, so the wrapper may not find 'deno'.
    Install Saxby with Homebrew, from the AUR or from a release (docs/getting-started.md), or pass --bin <path> to a compiled saxbyd.
