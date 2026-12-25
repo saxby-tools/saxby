@@ -762,6 +762,16 @@ Deno.test("load — an overrun that shows in GiB stays in GiB", () => {
 
     assertStringIncludes(describeBudget(full), "0.0 GiB free (");
     assert(!describeBudget(full).includes("-0.0"));
+
+    //  So is a little left over. Bytes are for a budget that is over,
+    //  where "0.0" would hide why something was refused.
+    const near = computeBudget(terms({
+        reservedBytes: gibToBytes(FREE_GIB) - 5 * 2 ** 20,
+    }));
+
+    assertEquals(near.freeBytes, 5 * 2 ** 20);
+    assertStringIncludes(describeBudget(near), "0.0 GiB free (");
+    assert(!describeBudget(near).includes("bytes"));
 });
 
 Deno.test("load — a model of unknown size waits", () => {
