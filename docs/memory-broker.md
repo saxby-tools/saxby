@@ -295,7 +295,7 @@ until it loads:
 ```
    on Ollama's MLX runner with no size_gib: qwen3.8:27b
    jobs are refused while one of them is loaded; give each size_gib (docs/memory-broker.md)
-⚠️  Jobs will be refused until this is fixed: pinned model 'gemma4:31b' is on Ollama's MLX runner and has no size_gib: Ollama reports what that runner holds now, not what it grows to; give it size_gib in the config, sized at the context length it is loaded with
+⚠️  Jobs will be refused until this is fixed: pinned model 'gemma4:31b' is on Ollama's MLX runner and has no size_gib: what Ollama reports for that runner may be only what it holds so far; give it size_gib in the config, sized at the context length it is loaded with
 ```
 
 ## Model loads
@@ -616,7 +616,7 @@ jobs now:
     "runner": "mlx",
     "pinned": false,
     "loaded": false,
-    "reason": "'qwen3.8:27b' is on Ollama's MLX runner and has no size_gib: Ollama reports what that runner holds now, not what it grows to; give it size_gib in the config, sized at the context length it is loaded with"
+    "reason": "'qwen3.8:27b' is on Ollama's MLX runner and has no size_gib: what Ollama reports for that runner may be only what it holds so far; give it size_gib in the config, sized at the context length it is loaded with"
 }
 ```
 
