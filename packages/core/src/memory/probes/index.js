@@ -52,8 +52,8 @@ export {
  * @property {boolean} [ceilingBlocked] - True when the ceiling is
  *     unknown because the probe could not look: a program it started
  *     earlier is stuck, and it starts no other beside it. The broker
- *     does not let memory.ceiling_gib stand in for such a reading,
- *     except held to a total this probe measured before, because a
+ *     lets nothing stand in for such a reading, not
+ *     memory.ceiling_gib and not a total measured before, because a
  *     probe that looked might have measured less. Never set together
  *     with ceilingTransient. Both are left out when the unknown
  *     stands until the machine or the config changes.
