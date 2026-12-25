@@ -208,7 +208,10 @@ Deno.test("broker — a failed reading is refused with 'try again'", async () =>
 
     assertEquals(got.admitted, false);
     assertEquals(got.code, "memory_unavailable");
-    assertStringIncludes(got.reason, "so try again");
+    assertStringIncludes(
+        got.reason,
+        "try again; if it keeps failing, set memory.ceiling_gib",
+    );
     assertStringIncludes(got.reason, SMI_FAILED);
 
     //  At once: the probe has tried twice, so nothing is waited on.

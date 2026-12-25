@@ -62,7 +62,8 @@ Deno.test("budget — a failed reading refuses a job with 'try again'", () => {
     assertEquals(
         got.reason,
         "1.0 GiB wanted, but free memory is unknown: the memory ceiling " +
-            `could not be read this time, so try again: ${SMI_FAILED}`,
+            "could not be read this time (try again; if it keeps failing, " +
+            `set memory.ceiling_gib): ${SMI_FAILED}`,
     );
 });
 
@@ -89,8 +90,32 @@ Deno.test("budget — a failed reading refuses a load the same way", () => {
     const got = decideLoad(budget, SMALL_MODEL);
 
     assertEquals(got.fits, false);
-    assertStringIncludes(got.reason, "so try again");
+    assertStringIncludes(got.reason, "try again; if it keeps failing");
     assertStringIncludes(got.reason, SMI_FAILED);
+});
+
+Deno.test("budget — a blocked reading is refused, and not 'try again'", () => {
+    const stuck = "/usr/bin/nvidia-smi was not started: the one before " +
+        "it gave no answer and is still running after SIGKILL";
+
+    const budget = computeBudget(terms({
+        ceilingBytes: null,
+        ceilingSource: stuck,
+        ceilingTransient: false,
+        ceilingBlocked: true,
+    }));
+
+    const got = decideReservation(budget, gibToBytes(1));
+
+    assertEquals(got.fits, false);
+    assertEquals(got.neverFits, true);
+    assertEquals(
+        got.reason,
+        "1.0 GiB wanted, but free memory is unknown: the memory ceiling " +
+            "cannot be read until a stuck program is gone or saxbyd " +
+            `restarts: ${stuck}`,
+    );
+    assertEquals(got.reason.includes("try again"), false);
 });
 
 Deno.test("budget — a ceiling nobody set is not told to try again", () => {

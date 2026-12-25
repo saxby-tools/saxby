@@ -44,11 +44,28 @@ const MAC = reading(gibToBytes(96), WIRED_LIMIT_KEY);
 //  A ceiling nobody set: nothing on the machine says what it is.
 const NO_GPU = reading(null, "no NVIDIA driver and no AMD device was found");
 
-//  A reading that failed this once.
+//  A reading that looked and failed: slow twice.
 const FAILED = reading(
     null,
     "/usr/bin/nvidia-smi gave no answer in 5 s, tried twice",
     { ceilingTransient: true },
+);
+
+//  One that looked and failed in a way that will not pass by itself:
+//  a driver updated with no reboot since.
+const MISMATCH = reading(
+    null,
+    '/usr/bin/nvidia-smi exited 255: "Failed to initialize NVML: ' +
+        'Driver/library version mismatch", tried twice',
+    { ceilingTransient: true },
+);
+
+//  One that could not look: a stuck nvidia-smi is in the way.
+const BLOCKED = reading(
+    null,
+    "/usr/bin/nvidia-smi was not started: the one before it gave no " +
+        "answer and is still running after SIGKILL",
+    { ceilingBlocked: true },
 );
 
 //  =====================================================================
@@ -60,6 +77,7 @@ Deno.test("ceiling — with no config, the measurement stands", () => {
         ceilingBytes: gibToBytes(4),
         ceilingSource: "nvidia-smi memory.total",
         ceilingTransient: false,
+        ceilingBlocked: false,
     });
 });
 
@@ -68,6 +86,7 @@ Deno.test("ceiling — with neither, it is unknown", () => {
         ceilingBytes: null,
         ceilingSource: "no NVIDIA driver and no AMD device was found",
         ceilingTransient: false,
+        ceilingBlocked: false,
     });
 });
 
@@ -76,6 +95,15 @@ Deno.test("ceiling — a failed reading stays marked as one", () => {
 
     assertEquals(got.ceilingBytes, null);
     assertEquals(got.ceilingTransient, true);
+    assertEquals(got.ceilingBlocked, false);
+});
+
+Deno.test("ceiling — a blocked reading stays marked as one", () => {
+    const got = resolveCeiling(BLOCKED, {}, LOWERS);
+
+    assertEquals(got.ceilingBytes, null);
+    assertEquals(got.ceilingBlocked, true);
+    assertEquals(got.ceilingTransient, false);
 });
 
 Deno.test("ceiling — the config fills an unknown", () => {
@@ -84,6 +112,7 @@ Deno.test("ceiling — the config fills an unknown", () => {
         ceilingSource: "memory.ceiling_gib, because no NVIDIA driver " +
             "and no AMD device was found",
         ceilingTransient: false,
+        ceilingBlocked: false,
     });
 });
 
@@ -107,6 +136,7 @@ Deno.test("ceiling — a lower config lowers a measured ceiling", () => {
         ceilingSource: "memory.ceiling_gib at 3.0 GiB, below the " +
             "4.0 GiB from nvidia-smi memory.total",
         ceilingTransient: false,
+        ceilingBlocked: false,
     });
 });
 
@@ -118,6 +148,7 @@ Deno.test("ceiling — a higher config never raises one", () => {
         ceilingSource: "nvidia-smi memory.total; memory.ceiling_gib is " +
             "24.0 GiB, and the config can only lower a measured ceiling",
         ceilingTransient: false,
+        ceilingBlocked: false,
     });
 });
 
@@ -126,6 +157,7 @@ Deno.test("ceiling — a config equal to the measurement adds no note", () => {
         ceilingBytes: gibToBytes(4),
         ceilingSource: "nvidia-smi memory.total",
         ceilingTransient: false,
+        ceilingBlocked: false,
     });
 });
 
@@ -174,6 +206,7 @@ Deno.test("ceiling — on macOS a lower config changes nothing", () => {
         ceilingBytes: gibToBytes(96),
         ceilingSource: WIRED_LIMIT_KEY,
         ceilingTransient: false,
+        ceilingBlocked: false,
     });
 });
 
@@ -230,9 +263,35 @@ Deno.test("ceiling — a card is never taken for a chip", () => {
 Deno.test("ceiling — a failed reading's refusal says try again", () => {
     assertEquals(
         describeCeilingGap(resolveCeiling(FAILED, {}, LOWERS)),
-        "the memory ceiling could not be read this time, so try again: " +
+        "the memory ceiling could not be read this time (try again; if " +
+            "it keeps failing, set memory.ceiling_gib): " +
             "/usr/bin/nvidia-smi gave no answer in 5 s, tried twice",
     );
+});
+
+Deno.test("ceiling — a failure that will not pass is told the setting", () => {
+    //  A driver updated with no reboot fails the same way every time.
+    //  "Try again" alone would send that operator round in circles;
+    //  memory.ceiling_gib is what gets a job running before the reboot.
+    const gap = describeCeilingGap(resolveCeiling(MISMATCH, {}, LOWERS));
+
+    assertStringIncludes(gap, "if it keeps failing, set memory.ceiling_gib");
+    assertStringIncludes(gap, "Driver/library version mismatch");
+});
+
+Deno.test("ceiling — a blocked reading is not told to try again", () => {
+    //  The next job will not read the card either, so "try again"
+    //  would not be true.
+    const gap = describeCeilingGap(resolveCeiling(BLOCKED, {}, LOWERS));
+
+    assertEquals(
+        gap,
+        "the memory ceiling cannot be read until a stuck program is gone " +
+            "or saxbyd restarts: /usr/bin/nvidia-smi was not started: " +
+            "the one before it gave no answer and is still running after " +
+            "SIGKILL",
+    );
+    assertEquals(gap.includes("try again"), false);
 });
 
 Deno.test("ceiling — a ceiling nobody set is not 'try again'", () => {
@@ -283,15 +342,32 @@ Deno.test("ceiling — the boot line says what to set when unknown", () => {
     );
 });
 
-Deno.test("ceiling — a failed reading at boot asks for no setting", () => {
+Deno.test("ceiling — a failed reading at boot says what comes next", () => {
     const line = describeBootCeiling(resolveCeiling(FAILED, {}, LOWERS));
 
+    //  Read again for every job, and the setting is named for the
+    //  failure that does not pass. It is not the "unknown" line: that
+    //  one says to set it before anything else.
     assertEquals(
         line,
         "not read this time (/usr/bin/nvidia-smi gave no answer in 5 s, " +
-            "tried twice); it is read again for every job",
+            "tried twice); it is read again for every job, and if it " +
+            "keeps failing, set memory.ceiling_gib",
     );
-    assertEquals(line.includes("set memory.ceiling_gib"), false);
+    assertEquals(line.startsWith("unknown"), false);
+});
+
+Deno.test("ceiling — a blocked reading at boot says when it is read", () => {
+    const line = describeBootCeiling(resolveCeiling(BLOCKED, {}, LOWERS));
+
+    assertEquals(
+        line,
+        "not read (/usr/bin/nvidia-smi was not started: the one before " +
+            "it gave no answer and is still running after SIGKILL); it " +
+            "is read again once the stuck program is gone, or after a " +
+            "restart",
+    );
+    assertEquals(line.includes("for every job"), false);
 });
 
 //  =====================================================================

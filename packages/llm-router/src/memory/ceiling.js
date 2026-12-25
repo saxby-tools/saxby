@@ -40,12 +40,21 @@
 //  `saxby reserve` reads it to tell a shared-memory chip from a card
 //  (isSharedMemoryCeiling in @saxby/core).
 //
-//  TWO KINDS OF UNKNOWN. A ceiling nobody set stays unknown until the
-//  config or the machine changes. A reading that failed this once
-//  (ceilingTransient, as when nvidia-smi gives no answer in time) may
-//  work at the next job. Both admit nothing, and both refuse at once.
-//  They differ in what the operator is told: "set memory.ceiling_gib"
-//  for the first, "try again" for the second.
+//  THREE KINDS OF UNKNOWN. All admit nothing, and all refuse at once.
+//  They differ in what the operator is told, because what gets a job
+//  running differs:
+//
+//    nobody set it     stays unknown until the config or the machine
+//                      changes: "set memory.ceiling_gib".
+//    a look failed     (ceilingTransient, as when nvidia-smi gives no
+//                      answer in time, or exits with an error) the
+//                      next job looks again: "try again". Some
+//                      failures do not pass, such as a driver updated
+//                      with no reboot, so the setting is named too.
+//    could not look    (ceilingBlocked: a stuck program is in the
+//                      way) the next job will not look either, so
+//                      "try again" would not be true. It is read again
+//                      once that program is gone, or after a restart.
 //
 //  A MARGIN AT OR ABOVE THE CEILING leaves no room for any job, so
 //  every request is refused as one that can never fit. The default
@@ -63,7 +72,22 @@ import { formatGib, gibToBytes } from "@saxby/core";
 //  ---------------------------------------------------------------------
 
 function known(ceilingBytes, ceilingSource) {
-    return { ceilingBytes, ceilingSource, ceilingTransient: false };
+    return {
+        ceilingBytes,
+        ceilingSource,
+        ceilingTransient: false,
+        ceilingBlocked: false,
+    };
+}
+
+//  An unknown ceiling, with the reading's own account of what kind.
+function unknown(reading) {
+    return {
+        ceilingBytes: null,
+        ceilingSource: reading.ceilingSource,
+        ceilingTransient: reading.ceilingTransient === true,
+        ceilingBlocked: reading.ceilingBlocked === true,
+    };
 }
 
 //  Two sizes that differ, written so they read as different: in GiB
@@ -91,19 +115,20 @@ function describeBoth(configBytes, measuredBytes) {
  * @param {boolean} configLowers - Whether the probe that gave the
  *     reading lets memory.ceiling_gib lower its ceiling.
  * @returns {{ ceilingBytes: number | null, ceilingSource: string,
- *     ceilingTransient: boolean }} `ceilingTransient` is true only
- *     for an unknown ceiling that the next reading may have.
+ *     ceilingTransient: boolean, ceilingBlocked: boolean }} The two
+ *     marks are true only for an unknown ceiling: the first when a
+ *     look failed and the next may not, the second when a stuck
+ *     program kept the probe from looking.
  */
 export function resolveCeiling(reading, memory, configLowers) {
     const measuredBytes = reading.ceilingBytes;
 
     if (memory.ceiling_gib === undefined) {
-        return {
-            ceilingBytes: measuredBytes,
-            ceilingSource: reading.ceilingSource,
-            ceilingTransient: measuredBytes === null &&
-                reading.ceilingTransient === true,
-        };
+        if (measuredBytes === null) {
+            return unknown(reading);
+        }
+
+        return known(measuredBytes, reading.ceilingSource);
     }
 
     const configBytes = gibToBytes(memory.ceiling_gib);
@@ -145,16 +170,25 @@ export function resolveCeiling(reading, memory, configLowers) {
 //  ---------------------------------------------------------------------
 
 /**
- * The refusal's sentence for a ceiling that is not known. A reading
- * that failed this once says to try again; any other unknown stands
- * until the config or the machine changes.
- * @param {{ ceilingSource: string, ceilingTransient?: boolean }} terms
+ * The refusal's sentence for a ceiling that is not known, by which of
+ * the three kinds it is (this file's header). Each says only what is
+ * true of its kind: "try again" is kept for a look that failed, since
+ * the next job looks again, and it names the setting for a failure
+ * that does not pass.
+ * @param {{ ceilingSource: string, ceilingTransient?: boolean,
+ *     ceilingBlocked?: boolean }} terms
  * @returns {string}
  */
 export function describeCeilingGap(terms) {
+    if (terms.ceilingBlocked) {
+        return `the memory ceiling cannot be read until a stuck program ` +
+            `is gone or saxbyd restarts: ${terms.ceilingSource}`;
+    }
+
     if (terms.ceilingTransient) {
-        return `the memory ceiling could not be read this time, so try ` +
-            `again: ${terms.ceilingSource}`;
+        return `the memory ceiling could not be read this time (try ` +
+            `again; if it keeps failing, set memory.ceiling_gib): ` +
+            terms.ceilingSource;
     }
 
     return `the memory ceiling is unknown: ${terms.ceilingSource}`;
@@ -162,9 +196,10 @@ export function describeCeilingGap(terms) {
 
 /**
  * The ceiling as the boot line gives it: the number and where it came
- * from, or why there is none and what to do about it.
+ * from, or why there is none and what to do about it, by which of
+ * the three kinds of unknown it is.
  * @param {{ ceilingBytes: number | null, ceilingSource: string,
- *     ceilingTransient?: boolean }} budget
+ *     ceilingTransient?: boolean, ceilingBlocked?: boolean }} budget
  * @returns {string}
  */
 export function describeBootCeiling(budget) {
@@ -172,9 +207,15 @@ export function describeBootCeiling(budget) {
         return `${formatGib(budget.ceilingBytes)} (${budget.ceilingSource})`;
     }
 
+    if (budget.ceilingBlocked) {
+        return `not read (${budget.ceilingSource}); it is read again ` +
+            `once the stuck program is gone, or after a restart`;
+    }
+
     if (budget.ceilingTransient) {
         return `not read this time (${budget.ceilingSource}); it is ` +
-            `read again for every job`;
+            `read again for every job, and if it keeps failing, set ` +
+            `memory.ceiling_gib`;
     }
 
     return `unknown (${budget.ceilingSource}); set memory.ceiling_gib ` +
