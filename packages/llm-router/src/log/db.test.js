@@ -1313,7 +1313,7 @@ Deno.test({
         //  One line for the bad row, one for the two the lock cost.
         assertEquals(printed.length, 2);
         assertMatch(printed[0], /req_00000000000000bd/);
-        assertMatch(printed[1], /2 rows dropped/);
+        assertMatch(printed[1], /0 of 3 rows written, last 2 dropped/);
         assertMatch(printed[1], /locked/);
 
         other.exec("ROLLBACK");

@@ -669,6 +669,11 @@ export async function openDecisionLog(path, config, keyPath = null) {
     //  among them, SQLite has rolled back already and ROLLBACK itself
     //  throws. Nothing is left to undo then, and a flush must not
     //  throw over it.
+    //
+    //  ROLLBACK ends whatever transaction is open on this connection,
+    //  and the exemplar cache writes through the same one
+    //  (semantic/exemplars.js). That is safe only while nothing holds
+    //  a transaction open across an await, as nothing does today.
     function rollback() {
         try {
             db.exec("ROLLBACK");
@@ -678,7 +683,7 @@ export async function openDecisionLog(path, config, keyPath = null) {
     }
 
     //  A failed log write must never take the router down. Loud, not
-    //  fatal.
+    //  fatal. This line is for a batch of which nothing was stored.
     function reportLost(count, err) {
         dropped += count;
 
@@ -714,7 +719,8 @@ export async function openDecisionLog(path, config, keyPath = null) {
      * Writes a batch one row at a time, in queue order, after a row's
      * fault undid it as one transaction ("Failed writes", above). A
      * row SQLite refuses is dropped and named, and the rows around it
-     * are stored. Stops at the first error that is the file's.
+     * are stored. Stops at the first error that is the file's, keeps
+     * what it had stored, and says how many rows that was.
      */
     function writeApart(batch) {
         let kept = 0;
@@ -727,8 +733,18 @@ export async function openDecisionLog(path, config, keyPath = null) {
                 kept++;
             } catch (err) {
                 if (!isRowFault(err)) {
+                    const rest = batch.length - i;
+
                     written += kept;
-                    reportLost(batch.length - i, err);
+                    dropped += rest;
+
+                    //  Not reportLost's line: the rows before this
+                    //  one were stored, and the line has to say so.
+                    console.error(
+                        `⚠️  decision log flush failed partway (${kept} ` +
+                            `of ${batch.length} rows written, last ` +
+                            `${rest} dropped): ${err?.message}`,
+                    );
 
                     return;
                 }
