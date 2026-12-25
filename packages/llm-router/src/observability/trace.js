@@ -18,10 +18,23 @@ const LEVEL_OFF = 0;
 const LEVEL_VERBOSE = 1;
 const LEVEL_TRACE = 2;
 
-//  Cheap request ids. Collision-resistant enough to disambiguate
-//  concurrent requests in a scrollback, which is all they are for.
-const ID_ALPHABET = "0123456789abcdef";
-const ID_LENGTH = 4;
+//  Request ids: `req_` and 16 hex characters, 64 random bits.
+//
+//  The id does two jobs. It tells concurrent requests apart in a
+//  scrollback, and it is stored: on the request's decision_log row and
+//  on its memory_events rows, where it is the join between the two
+//  tables (log/schema.js). The second job sets the width. Through
+//  v0.9.10 the id was 4 characters, 16 bits, sized for the scrollback
+//  alone, and one log of 29,047 rows held 23,449 distinct ids. At 64
+//  bits the chance that any two of ten million rows share an id is
+//  about 3 in a million.
+//
+//  Every id is the same length, so the stage names in the lines below
+//  still line up.
+const ID_PREFIX = "req_";
+const ID_BYTES = 8;
+const HEX_RADIX = 16;
+const HEX_PER_BYTE = 2;
 
 let currentLevel = LEVEL_OFF;
 
@@ -69,14 +82,15 @@ export function isVerbose() {
 }
 
 function newRequestId() {
-    let id = "";
+    const bytes = crypto.getRandomValues(new Uint8Array(ID_BYTES));
 
-    for (let i = 0; i < ID_LENGTH; i++) {
-        const pick = Math.floor(Math.random() * ID_ALPHABET.length);
-        id += ID_ALPHABET[pick];
+    let id = ID_PREFIX;
+
+    for (const byte of bytes) {
+        id += byte.toString(HEX_RADIX).padStart(HEX_PER_BYTE, "0");
     }
 
-    return `req_${id}`;
+    return id;
 }
 
 function emit(id, stage, detail) {
