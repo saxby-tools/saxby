@@ -699,6 +699,125 @@ Deno.test("load — a pinned model passes even while unloaded", async () => {
     assertEquals(got.hold, null);
 });
 
+//  A pinned model passes because its space is held out of free. With
+//  no size known, no space was held, and the load would land beside a
+//  running job in memory nothing set aside.
+//
+//  No job is admitted while a pinned size is unknown, so the job in
+//  these tests got in another way: a wrapper registering again after
+//  saxbyd restarted, or a config reload that pinned a model later.
+
+const PINNED_NO_SIZE = "'gemma4:31b-128k' is pinned, but no space is " +
+    "held for it: it has no known size; give it size_gib, or load it " +
+    "once, whole, while no job holds memory";
+
+function unsizedPin(options = {}) {
+    return harness({
+        config: {
+            catalog: { "gemma4:31b-128k": { pinned: true } },
+            semantic: undefined,
+        },
+        loaded: [],
+        ...options,
+    });
+}
+
+Deno.test("load — a pinned model with no size is refused", async () => {
+    const { broker, events, sleeps } = unsizedPin();
+
+    await broker.reregister(job());
+
+    const got = await gate(broker, "gemma4:31b-128k");
+
+    assertEquals(got.admitted, false);
+    assertEquals(got.code, "memory_unavailable");
+    assertEquals(got.reason, PINNED_NO_SIZE);
+
+    //  A config gap: waiting cannot fill it.
+    assertEquals(sleeps, []);
+    assertEquals(kinds(events), ["job:reregister", "load:refuse"]);
+    assertEquals(events[1].bytes, null);
+    assertEquals(events[1].budget.freeBytes, null);
+});
+
+Deno.test("load — a model pinned under a job needs its size", async () => {
+    const { broker } = harness({ loaded: [] });
+
+    //  Admitted while nothing pinned lacked a size.
+    assert((await reserve(broker, 1)).admitted);
+
+    //  A saved edit then pins a model nothing has sized.
+    const next = testConfig();
+
+    next.catalog["qwen3.8:27b"] = { pinned: true };
+    next.upstream_url = "http://ollama.test";
+
+    broker.reconfigure(next);
+
+    const got = await gate(broker, "qwen3.8:27b");
+
+    assertEquals(got.admitted, false);
+    assertStringIncludes(
+        got.reason,
+        "'qwen3.8:27b' is pinned, but no space is held for it",
+    );
+});
+
+Deno.test("load — an unsized pin passes once it is sized", async () => {
+    const control = unsizedPin();
+
+    await control.broker.reregister(job());
+
+    assertEquals(
+        (await gate(control.broker, "gemma4:31b-128k")).admitted,
+        false,
+    );
+
+    //  Loaded by a client that skips Saxby: it is in memory already,
+    //  so a request for it changes nothing.
+    control.setLoaded([GEMMA]);
+
+    const loaded = await gate(control.broker, "gemma4:31b-128k");
+
+    assert(loaded.admitted);
+    assertEquals(loaded.hold, null);
+
+    //  Unloaded again, its measured size holds its space.
+    control.setLoaded([]);
+
+    const measured = await gate(control.broker, "gemma4:31b-128k");
+
+    assert(measured.admitted);
+    assertEquals(measured.hold, null);
+    assertEquals(control.events.at(-1).bytes, gibToBytes(26));
+    assertStringIncludes(control.events.at(-1).reason, "is already held");
+});
+
+Deno.test("load — an unsized pin passes once no job is held", async () => {
+    const { broker } = unsizedPin();
+
+    //  With no job there is nothing to displace, and the load is how
+    //  the model gets measured.
+    const got = await gate(broker, "gemma4:31b-128k");
+
+    assert(got.admitted);
+});
+
+Deno.test("load — the pinned embedder passes at its own size", async () => {
+    const { broker, events } = harness();
+
+    await reserve(broker, 30);
+
+    //  Not loaded, never measured, and not in the catalog: its 1 GiB
+    //  is on its semantic profile, where the budget reads it.
+    const got = await gate(broker, "bge-m3");
+
+    assert(got.admitted);
+    assertEquals(got.hold, null);
+    assertEquals(events.at(-1).bytes, gibToBytes(1));
+    assertStringIncludes(events.at(-1).reason, "is already held");
+});
+
 Deno.test("load — an unknown model passes once the job ends", async () => {
     let reservationId = null;
 
@@ -1142,6 +1261,28 @@ Deno.test("mlx — pinned with no size_gib refuses at once", async () => {
         //  Loading it once would measure nothing, so it is not offered.
         assert(!got.reason.includes("load it once"));
     }
+});
+
+Deno.test("mlx — a pinned load with no size_gib is refused", async () => {
+    const control = bareHarness({
+        config: { catalog: { [BARE]: { pinned: true } } },
+        sizes: remembered(BARE, 17),
+    });
+
+    await control.broker.reregister(job());
+
+    const got = await gate(control.broker, BARE);
+
+    //  The 17 GiB remembered from the MLX runner is not its size, so
+    //  no space is held for it and its load is not let through.
+    assertEquals(got.admitted, false);
+    assertEquals(control.sleeps, []);
+    assertEquals(
+        got.reason,
+        `'${BARE}' is pinned, but no space is held for it: '${BARE}' is ` +
+            `on Ollama's MLX runner and has no size_gib: ${UNSIZED_WHY}; ` +
+            UNSIZED_FIX,
+    );
 });
 
 Deno.test("mlx — a remembered reading is not its size", async () => {
