@@ -118,8 +118,8 @@ Deno.test("nvidia — one card's total is the ceiling", async () => {
 });
 
 Deno.test("nvidia — two cards leave the ceiling unknown", async () => {
-    //  Neither the sum nor one card is true of a single budget, and a
-    //  measured ceiling could not be corrected from the config.
+    //  Neither the sum nor one card is true of a single budget, and
+    //  the config can lower a measured ceiling but never raise one.
     const reading = await read(ran(TWO_CARDS));
 
     assertEquals(reading.ceilingBytes, null);
