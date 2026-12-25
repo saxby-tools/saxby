@@ -1,4 +1,5 @@
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
+import { validateConfig } from "@saxby/core";
 import {
     createReloader,
     listChangedFields,
@@ -275,6 +276,73 @@ Deno.test("reload — a failed follow-up is not a decline", async () => {
     assertEquals(h.reloader.status().declined, null);
     assertStringIncludes(h.warned[0], "broker said no");
     assertStringIncludes(h.warned[0], "Restart");
+});
+
+//  =====================================================================
+//  Client routes
+//  =====================================================================
+//  A route is read from the config on every request, so a save turns
+//  one on or off with no restart. These run the real validator, since
+//  it is what refuses a route to a model the catalog lacks, and the
+//  reload's part is to decline that file whole and keep serving.
+
+const ROUTED = { client_routes: { "grammar-check": "model-a" } };
+
+//  What the loader throws for a file the validator refuses.
+function loadErrorFor(raw) {
+    try {
+        validateConfig(raw);
+    } catch (err) {
+        return new Error(`❌ Invalid config in config.jsonc:\n${err.message}`);
+    }
+
+    throw new Error("the validator accepted a config it should refuse");
+}
+
+Deno.test("reload — a client route goes on and off with a save", async () => {
+    const h = harness({ config: validateConfig(testConfig()) });
+
+    h.save(validateConfig(testConfig(ROUTED)));
+
+    const on = await h.reloader.reload();
+
+    assertEquals(on.outcome, RELOAD_APPLIED);
+    assertEquals(on.changed, ["client_routes"]);
+    assertEquals(h.reloader.current().config.client_routes, {
+        "grammar-check": "model-a",
+    });
+
+    h.save(validateConfig(testConfig()));
+
+    const off = await h.reloader.reload();
+
+    assertEquals(off.outcome, RELOAD_APPLIED);
+    assertEquals(off.changed, ["client_routes"]);
+    assertEquals(h.reloader.current().config.client_routes, {});
+});
+
+Deno.test("reload — a route to a missing model is declined", async () => {
+    const h = harness({ config: validateConfig(testConfig(ROUTED)) });
+    const before = h.reloader.current();
+
+    //  The route is pointed at a model the catalog does not hold.
+    h.save(loadErrorFor(testConfig({
+        client_routes: { "grammar-check": "model-b" },
+    })));
+
+    const got = await h.reloader.reload();
+
+    assertEquals(got.outcome, RELOAD_DECLINED);
+    assertStringIncludes(got.reason, "client_routes.grammar-check 'model-b'");
+    assertStringIncludes(got.reason, "is not in the catalog");
+
+    //  The route that worked keeps working.
+    assert(h.reloader.current() === before);
+    assertEquals(before.config.client_routes, { "grammar-check": "model-a" });
+    assertStringIncludes(
+        h.reloader.status().declined.reason,
+        "client_routes.grammar-check",
+    );
 });
 
 //  =====================================================================
