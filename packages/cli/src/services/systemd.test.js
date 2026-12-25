@@ -1,4 +1,4 @@
-import { assertEquals, assertThrows } from "@std/assert";
+import { assertEquals, assertStringIncludes, assertThrows } from "@std/assert";
 import { SystemdAdapter } from "./systemd.js";
 
 //  =====================================================================
@@ -12,20 +12,40 @@ import { SystemdAdapter } from "./systemd.js";
 
 const PLAIN_BINARY = "/opt/fixture/bin/saxbyd";
 
-//  Paths that hold what systemd reads specially, one kind each and
-//  then all at once.
-const ODD_PATHS = [
+//  Paths that hold what systemd reads specially and still takes as
+//  the path of a program, one kind each and then all at once.
+const ODD_PROGRAMS = [
     "/opt/100%local/bin/saxbyd",
     "/opt/50%/saxbyd",
     "/opt/%h/%u/%%/saxbyd",
     "/opt/two words/saxbyd",
-    '/opt/q"uote/saxbyd',
-    "/opt/back\\slash/saxbyd",
-    "/opt/ends-with-backslash\\",
     "/opt/pay$roll/${HOME}/$$/saxbyd",
-    "/opt/new\nline/saxbyd",
-    "/opt/car\rriage/saxbyd",
-    '/opt/all of "them"\\100%/$x/new\nline/saxbyd',
+    "/opt/semi;colon/saxbyd",
+    "/opt/café/日本/saxbyd",
+    "/opt/all of them 100%/$x;/saxbyd",
+];
+
+//  What systemd will not have in a program's path, and what the
+//  refusal calls each (string_is_safe in systemd's source, v257).
+const REFUSED_PROGRAMS = [
+    ['/opt/q"uote/saxbyd', "a double quote"],
+    ["/opt/it's here/saxbyd", "an apostrophe"],
+    ["/opt/back\\slash/saxbyd", "a backslash"],
+    ["/opt/ta\tb/saxbyd", "a tab"],
+    ["/opt/new\nline/saxbyd", "a line break"],
+    ["/opt/car\rriage/saxbyd", "a line break"],
+    ["/opt/bell\x07/saxbyd", "a control character"],
+    ["/opt/del\x7f/saxbyd", "a control character"],
+];
+
+//  A forwarded folder may hold all of those: systemd takes them in an
+//  Environment= value. So every odd path of either kind, and all of
+//  it at once.
+const ODD_FOLDERS = [
+    ...ODD_PROGRAMS,
+    ...REFUSED_PROGRAMS.map(([path]) => path),
+    "/opt/ends-with-backslash\\",
+    '/opt/all of "them"\\100%/$x/it\'s/new\nline',
 ];
 
 //  What each escape this file writes inside double quotes stands for.
@@ -196,7 +216,7 @@ Deno.test("systemd unit — a dollar sign is written as it came", () => {
 });
 
 Deno.test("systemd unit — the program's path reads back as given", () => {
-    for (const binary of [PLAIN_BINARY, ...ODD_PATHS]) {
+    for (const binary of [PLAIN_BINARY, ...ODD_PROGRAMS]) {
         const unit = render({ binary });
 
         assertEquals(readBack(valueOf(unit, "ExecStart")), binary);
@@ -204,7 +224,83 @@ Deno.test("systemd unit — the program's path reads back as given", () => {
 });
 
 Deno.test("systemd unit — a forwarded folder reads back as given", () => {
-    for (const folder of ["/srv/fixture", ...ODD_PATHS]) {
+    for (const folder of ["/srv/fixture", ...ODD_FOLDERS]) {
+        const unit = render({ environment: { XDG_CONFIG_HOME: folder } });
+
+        assertEquals(
+            readBack(valueOf(unit, "Environment")),
+            `XDG_CONFIG_HOME=${folder}`,
+        );
+    }
+});
+
+//  =====================================================================
+//  A program systemd will not run
+//  =====================================================================
+//  systemd reads the program's path out of its quotes and then turns
+//  the unit down if the path holds a quote of either kind, a
+//  backslash or a control character. No escaping gets such a path
+//  through, so no unit is made for one: install stops with the
+//  reason, where it once wrote the unit and left systemd to refuse
+//  it.
+
+Deno.test("systemd unit — a program systemd will not run gets no unit", () => {
+    for (const [binary, what] of REFUSED_PROGRAMS) {
+        const error = assertThrows(() => render({ binary }), Error);
+
+        assertStringIncludes(
+            error.message,
+            `cannot run as a systemd service: its path holds ${what}.`,
+            binary,
+        );
+    }
+});
+
+Deno.test("systemd unit — the refusal, letter for letter", () => {
+    const error = assertThrows(
+        () => render({ binary: "/opt/it's here/saxbyd" }),
+        Error,
+    );
+
+    assertEquals(
+        error.message,
+        `"/opt/it's here/saxbyd" cannot run as a systemd service: its ` +
+            `path holds an apostrophe.\n` +
+            `   systemd does not start a program whose path holds a ` +
+            `quote, an apostrophe, a backslash or a control character, ` +
+            `such as a tab or a line break.\n` +
+            `   Link or move the program to a path with none of them, ` +
+            `and pass that path with --bin.`,
+    );
+});
+
+Deno.test("systemd unit — the refusal shows a line break in the path", () => {
+    //  Printed raw, the break would cut the message in two.
+    const error = assertThrows(
+        () => render({ binary: "/opt/new\nline/saxbyd" }),
+        Error,
+    );
+
+    assertStringIncludes(error.message, '"/opt/new\\nline/saxbyd" cannot');
+});
+
+Deno.test("systemd unit — the program is judged before any folder", () => {
+    //  A folder with the same character is fine, and is not what the
+    //  message is about.
+    const error = assertThrows(
+        () =>
+            render({
+                binary: "/opt/it's/saxbyd",
+                environment: { XDG_CONFIG_HOME: '/srv/q"uote' },
+            }),
+        Error,
+    );
+
+    assertStringIncludes(error.message, "an apostrophe");
+});
+
+Deno.test("systemd unit — only the program's path is held to the rule", () => {
+    for (const [folder] of REFUSED_PROGRAMS) {
         const unit = render({ environment: { XDG_CONFIG_HOME: folder } });
 
         assertEquals(
