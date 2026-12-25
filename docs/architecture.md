@@ -121,18 +121,21 @@ once the guard has let it through:
 5. **Select.** The first candidate whose context window fits wins.
    Requests nothing can serve are refused with a 400 here, without
    touching the backend.
-6. **Gate** ([`memory/broker.js`](../packages/llm-router/src/memory/broker.js)).
+6. **Record.** The decision is queued for the log, before any wait
+   at the gate. The row says nothing yet about what Saxby adds to the
+   body. A request refused at step 1 or 5 is recorded and closed
+   there.
+7. **Gate** ([`memory/broker.js`](../packages/llm-router/src/memory/broker.js)).
    Only while a `saxby reserve` job holds memory, and only for a model
    that is not loaded: wait until it fits, or answer 503. With no job
-   held this is one synchronous check. See
-   [Memory broker](memory-broker.md).
-7. **Rewrite.** Only now is the body made what goes upstream: the
+   held this is one synchronous check, and the load is noted in the
+   broker's ledger in the same turn, with nothing awaited between the
+   two. See [Memory broker](memory-broker.md).
+8. **Rewrite.** Only now is the body made what goes upstream: the
    client's defaults, the `/command` strip, the model's
-   `system_prefix`, the time note and the audio move. A request
-   stopped at step 5 or 6 is never rewritten.
-8. **Record.** The decision is queued for the log, with what step 7
-   added. A request stopped at step 1, 5 or 6 is recorded as it stops,
-   with nothing added.
+   `system_prefix`, the time note and the audio move. Then the row is
+   told what was added. A request stopped at step 5 or 7 is never
+   rewritten, so its row never says anything was.
 9. **Proxy.** The request goes upstream with only `Content-Type` and
    `Authorization`, asking the backend to report token usage.
 10. **Observe**
@@ -146,7 +149,7 @@ once the guard has let it through:
 `saxby/<model>` and other model names skip steps 3 to 5 but are still
 recorded, as `bypass` and `raw`.
 
-In all three modes, the last change step 7 makes to the body is to
+In all three modes, the last change step 8 makes to the body is to
 move each message's audio parts ahead of its other parts
 ([`pipeline/audio-first.js`](../packages/llm-router/src/pipeline/audio-first.js)).
 It runs after the `/command` strip, the catalog's `system_prefix` and
@@ -183,16 +186,18 @@ body names ([Memory broker](memory-broker.md#which-paths-are-gated)).
 through Deno's built-in `node:sqlite`, so there is no dependency and
 nothing that complicates cross-compiling.
 
-**Two-phase.** A row is inserted when the request goes upstream, or
-when Saxby stops it, and updated when the response finishes. A row
-that never got its update is a request that never finished, which is
-worth counting. A request waiting at the memory gate has no row until
-the gate answers; its wait is a row in `memory_events` meanwhile.
+**Two-phase.** A row is inserted when the decision is made and
+updated when the response finishes. A row that never got its update
+is a request that never finished, which is worth counting: a request
+still waiting at the memory gate when saxbyd stops leaves one. One
+more update comes between the two, when the body goes upstream: what
+Saxby added to it. Until then the row says nothing was added.
 
 **Off the request path.** `DatabaseSync` is synchronous, so writes
 are queued and flushed in batches — every 50 rows or 500 ms,
-whichever comes first — in one transaction. The insert and the update
-share one queue, so an update can never land before its row exists.
+whichever comes first — in one transaction. The insert and both
+updates share one queue, so an update can never land before its row
+exists.
 On `SIGINT` or `SIGTERM` the queue is flushed before exit.
 
 The flush itself runs on the event loop, from a timer or from the
