@@ -32,6 +32,7 @@
 
 import { formatGib, gibToBytes, RUNNER_MLX } from "@saxby/core";
 import { computeBudget, decideLoad, decideReservation } from "./budget.js";
+import { resolveCeiling } from "./ceiling.js";
 import { createLedger } from "./ledger.js";
 
 //  How often a waiting job or load looks again.
@@ -133,26 +134,6 @@ function sleepFor(ms, signal) {
 
         signal?.addEventListener("abort", finish, { once: true });
     });
-}
-
-//  The probe's measurement wins; memory.ceiling_gib only fills a gap.
-function readCeiling(reading, memory) {
-    if (reading.ceilingBytes !== null) {
-        return {
-            ceilingBytes: reading.ceilingBytes,
-            ceilingSource: reading.ceilingSource,
-        };
-    }
-
-    if (memory.ceiling_gib !== undefined) {
-        return {
-            ceilingBytes: gibToBytes(memory.ceiling_gib),
-            ceilingSource: `memory.ceiling_gib, because ` +
-                reading.ceilingSource,
-        };
-    }
-
-    return { ceilingBytes: null, ceilingSource: reading.ceilingSource };
 }
 
 /**
@@ -375,6 +356,10 @@ export function createBroker(options) {
     const warn = options.warn ?? ((message) => console.warn(message));
 
     const marginBytes = gibToBytes(memory.margin_gib);
+
+    //  Whether memory.ceiling_gib may lower what the probe measures.
+    //  The probe says, since the answer is its platform's (ceiling.js).
+    const configLowers = options.probe?.configLowersCeiling === true;
     const heartbeatMs = memory.heartbeat_interval_s * MS_PER_S;
     const defaultWaitMs = memory.wait_timeout_s * MS_PER_S;
 
@@ -676,7 +661,7 @@ export function createBroker(options) {
             .map((row) => sizeRow(row, runners));
 
         return computeBudget({
-            ...readCeiling(machine.reading, memory),
+            ...resolveCeiling(machine.reading, memory, configLowers),
             marginBytes,
             pinned: pinnedTerms,
             loaded: others,
