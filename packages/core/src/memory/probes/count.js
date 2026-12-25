@@ -4,10 +4,11 @@
 //  The Linux probes read numbers from a program's output and from
 //  kernel files. A number that is wrong on the high side is the worst
 //  thing a probe can report: the broker would admit jobs against
-//  memory that is not there, and a measured ceiling always wins over
-//  memory.ceiling_gib, so the config could not bring it down. An
-//  unknown costs a line of config instead. So a count is taken only
-//  when all of this holds, and is unknown otherwise:
+//  memory that is not there, and nothing would say so. The config can
+//  lower a measured ceiling, but only for someone who already knows
+//  the number is wrong. An unknown asks for a line of config out loud
+//  instead. So a count is taken only when all of this holds, and is
+//  unknown otherwise:
 //
 //    digits only       no sign, no unit, no exponent, nothing a probe
 //                      did not ask for.
