@@ -59,21 +59,32 @@
 //  keeps nvidia-smi somewhere else gets an unknown that names this
 //  path, and memory.ceiling_gib fills the gap.
 //
-//  ONE AT A TIME, AND NONE LEFT RUNNING. An nvidia-smi that gives no
+//  ONE AT A TIME, AND STOPPED WHEN STUCK. An nvidia-smi that gives no
 //  answer in time is sent SIGTERM, then SIGKILL after a short grace,
 //  by its own handle. Readings that overlap share one run. A program
 //  stuck inside the driver can outlive SIGKILL; while it does, no
 //  other is started, so a card that has dropped off the bus collects
 //  one stuck process and not one per reading (createRunner).
 //
+//  A reading made while a stuck one is there is marked
+//  `ceilingBlocked`: the card was not looked at. Before this rule a
+//  fresh nvidia-smi was started at every reading and might have
+//  answered, so the broker must not treat "did not look" as it treats
+//  "looked and failed": it does not let memory.ceiling_gib stand in
+//  for a blocked reading, except held to a total measured earlier
+//  (router memory/ceiling.js).
+//
 //  ONE MORE TRY. A run that gives no answer in time, or exits with an
-//  error, is run once more inside the same reading, since a card
-//  woken from sleep answers the second time. A reading that fails
-//  both times is marked `ceilingTransient`: the next may work, so the
-//  broker says "try again" and not "set memory.ceiling_gib". A total
-//  from an earlier reading is never kept to stand in for a failed
-//  one. A program that is missing, or output that cannot be read,
-//  gets no second try and no mark: it would say the same again.
+//  error, is run once more inside the same reading: a card woken from
+//  sleep may need longer than the limit once. Whether it then answers
+//  the second time is for the run on hardware to show. A reading that
+//  fails both times is marked `ceilingTransient`: the next job reads
+//  again, so the broker says to try again, and to set
+//  memory.ceiling_gib if it keeps failing. This probe keeps no total
+//  from one reading to the next. A program that is missing, or output
+//  that cannot be read, gets no second try and no mark: it would say
+//  the same again. Neither does a run beside a stuck program, which
+//  would start nothing.
 
 import { BYTES_PER_MIB, formatGib } from "../units.js";
 import { MAX_CARD_BYTES, parseCount, quote } from "./count.js";
@@ -104,10 +115,13 @@ const SIGKILL = "SIGKILL";
 //  What a wait resolves to when its time ran out first.
 const NO_ANSWER = Symbol("no answer");
 
-//  Why no program is started while one that outlived SIGKILL is still
-//  there. A second one would only get stuck beside it.
-const NOT_STARTED = "was not started: the one before it gave no answer " +
-    "and is still running after SIGKILL";
+//  What is said of a program that is still there after both signals.
+const STILL_RUNNING = "is still running after SIGKILL";
+
+//  Why no program is started while one that was not stopped is still
+//  there: a second one would only get stuck beside it. The sentence
+//  ends with what is known of the first (describeLeftBehind).
+const NOT_STARTED = "was not started: the one before it gave no answer and";
 
 const FIELDS_PER_CARD = 2;
 
@@ -176,9 +190,11 @@ function firstLine(text) {
 
 //  `transient` says the same run may work next time: the program was
 //  there and allowed, and gave no answer. One that is missing, or off
-//  the run list, fails the same way every time.
-function failedRun(problem, transient = false) {
-    return { code: -1, stdout: "", stderr: "", problem, transient };
+//  the run list, fails the same way every time. `stuck` says a
+//  program that could not be stopped is still there, so nothing is
+//  started until it goes.
+function failedRun(problem, transient = false, stuck = false) {
+    return { code: -1, stdout: "", stderr: "", problem, transient, stuck };
 }
 
 function describeStartError(err) {
@@ -228,12 +244,32 @@ async function endsWithin(ended, ms) {
     return first !== NO_ANSWER;
 }
 
+//  Sends a program a signal by its own handle. Returns null when it
+//  was sent, and when the program had already exited, which Deno
+//  reports by throwing a TypeError. Any other refusal comes back by
+//  name, so that nothing is said to be "still running after SIGKILL"
+//  that was never sent one.
 function signalChild(child, signal) {
     try {
         child.kill(signal);
-    } catch {
-        //  It has already exited.
+    } catch (err) {
+        if (err instanceof TypeError) {
+            return null;
+        }
+
+        return err.name;
     }
+
+    return null;
+}
+
+//  What is known of a program that is still there after its graces.
+function describeLeftBehind(killRefusal) {
+    if (killRefusal === null) {
+        return STILL_RUNNING;
+    }
+
+    return `is still running: SIGKILL could not be sent (${killRefusal})`;
 }
 
 function readOutput(output) {
@@ -245,6 +281,7 @@ function readOutput(output) {
         stderr: decoder.decode(output.stderr),
         problem: null,
         transient: false,
+        stuck: false,
     };
 }
 
@@ -272,7 +309,7 @@ function readOutput(output) {
  *     Injected by tests.
  * @returns {(path: string, args: string[]) => Promise<{ code: number,
  *     stdout: string, stderr: string, problem: string | null,
- *     transient: boolean }>}
+ *     transient: boolean, stuck: boolean }>}
  */
 export function createRunner(start = startProgram, limits = {}) {
     const timeoutMs = limits.timeoutMs ?? TIMEOUT_MS;
@@ -281,11 +318,14 @@ export function createRunner(start = startProgram, limits = {}) {
     //  The run in flight, or null.
     let running = null;
 
-    //  True while a program that outlived SIGKILL is still there.
-    let leftBehind = false;
+    //  What is known of a program that is still there after its
+    //  graces, or null while there is none.
+    let leftBehind = null;
 
     //  Stops a program that ran out of time: asked first, then made
-    //  to. `ended` settles when the program is gone.
+    //  to. `ended` settles when the program's output closes, which
+    //  for a program that starts no children of its own, as
+    //  nvidia-smi does not, is when it is gone.
     async function stopChild(child, ended) {
         signalChild(child, SIGTERM);
 
@@ -293,32 +333,32 @@ export function createRunner(start = startProgram, limits = {}) {
             return;
         }
 
-        signalChild(child, SIGKILL);
+        const killRefusal = signalChild(child, SIGKILL);
 
         if (await endsWithin(ended, graceMs)) {
             return;
         }
 
-        leftBehind = true;
+        leftBehind = describeLeftBehind(killRefusal);
 
         ended.then(() => {
-            leftBehind = false;
+            leftBehind = null;
         });
     }
 
     function describeNoAnswer() {
         const waited = `gave no answer in ${timeoutMs / MS_PER_S} s`;
 
-        if (leftBehind) {
-            return `${waited} and is still running after SIGKILL`;
+        if (leftBehind !== null) {
+            return `${waited} and ${leftBehind}`;
         }
 
         return waited;
     }
 
     async function runOnce(path, args) {
-        if (leftBehind) {
-            return failedRun(NOT_STARTED, true);
+        if (leftBehind !== null) {
+            return failedRun(`${NOT_STARTED} ${leftBehind}`, true, true);
         }
 
         let child;
@@ -341,7 +381,7 @@ export function createRunner(start = startProgram, limits = {}) {
         if (first === NO_ANSWER) {
             await stopChild(child, ended);
 
-            return failedRun(describeNoAnswer(), true);
+            return failedRun(describeNoAnswer(), true, leftBehind !== null);
         }
 
         if (first.error !== null) {
@@ -401,10 +441,27 @@ function isTransient(result) {
     return result.code !== 0;
 }
 
-//  A reading with both halves unknown, for one reason. `transient`
-//  marks one that failed this time only, so the broker says "try
-//  again" where it would say the ceiling is not set.
-function unreadReading(reason, transient) {
+//  Whether to run once more inside the same reading: the run failed
+//  in a way the next may not, and no stuck program is in the way.
+//  Beside a stuck one the runner starts nothing, so a second try
+//  would not be one, and "tried twice" would not be true.
+function shouldRunAgain(result) {
+    if (result.stuck) {
+        return false;
+    }
+
+    return isTransient(result);
+}
+
+//  A reading with both halves unknown, for one reason, marked by what
+//  kind of unknown it is (MemoryReading in probes/index.js):
+//
+//    ceilingBlocked    a stuck program is in the way, and the card was
+//                      not looked at or gave nothing.
+//    ceilingTransient  the card was looked at and the look failed this
+//                      time; the next reading looks again.
+//    neither           it would fail the same way every time.
+function unreadReading(reason, result) {
     const reading = {
         ceilingBytes: null,
         ceilingSource: reason,
@@ -412,11 +469,15 @@ function unreadReading(reason, transient) {
         usedSource: reason,
     };
 
-    if (!transient) {
-        return reading;
+    if (result.stuck) {
+        return { ...reading, ceilingBlocked: true };
     }
 
-    return { ...reading, ceilingTransient: true };
+    if (isTransient(result)) {
+        return { ...reading, ceilingTransient: true };
+    }
+
+    return reading;
 }
 
 function readCeiling(cards) {
@@ -553,10 +614,12 @@ export class NvidiaMemoryProbe {
      *
      * A run that gives no answer in time, or exits with an error, is
      * tried once more before the reading is called unknown: a card
-     * woken from sleep can take longer than the limit, and answers at
-     * once the second time. If that fails too, the reading carries
-     * `ceilingTransient`, since the next reading may still work. No
-     * total is kept from an earlier reading to stand in for this one.
+     * woken from sleep may need longer than the limit once. If that
+     * fails too, the reading carries `ceilingTransient`, since the
+     * next reading looks again. A reading with a stuck program in the
+     * way carries `ceilingBlocked` instead, and is not tried again
+     * beside it. This probe keeps no total from an earlier reading to
+     * stand in for this one.
      * @param {typeof runProgram} [run] - Injected by tests.
      * @returns {Promise<import("./index.js").MemoryReading>}
      */
@@ -564,7 +627,7 @@ export class NvidiaMemoryProbe {
         let result = await run(NVIDIA_SMI_PATH, QUERY_ARGS);
         let tries = 1;
 
-        if (isTransient(result)) {
+        if (shouldRunAgain(result)) {
             result = await run(NVIDIA_SMI_PATH, QUERY_ARGS);
             tries = 2;
         }
@@ -574,7 +637,7 @@ export class NvidiaMemoryProbe {
         if (failure !== null) {
             const reason = tries > 1 ? `${failure}, tried twice` : failure;
 
-            return unreadReading(reason, isTransient(result));
+            return unreadReading(reason, result);
         }
 
         const cards = parseCards(result.stdout);
