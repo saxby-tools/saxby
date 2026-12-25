@@ -25,7 +25,7 @@ Deno.test("Linux reports usage but never a ceiling", async () => {
 
     assertEquals(reading, {
         ceilingBytes: null,
-        ceilingSource: "no Linux GPU probe yet",
+        ceilingSource: "no NVIDIA driver and no AMD device was found at start",
         usedBytes: (65536000 - 40000000) * 1024,
         usedSource: "meminfo MemTotal - MemAvailable",
     });

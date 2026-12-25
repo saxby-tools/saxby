@@ -1,24 +1,25 @@
 //  =====================================================================
-//  Linux memory probe (minimal)
+//  Linux memory probe (the fallback)
 //  =====================================================================
-//  Proves the probe's shape on Linux, nothing more. It reads
-//  /proc/meminfo, a file read, so saxbyd starts no program for it.
+//  The probe for a Linux machine where neither GPU probe applies: no
+//  NVIDIA driver (probes/nvidia.js) and no AMD device (probes/amd.js)
+//  was found when the probe was picked. It reads /proc/meminfo, a
+//  file read, so saxbyd starts no program for it.
 //
 //  It reports usage (MemTotal minus MemAvailable) but never a
-//  ceiling, because nothing in /proc/meminfo is one:
-//
-//    a GPU card      its memory is separate and fixed. A future
-//                    NVIDIA probe would read nvidia-smi; an AMD one,
-//                    the amdgpu sysfs files.
-//    Strix Halo      the GPU's share is set at boot with kernel
-//                    parameters (AGENTS.md). A future probe would read
-//                    the GTT size the kernel reports.
+//  ceiling, because nothing in /proc/meminfo is one. That file is
+//  about system RAM, and Saxby has no reading of this machine's GPU:
+//  an Intel chip, a card on a driver it does not read, or none.
 //
 //  Calling MemTotal the ceiling would budget the whole machine as GPU
 //  memory. So the ceiling is unknown, and memory.ceiling_gib in the
 //  config supplies it; without that, the broker refuses every job.
 
 const MEMINFO_PATH = "/proc/meminfo";
+
+//  Said at boot and in every refusal, so it names what to look at. The
+//  probe is picked once: a driver loaded later needs a restart.
+const NO_CEILING = "no NVIDIA driver and no AMD device was found at start";
 
 //  /proc/meminfo says "kB" but means KiB.
 const BYTES_PER_MEMINFO_KB = 1024;
@@ -62,19 +63,20 @@ function readUsage(fields) {
 }
 
 /**
- * The Linux probe: usage from /proc/meminfo and never a ceiling, for
- * the reasons in this file's header. Static only, so MEMORY_PROBES
- * holds the class itself and nothing is constructed.
+ * The Linux fallback probe: usage from /proc/meminfo and never a
+ * ceiling, for the reasons in this file's header. Static only, so
+ * MEMORY_PROBES holds the class itself and nothing is constructed.
  */
 export class LinuxMemoryProbe {
     /** The short name code picks this probe by. */
     static id = "linux";
 
     /** The name shown to people. */
-    static displayName = "Linux (minimal)";
+    static displayName = "Linux (no GPU read)";
 
     /**
-     * Whether this is the probe for the running OS.
+     * Whether this is the probe for the running OS. True on every
+     * Linux machine, so MEMORY_PROBES lists it after the GPU probes.
      * @returns {boolean}
      */
     static isSupported() {
@@ -92,7 +94,7 @@ export class LinuxMemoryProbe {
     static async read(readText = Deno.readTextFile) {
         const ceiling = {
             ceilingBytes: null,
-            ceilingSource: "no Linux GPU probe yet",
+            ceilingSource: NO_CEILING,
         };
 
         let text;
