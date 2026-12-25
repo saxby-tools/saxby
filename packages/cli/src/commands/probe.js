@@ -23,6 +23,11 @@
 //  Every one of them once read "lexical tiers matched", which was
 //  false for the global fallback with Tier 3 off, for a client route
 //  and for a refusal.
+//
+//  When Tier 3 is off, the row also passes on the reason saxbyd
+//  recorded for it, word for word. The daemon tells a config that
+//  asks for no Tier 3 from one whose Tier 3 did not start, and a row
+//  that only said "off" left the reader to guess which.
 
 import { Command } from "@cliffy/command";
 import {
@@ -50,12 +55,18 @@ const TIER_TAGS = "2";
 const TIER_FALLBACK = "fallback";
 const TIER_REFUSED = "refused";
 
+//  `tier` on the entry of an explain answer's `abstentions` that
+//  Tier 3 wrote. A number there, where `decision.tier` is read as
+//  text.
+const ABSTAINED_TIER_3 = 3;
+
 //  Why a decision has no Tier 3 score, by the tier that made it. The
 //  first five never reach Tier 3. The fallback does reach it, and
 //  comes back with no result only when this saxbyd runs no Tier 3:
 //  the config asks for none, there is nothing to match or no decision
 //  log to keep the vectors in, or the embedder did not answer when
-//  saxbyd warmed it.
+//  saxbyd warmed it. The daemon's own reason, added to the row, says
+//  whether the config asked (findTier3Reason).
 const NO_SCORE_REASONS = new Map([
     [TIER_BYPASS, "saxby/<model> skips routing"],
     [TIER_RAW, "a model asked for by name skips routing"],
@@ -117,15 +128,61 @@ async function explain(baseUrl, prompt) {
     return await response.json();
 }
 
-function describeNoScore(tier) {
-    return NO_SCORE_REASONS.get(tier) ?? NO_SCORE_UNKNOWN;
+/**
+ * The reason Tier 3 recorded on an explain answer, or null. Read
+ * with care, since the answer is another program's: an older saxbyd
+ * may send no list, and nothing but text is passed on to a row.
+ */
+function findTier3Reason(result) {
+    const abstentions = result.abstentions;
+
+    if (!Array.isArray(abstentions)) {
+        return null;
+    }
+
+    for (const abstention of abstentions) {
+        if (abstention?.tier !== ABSTAINED_TIER_3) {
+            continue;
+        }
+
+        if (typeof abstention.reason !== "string") {
+            continue;
+        }
+
+        return abstention.reason;
+    }
+
+    return null;
+}
+
+/**
+ * Why a decision has no Tier 3 score. For the fallback, saxbyd's own
+ * reason for Tier 3 follows when the answer carries one. No other
+ * tier takes it: Tier 3 never ran for them, so its reason would not
+ * be theirs.
+ */
+function describeNoScore(tier, result) {
+    const why = NO_SCORE_REASONS.get(tier) ?? NO_SCORE_UNKNOWN;
+
+    if (tier !== TIER_FALLBACK) {
+        return why;
+    }
+
+    const recorded = findTier3Reason(result);
+
+    if (recorded === null) {
+        return why;
+    }
+
+    return `${why}: ${recorded}`;
 }
 
 /**
  * One line of probe output for one answer from /saxby/v1/explain: the
  * prompt, then the tier, persona, score and margin. A decision with
- * no Tier 3 score says why it has none, and a refused one prints the
- * message the client would get. A refusal is checked first: its
+ * no Tier 3 score says why it has none, with saxbyd's own reason
+ * when Tier 3 is off, and a refused one prints the message the
+ * client would get. A refusal is checked first: its
  * answer never carries a score, even when Tier 3 ran before it.
  * @param {string} prompt - What was asked, cut to the column's width.
  * @param {Object} result - The explain answer.
@@ -145,7 +202,7 @@ export function formatRow(prompt, result) {
 
     if (!semantic) {
         return `${head}tier ${tier.padEnd(9)} ` +
-            `(no score — ${describeNoScore(tier)})`;
+            `(no score — ${describeNoScore(tier, result)})`;
     }
 
     if (semantic.error) {
