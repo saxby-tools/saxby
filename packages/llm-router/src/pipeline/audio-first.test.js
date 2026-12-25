@@ -217,11 +217,14 @@ Deno.test("audio — the trace hears the count, and only of a move", () => {
 //  ---------------------------------------------------------------------
 //  What reads the text does not notice
 //  ---------------------------------------------------------------------
-//  The prompt hash, the conversation key and the message_seen hashes
-//  are all made from readMessageContent's text (prefix/apply.js,
-//  routes/v1/chat.js). The time note depends on a message hashing the
-//  same on every turn, so a move must change neither the text nor the
-//  counts routing reads.
+//  The prompt hash is made from readMessageContent's text
+//  (routes/v1/chat.js). The conversation key and the message_seen
+//  hashes are made from that text and from the message's other parts
+//  (prefix/apply.js). The time note depends on a message hashing the
+//  same on every turn, so a move must change neither the text, nor
+//  the counts routing reads, nor which other parts the message holds.
+//  Their order may change, a clip ahead of an image, and the hash
+//  does not read it (prefix/apply.test.js).
 
 Deno.test("audio — a moved message reads as the same text and counts", () => {
     const layouts = [
@@ -252,5 +255,8 @@ Deno.test("audio — the conversation reads the same before and after", () => {
 
     assertEquals(moveAudioFirst(body), 2);
     assertEquals(readConversation(body), before);
-    assertEquals(before, ["transcribe this", "and\nthis"]);
+    assertEquals(before, [
+        { text: "transcribe this", media: [CLIP_A] },
+        { text: "and\nthis", media: [CLIP_B] },
+    ]);
 });

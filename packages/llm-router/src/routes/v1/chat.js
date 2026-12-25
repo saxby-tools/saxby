@@ -247,7 +247,8 @@ function applySystemPrefix(body, targetModel, config) {
  * @param {boolean} context.rename - whether the body takes that name
  * @param {{ index: number, text: string } | null} context.strip - the
  *     message a /command was read from, and its text without it
- * @param {string[]} context.conversation - from readConversation
+ * @param {Array<{ text: string, media: Object[] }>} context.conversation
+ *     - from readConversation
  * @param {string} context.receivedAt - the request's arrival, ISO
  * @returns {Promise<{ systemPrefix: string | null,
  *     clientDefaults: Object | null,
@@ -590,10 +591,14 @@ export function registerChatRoutes(app) {
                 }
             }
 
+            //  The size is the request before any system_prefix. The
+            //  fit check charged each candidate its own on top, and
+            //  the SKIP lines `--trace` prints give those sizes.
             if (decision.exhausted) {
                 tracer.warn(
                     `every candidate was too small for ` +
-                        `~${extracted.metrics.estimatedTokens} tokens`,
+                        `~${extracted.metrics.estimatedTokens} tokens ` +
+                        `(a model's own system_prefix counts too)`,
                 );
             }
 
@@ -602,7 +607,9 @@ export function registerChatRoutes(app) {
 
             //  The picked model's system_prefix goes on the row's
             //  estimate now that there is a model to read it from.
-            //  The fit check above weighed each candidate without it.
+            //  The fit check above charged each candidate its own,
+            //  sized by the same function (pipeline/resolve.js), so
+            //  this sum is the size it weighed for this model.
             intent = withAddedTokens(
                 extracted,
                 estimatePrefixTokens(config, targetModel),

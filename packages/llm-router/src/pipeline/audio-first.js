@@ -38,11 +38,13 @@
 //  it would be read again, and the model would meet that clip behind
 //  its text, the order that failed.
 //
-//  Nothing that reads a message's text sees a difference. The text
-//  parts keep their order among themselves, so readMessageContent
+//  Nothing that reads a message sees a difference. The text parts
+//  keep their order among themselves, so readMessageContent
 //  (extract.js) returns the same text and the same counts before and
-//  after: the prompt hash, the conversation key and the message_seen
-//  hashes do not move.
+//  after, and the prompt hash does not move. The conversation key and
+//  the message_seen hashes cover a message's other parts as well as
+//  its text, and read them in no order (prefix/apply.js), so a clip
+//  moved ahead of an image does not move them either.
 
 const PART_AUDIO = "input_audio";
 

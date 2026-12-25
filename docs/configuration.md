@@ -221,8 +221,11 @@ backend.
 one, or added as a new first message. Several local models honor
 only the first system message. Whatever was applied is recorded in
 the decision log, so a response shaped by an injected prompt is never
-invisible. Its size is added to the request's logged estimate, but
-the check that a request fits a model does not count it yet; see
+invisible. Its size counts against this model's `max_context`: a
+request is checked against each model with that model's own prefix
+added, and a long prefix leaves that much less room on every request.
+The logged estimate holds the prefix of the model that was picked;
+see
 [Fitting the context window](routing.md#fitting-the-context-window).
 
 **An embedding model must never be in the catalog.** Anything in the
@@ -493,6 +496,32 @@ prints a `NOTE` line saying so. A request Saxby refuses is not
 stamped, so it leaves no time behind: a message is first seen when a
 request that carries it is sent.
 
+A message's hash covers everything the message holds: its text, and
+every image, sound clip or other part. Two voice messages are two
+messages, and the same clip sent back on the next turn is the same
+message it was. Nothing of an image or a clip is stored, and no hash
+of one by itself: the table holds one hash for the whole message.
+Through v0.9.10 the hash covered the text alone. Every message with
+no text was then the same message, so a new conversation that opened
+with a voice message was stamped with the time of the oldest one and
+could be told it had resumed after weeks away. A message that is text
+alone hashes as it always has. One that holds an image or a clip
+hashes differently now. If an older build saw it first, it gets the
+time of the next request that carries it, once, and keeps that time.
+In a conversation that old it can then carry a later date than the
+messages after it. If it is the conversation's first message, every
+message gets the new time.
+
+Covering them means reading them. A client sends every image and clip
+in the conversation back on each turn, and with the note on Saxby
+hashes them all each time, one after another. Measured on Dec. 25,
+2026, on an M5 Max: 0.65 ms for a message with a 30-second WAV clip,
+and 11.6 ms for a conversation of twenty such messages, a request of
+24 MiB. That is about half a millisecond for each MiB of images and
+clips. Each part also costs about 13 microseconds whatever its size,
+which shows only when a message holds very many: one with 1,000 small
+parts took 14 ms. With the note off, nothing is hashed.
+
 A message with a sound clip keeps the clip first. The note goes in
 front of the message's text, behind the audio; see
 [Audio goes first](routing.md#audio-goes-first).
@@ -512,12 +541,56 @@ block by hand.
 
 Known limits, all named in the report: a user who moves zones without
 saying so; half-hour offsets; a daylight saving change inside one
-conversation; any model but Gemma 4. Two of Saxby's own: a client
-that drops the oldest message from the history is treated as a new
-conversation, so every message gets that request's time; and a client
-that states the user's zone itself (Open WebUI puts the browser's
-zone in its prompt variables) is not read yet. That is a separate
-issue once a client sends it in a header.
+conversation; any model but Gemma 4.
+
+Four more are Saxby's own. A client that drops the oldest message
+from the history is treated as a new conversation, so every message
+gets that request's time. Two conversations that open with the same
+first message are one conversation to Saxby, which knows a
+conversation by that message and nothing else: a new chat that opens
+with "hello", three weeks after another one did, has that message
+stamped with the old date on its second turn, and can be told it
+resumed after 3 weeks away. A message that holds an image or a clip
+is the same message only while the client sends that part back
+exactly as it did. If anything in the part changes between turns, the
+message is new and gets that request's time: an image URL with a
+signature that is reissued, the part's fields in another order, a
+cache marker a client moves from one message to the next. When it is
+the conversation's first message, every message is new, on every turn
+it changes, and no time away is named. No real client was checked for
+this. And a client that states the user's zone itself (Open WebUI
+puts the browser's zone in its prompt variables) is not read yet.
+That is a separate issue once a client sends it in a header.
+
+"Any model but Gemma 4" has a number for one more model. On Dec. 25,
+2026, an audio model, Voxtral Mini 3B, was sent 20 short spoken
+sentences, each as one message holding the text "Transcribe this
+audio." and the clip. The backend was a patched Ollama 0.40.26 build,
+and requests were non-streaming at temperature 0. A reply passed when
+it held at least 90% of the sentence's words.
+
+| The message held | Time note | Passed                       |
+| ---------------- | --------- | ---------------------------- |
+| text and a clip  | off       | 18 of 20, and 17 on a repeat |
+| text and a clip  | on        | 12 of 20                     |
+| a clip alone     | off       | 19 of 20                     |
+| a clip alone     | on        | 19 of 20                     |
+
+The clip-alone rows are 20 spoken questions, passed when the reply
+held the answer. In this run a spoken-only message was not hurt, and
+a message that held text and a clip was. The note's two parts were
+then sent apart, straight to the backend with the clip first. The
+note in front of the text, with no line in the system prompt, passed
+12 of 20. The line in the system prompt, with no note, passed 10 of
+20. On that backend the line also takes the place of the model's own
+default system prompt, which is added only to a request that has
+none.
+
+It was synthetic speech, one model and one run for each case, and the
+one repeat moved a count by one. The note is one setting for every
+model, the audio model included.
+[Issue #101](https://github.com/saxby-tools/saxby/issues/101) holds
+the numbers and the choices.
 
 ## Listening
 

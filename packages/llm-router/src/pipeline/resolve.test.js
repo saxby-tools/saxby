@@ -18,6 +18,7 @@
 //  Run:  deno test packages/llm-router/src/pipeline/
 
 import { assert, assertEquals } from "@std/assert";
+import { estimatePrefixTokens, withAddedTokens } from "./added-weight.js";
 import { resolveIntent, resolvePipeline, selectModel } from "./resolve.js";
 
 //  ---------------------------------------------------------------------
@@ -1119,6 +1120,300 @@ Deno.test("client route — a model outside the catalog refuses", async () => {
     assertEquals(decision.tier, "refused");
     assertEquals(decision.model, null);
     assert(decision.refusal.includes("'ghost-model' is not in the catalog"));
+});
+
+//  ---------------------------------------------------------------------
+//  The fit check counts a model's own system_prefix
+//  ---------------------------------------------------------------------
+//  A model's `system_prefix` is sent with every request to it, so it
+//  takes room in that model's window and in no other's. The check
+//  once weighed every candidate with one number, worked out before
+//  any model was picked: a request passed for a model it would
+//  overflow by the length of that model's own prefix, and the row
+//  then held an estimate above the window with no skip recorded.
+//
+//  `wordy` holds 150 tokens and its prefix takes 100 of them.
+
+const WORDY_PREFIX = "Be brief. ".repeat(40);
+const WORDY_PREFIX_TOKENS = 100;
+const WORDY_CONTEXT = 150;
+
+function prefixedConfig(overrides = {}) {
+    return makeConfig({
+        global_default_model: "roomy",
+        catalog: {
+            "wordy": {
+                name: "wordy",
+                max_context: WORDY_CONTEXT,
+                capabilities: ["TAG_CODER"],
+                system_prefix: WORDY_PREFIX,
+            },
+            "roomy": {
+                name: "roomy",
+                max_context: BIG_CONTEXT,
+                capabilities: [],
+            },
+        },
+        personas: {},
+        ...overrides,
+    });
+}
+
+Deno.test("prefix fit — the fixture's prefix is 100 tokens", () => {
+    assertEquals(
+        estimatePrefixTokens(prefixedConfig(), "wordy"),
+        WORDY_PREFIX_TOKENS,
+    );
+});
+
+//  60 tokens fit in 150. With the 100 the model's own prefix adds,
+//  they do not.
+Deno.test("prefix fit — a model too small with its prefix is skipped", () => {
+    const config = prefixedConfig();
+    const intent = { candidates: ["wordy"] };
+
+    const result = selectModel(intent, 60, config);
+
+    assertEquals(result.model, "roomy");
+    assertEquals(result.exhausted, true);
+    assertEquals(result.skipped, [
+        { modelId: "wordy", reason: "context 150 < needed 160" },
+    ]);
+});
+
+//  The chat and explain routes add the picked model's prefix to the
+//  estimate the row holds, with the two functions used here. That sum
+//  has to be the number the check weighed for the same model: a
+//  window of exactly that size takes the request, and one token less
+//  does not. Counted twice, the first of these would be skipped.
+Deno.test("prefix fit — the size weighed is the row's size", async () => {
+    const config = prefixedConfig();
+    const extracted = makeExtracted(["TAG_CODER"], { tokens: 50 });
+
+    const decision = await resolvePipeline(extracted, config);
+
+    const onTheRow = withAddedTokens(
+        extracted,
+        estimatePrefixTokens(config, decision.model),
+    ).metrics.estimatedTokens;
+
+    assertEquals(decision.model, "wordy");
+    assertEquals(decision.skipped, []);
+    assertEquals(onTheRow, WORDY_CONTEXT);
+
+    const oneMore = await resolvePipeline(
+        makeExtracted(["TAG_CODER"], { tokens: 51 }),
+        config,
+    );
+
+    assertEquals(oneMore.model, "roomy");
+    assertEquals(oneMore.skipped, [
+        { modelId: "wordy", reason: `context 150 < needed ${onTheRow + 1}` },
+    ]);
+});
+
+//  A model with no prefix is weighed as it always was.
+Deno.test("prefix fit — a model with no prefix is charged nothing", () => {
+    const config = prefixedConfig();
+    const intent = { candidates: ["roomy"] };
+
+    assertEquals(selectModel(intent, BIG_CONTEXT, config), {
+        model: "roomy",
+        skipped: [],
+    });
+});
+
+//  The last resort asks the same question of the global default and
+//  of every model it may fall back to.
+Deno.test("prefix fit — the last resort counts the prefix too", () => {
+    const config = prefixedConfig({ global_default_model: "wordy" });
+
+    config.catalog["tiny-coder"] = {
+        name: "tiny-coder",
+        max_context: 100,
+        capabilities: ["TAG_CODER"],
+    };
+
+    const intent = { candidates: ["tiny-coder"] };
+
+    //  120 tokens: too many for `tiny-coder`, and for the default once
+    //  its prefix is on them. `roomy` claims nothing and no persona
+    //  names it, so with `wordy` as the default it is held back.
+    const refused = selectModel(intent, 120, config);
+
+    assertEquals(refused.model, null);
+
+    config.catalog.roomy.capabilities = ["TAG_DATA"];
+
+    const moved = selectModel(intent, 120, config);
+
+    assertEquals(moved.model, "roomy");
+    assertEquals(moved.exhausted, true);
+});
+
+//  A refusal that gave only the request's size and the largest window
+//  would read as a mistake here: 60 tokens, and a window of 150.
+Deno.test("prefix fit — a refusal says the prefix is why", () => {
+    const config = prefixedConfig({ global_default_model: "wordy" });
+
+    delete config.catalog.roomy;
+
+    const result = selectModel({ candidates: ["wordy"] }, 60, config);
+
+    assertEquals(result.model, null);
+    assertEquals(result.skipped, [
+        { modelId: "wordy", reason: "context 150 < needed 160" },
+    ]);
+
+    assertEquals(
+        result.refusal,
+        "No model in this Saxby catalog fits a request of about 60 " +
+            "tokens. The largest context window in the catalog is 150. " +
+            "A model's own system_prefix is counted with the request, " +
+            "which makes it about 160 tokens for 'wordy'.",
+    );
+});
+
+//  With no prefix in the way the refusal is word for word what it was.
+Deno.test("prefix fit — a refusal without one says nothing of it", () => {
+    const config = prefixedConfig({ global_default_model: "wordy" });
+
+    delete config.catalog.roomy;
+
+    const result = selectModel({ candidates: ["wordy"] }, 5000, config);
+
+    assertEquals(
+        result.refusal,
+        "No model in this Saxby catalog fits a request of about 5000 " +
+            "tokens. The largest context window in the catalog is 150.",
+    );
+});
+
+//  The added sentence is for a model its prefix ALONE ruled out. A
+//  model that cannot see the image was never going to take the
+//  request, and naming its prefix as the reason would send whoever
+//  reads the refusal to shorten a prefix that is not in the way.
+Deno.test("prefix fit — a model short a requirement is not named", () => {
+    const config = prefixedConfig({ global_default_model: "wordy" });
+
+    delete config.catalog.roomy;
+
+    const result = selectModel({ candidates: [] }, 60, config, [
+        "TAG_VISION",
+    ]);
+
+    assertEquals(
+        result.refusal,
+        "No model in this Saxby catalog fits a request of about 60 " +
+            "tokens and claims TAG_VISION. The largest context window " +
+            "in the catalog is 150.",
+    );
+});
+
+//  Two models ruled out by their prefixes are named in name order,
+//  whichever the catalog lists first. Catalog key order must never
+//  change what Saxby says, any more than what it picks.
+Deno.test("prefix fit — the models named do not follow key order", () => {
+    const wordy = {
+        max_context: WORDY_CONTEXT,
+        capabilities: ["TAG_CODER"],
+        system_prefix: WORDY_PREFIX,
+    };
+
+    const orders = [["alpha", "zeta"], ["zeta", "alpha"]];
+
+    for (const order of orders) {
+        const catalog = {};
+
+        for (const name of order) {
+            catalog[name] = { name, ...wordy };
+        }
+
+        const config = prefixedConfig({
+            global_default_model: "alpha",
+            catalog,
+        });
+
+        const result = selectModel({ candidates: [] }, 60, config);
+
+        assertEquals(
+            result.refusal,
+            "No model in this Saxby catalog fits a request of about 60 " +
+                "tokens. The largest context window in the catalog is " +
+                "150. A model's own system_prefix is counted with the " +
+                "request, which makes it about 160 tokens for 'alpha', " +
+                "about 160 tokens for 'zeta'.",
+            order.join(),
+        );
+    }
+});
+
+//  A model kept out of routing is named as large enough only when it
+//  is, prefix and all.
+Deno.test("prefix fit — a held-back model is sized with its prefix", () => {
+    const config = prefixedConfig({ global_default_model: "small-default" });
+
+    config.catalog = {
+        "small-default": { name: "small-default", max_context: 40 },
+        "held-back": {
+            name: "held-back",
+            max_context: WORDY_CONTEXT,
+            system_prefix: WORDY_PREFIX,
+        },
+    };
+
+    const intent = { candidates: ["small-default"] };
+
+    const fits = selectModel(intent, 50, config);
+
+    assert(fits.refusal.includes("reachable by name only: 'held-back'"));
+
+    const tooBig = selectModel(intent, 60, config);
+
+    assert(!tooBig.refusal.includes("reachable by name only"));
+    assert(tooBig.refusal.includes("about 160 tokens for 'held-back'"));
+});
+
+//  A client route has one model and no fallback, so the prefix turns
+//  a request that fit into a refusal that names both sizes.
+Deno.test("prefix fit — a client route is refused for it", async () => {
+    const config = prefixedConfig({
+        client_routes: { "grammar-check": "wordy" },
+    });
+
+    const fits = await resolvePipeline(
+        makeExtracted([], { tokens: 50 }),
+        config,
+        null,
+        CHECKER,
+    );
+
+    assertEquals(fits.model, "wordy");
+
+    const decision = await resolvePipeline(
+        makeExtracted([], { tokens: 60 }),
+        config,
+        null,
+        CHECKER,
+    );
+
+    assertEquals(decision.tier, "refused");
+    assertEquals(decision.route, "client:grammar-check");
+    assertEquals(decision.model, null);
+    assertEquals(decision.exhausted, true);
+
+    assertEquals(decision.skipped, [
+        { modelId: "wordy", reason: "context 150 < needed 160" },
+    ]);
+
+    assert(decision.refusal.includes("client_routes.grammar-check"));
+
+    assert(
+        decision.refusal.includes(
+            "This request is about 160 tokens with that model's " +
+                "system_prefix, and that model's context window is 150.",
+        ),
+    );
 });
 
 //  ---------------------------------------------------------------------

@@ -315,6 +315,18 @@ No model in this Saxby catalog fits a request of about 1500000 tokens. The large
 The whole conversation is bigger than any model's `max_context`.
 Start a new conversation, or have the client trim history.
 
+The message can end with one more sentence:
+
+```
+A model's own system_prefix is counted with the request, which makes it about 160 tokens for 'small-model'.
+```
+
+That model had room for the request and not for its own
+`system_prefix` as well, which is sent with every request to it.
+Shorten the prefix, or add a model with a larger window to the
+catalog. See
+[Fitting the context window](routing.md#fitting-the-context-window).
+
 ### 400, only a model kept out of routing has room
 
 ```
@@ -328,6 +340,10 @@ that name it. Ask for it by name, as `saxby/<model>`. To let routing
 use it, give it a tag or make it a default; see
 [The catalog](configuration.md#the-catalog).
 
+This message can end with the same sentence about a `system_prefix`
+as the one above, and it means the same: the model it names had room
+for the request and not for its own prefix as well.
+
 ### 400, a client route's model cannot take it
 
 ```
@@ -337,7 +353,9 @@ The client route client_routes.leantype sends this client to 'phi4-mini:latest' 
 The client has a `client_routes` entry, so one model is its only
 candidate. That model is too small for the request, or it does not
 claim `TAG_VISION` or `TAG_AUDIO` for an image or audio the request
-carries. Saxby refuses instead of moving the request to another
+carries. The size counts that model's own `system_prefix`, and the
+message then reads "about 7600 tokens with that model's
+system_prefix". Saxby refuses instead of moving the request to another
 model. Point the entry at a model that can take what this client
 sends, or remove it and the request is routed by its content. The
 code is `unmet_requirement`, as for the three above. See
