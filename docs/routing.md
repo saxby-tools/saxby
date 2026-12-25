@@ -324,6 +324,42 @@ this change, when it passed the parts on in the client's order.
 Ollama's own `/api/chat` put the clip first by itself and transcribed
 it.
 
+It was measured again on Dec. 25, 2026, with the move in place. The
+backend was Ollama build `0.40.26+saxby.421d5fe9`, a newer patched
+build; stock Ollama was not tested this time either. The model was
+the same Voxtral Mini 3B, at `Q4_K_M`. Twenty clips of one spoken
+sentence each, 9 to 11 words and 2.8 to 3.6 seconds long, were sent
+as a stock client sends them: the text "Transcribe this audio.", then
+the clip. Every request was non-streaming, at temperature 0, one at a
+time, with the reply capped at 64 tokens. A reply passed when it held
+at least 90% of the sentence's words, a rule fixed before the first
+request.
+
+| The same 20 messages, text then audio | Prompt tokens | Passed   |
+| ------------------------------------- | ------------- | -------- |
+| through Saxby, which moved each clip  | 393           | 18 of 20 |
+| straight to `/v1/chat/completions`    | 392           | 0 of 20  |
+
+All 20 replies to the direct requests said the model could not
+transcribe audio. A second pass through Saxby scored 17 of 20. In
+both passes the model used the words of every clip, and the misses
+were replies that answered or reworded the sentence instead of
+writing it down.
+
+The same run checked a message that is a clip and nothing else with
+the [time note](configuration.md#message-prefix) on. The clip then
+goes out ahead of a text part that holds only the note, an order that
+had not been measured. Twenty spoken questions, each 1.5 to 2.4
+seconds, were answered 19 times of 20 with the note on and 19 of 20
+with it off, and both missed the same clip. A message that holds text
+and a clip did worse with the note on; see
+[Message prefix](configuration.md#message-prefix).
+
+The limits of that run: the speech was synthetic, one clean voice in
+English, every clip under four seconds; one model; and one run for
+each case. The one repeat moved a count by one, so read each count as
+give or take one.
+
 How it works:
 
 - It applies however the request names a model: `saxby`,
