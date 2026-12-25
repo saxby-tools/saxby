@@ -79,19 +79,27 @@ const TARGETS = [
 //  The only programs saxbyd may start. A closed list (AGENTS.md): a
 //  new entry needs a stated reason there.
 //
-//    kill      `kill -0 <pid>` tells whether a reservation's job is
-//              still alive, so a force-killed wrapper's job keeps its
-//              memory counted. Deno.kill(pid, 0) would need --allow-run
-//              with no list at all.
-//    sysctl    reads iogpu.wired_limit_mb, the GPU's memory ceiling
-//    vm_stat   reads wired memory, logged beside every decision
+//    kill        `kill -0 <pid>` tells whether a reservation's job is
+//                still alive, so a force-killed wrapper's job keeps
+//                its memory counted. Deno.kill(pid, 0) would need
+//                --allow-run with no list at all.
+//    sysctl      reads iogpu.wired_limit_mb, the GPU's memory ceiling
+//    vm_stat     reads wired memory, logged beside every decision
+//    nvidia-smi  reads an NVIDIA card's total and used memory. No file
+//                holds them; the driver gives them out through this
+//                tool, and without it every job on such a machine is
+//                refused until memory.ceiling_gib is set by hand.
 //
-//  Linux reads /proc/meminfo instead, a file, so it needs only kill.
-//  The Linux path is util-linux's, also where merged-/usr distros put
-//  procps' kill; it has not been run on Linux yet.
+//  Linux reads AMD's numbers and /proc/meminfo from files, so it needs
+//  only kill and nvidia-smi. The kill path is util-linux's, also where
+//  merged-/usr distros put procps' kill. The nvidia-smi path is where
+//  the driver's packages put it; a machine that keeps it elsewhere
+//  gets an unknown ceiling that names this path
+//  (core/src/memory/probes/nvidia.js). Neither has been run on Linux
+//  yet.
 const SAXBYD_RUN = {
     darwin: ["/bin/kill", "/usr/sbin/sysctl", "/usr/bin/vm_stat"],
-    linux: ["/usr/bin/kill"],
+    linux: ["/usr/bin/kill", "/usr/bin/nvidia-smi"],
 };
 
 const BINARIES = [
