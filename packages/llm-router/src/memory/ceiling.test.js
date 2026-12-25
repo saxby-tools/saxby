@@ -5,6 +5,7 @@ import {
     WIRED_LIMIT_KEY,
 } from "@saxby/core";
 import {
+    createCeilingResolver,
     describeBootCeiling,
     describeCeilingGap,
     describeMarginGap,
@@ -223,6 +224,246 @@ Deno.test("ceiling — on macOS the config still fills an unknown", () => {
 
     assertEquals(got.ceilingBytes, gibToBytes(96));
     assertStringIncludes(got.ceilingSource, "memory.ceiling_gib, because");
+});
+
+//  =====================================================================
+//  resolveCeiling(): what the config stands in for
+//  =====================================================================
+//  A reading gave no ceiling and memory.ceiling_gib is set. On a probe
+//  the config may lower, the config is held to the last total that
+//  probe measured.
+
+//  What the card read as, the last time a reading worked.
+const LAST_4 = { bytes: gibToBytes(4), source: "nvidia-smi memory.total" };
+
+Deno.test("ceiling — a config above the last total is held to it", () => {
+    //  A 4 GiB card with 24 typed in the config. Without the kept
+    //  total, the 24 counted whenever a reading failed.
+    assertEquals(
+        resolveCeiling(FAILED, { ceiling_gib: 24 }, LOWERS, LAST_4),
+        {
+            ceilingBytes: gibToBytes(4),
+            ceilingSource: "nvidia-smi memory.total as last read, " +
+                "4.0 GiB, because /usr/bin/nvidia-smi gave no answer in " +
+                "5 s, tried twice; memory.ceiling_gib is 24.0 GiB, and " +
+                "the config can only lower a measured ceiling",
+            ceilingTransient: false,
+            ceilingBlocked: false,
+        },
+    );
+});
+
+Deno.test("ceiling — a config below the last total stands in as set", () => {
+    assertEquals(
+        resolveCeiling(FAILED, { ceiling_gib: 3 }, LOWERS, LAST_4),
+        {
+            ceilingBytes: gibToBytes(3),
+            ceilingSource: "memory.ceiling_gib, because " +
+                "/usr/bin/nvidia-smi gave no answer in 5 s, tried twice",
+            ceilingTransient: false,
+            ceilingBlocked: false,
+        },
+    );
+});
+
+Deno.test("ceiling — with nothing ever measured, the config stands in", () => {
+    //  As before the kept total existed: a card Saxby has never read
+    //  has only the config to go by.
+    const got = resolveCeiling(FAILED, { ceiling_gib: 24 }, LOWERS, null);
+
+    assertEquals(got.ceilingBytes, gibToBytes(24));
+    assertEquals(
+        got.ceilingSource,
+        "memory.ceiling_gib, because /usr/bin/nvidia-smi gave no answer " +
+            "in 5 s, tried twice",
+    );
+});
+
+Deno.test("ceiling — the kept total is never a ceiling by itself", () => {
+    //  With no memory.ceiling_gib, an unknown reading stays unknown,
+    //  whatever was measured before. A kept total could have outlived
+    //  the card it was read from.
+    const kinds = [FAILED, MISMATCH, BLOCKED, NO_GPU];
+
+    for (const kind of kinds) {
+        const got = resolveCeiling(kind, {}, LOWERS, LAST_4);
+
+        assertEquals(got.ceilingBytes, null, kind.ceilingSource);
+    }
+});
+
+Deno.test("ceiling — a stale kept total can only lower, never raise", () => {
+    //  The whole case for keeping a total at all. Before one was
+    //  kept, an unknown reading with memory.ceiling_gib set counted
+    //  the config's number, and one without it stayed unknown. For
+    //  every kind of unknown reading, every config value and every
+    //  kept total, right or stale, the result is never above the
+    //  config's number, and is still unknown wherever the config is
+    //  not set. So the kept total is never a ceiling by itself.
+    const kinds = [FAILED, MISMATCH, BLOCKED, NO_GPU];
+    const configs = [undefined, 0.5, 3, 4, 4.1, 24, 1024];
+
+    const kept = [0.25, 1, 4, 8, 96, 4096].map((gib) => ({
+        bytes: gibToBytes(gib),
+        source: "nvidia-smi memory.total",
+    }));
+
+    let checked = 0;
+
+    for (const kind of kinds) {
+        for (const gib of configs) {
+            for (const last of kept) {
+                const memory = gib === undefined ? {} : { ceiling_gib: gib };
+                const held = resolveCeiling(kind, memory, LOWERS, last);
+                const where = `${kind.ceilingSource} / ${gib} / ${last.bytes}`;
+
+                checked += 1;
+
+                if (gib === undefined) {
+                    assertEquals(held.ceilingBytes, null, where);
+                    continue;
+                }
+
+                const configBytes = gibToBytes(gib);
+
+                assertEquals(held.ceilingBytes <= configBytes, true, where);
+                assertEquals(
+                    held.ceilingBytes,
+                    Math.min(configBytes, last.bytes),
+                    where,
+                );
+            }
+        }
+    }
+
+    assertEquals(checked, kinds.length * configs.length * kept.length);
+});
+
+Deno.test("ceiling — a blocked reading is not filled from the config", () => {
+    //  A stuck nvidia-smi, nothing ever measured, and 24 in the config
+    //  for a 4 GiB card. A probe that looked might have measured the
+    //  4, so not looking must not count the 24.
+    assertEquals(resolveCeiling(BLOCKED, { ceiling_gib: 24 }, LOWERS, null), {
+        ceilingBytes: null,
+        ceilingSource: `${BLOCKED.ceilingSource}; memory.ceiling_gib does ` +
+            "not stand in for a ceiling that was never measured",
+        ceilingTransient: false,
+        ceilingBlocked: true,
+    });
+});
+
+Deno.test("ceiling — a blocked reading is held to the last total", () => {
+    const high = resolveCeiling(BLOCKED, { ceiling_gib: 24 }, LOWERS, LAST_4);
+    const low = resolveCeiling(BLOCKED, { ceiling_gib: 3 }, LOWERS, LAST_4);
+
+    assertEquals(high.ceilingBytes, gibToBytes(4));
+    assertStringIncludes(high.ceilingSource, "as last read, 4.0 GiB");
+    assertEquals(high.ceilingBlocked, false);
+    assertEquals(low.ceilingBytes, gibToBytes(3));
+    assertStringIncludes(low.ceilingSource, "memory.ceiling_gib, because");
+});
+
+Deno.test("ceiling — on macOS a kept total changes nothing", () => {
+    //  The macOS probe's ceiling is not one the config may lower, so
+    //  a total passed in for it is not used: the config stands in as
+    //  set, as it always has there.
+    const unset = reading(null, `${WIRED_LIMIT_KEY} could not be read`);
+    const last = { bytes: gibToBytes(64), source: WIRED_LIMIT_KEY };
+
+    const got = resolveCeiling(unset, { ceiling_gib: 96 }, MEASURED_WINS, last);
+
+    assertEquals(got.ceilingBytes, gibToBytes(96));
+    assertStringIncludes(got.ceilingSource, "memory.ceiling_gib, because");
+});
+
+Deno.test("ceiling — a chip held to its last total is still a chip", () => {
+    const last = { bytes: gibToBytes(120), source: CHIP_SOURCE };
+    const unread = reading(null, "/sys/class/drm could not be read");
+    const got = resolveCeiling(unread, { ceiling_gib: 128 }, LOWERS, last);
+
+    assertEquals(got.ceilingBytes, gibToBytes(120));
+    assertEquals(isSharedMemoryCeiling(got.ceilingSource), true);
+});
+
+//  =====================================================================
+//  createCeilingResolver(): what a broker remembers
+//  =====================================================================
+
+Deno.test("ceiling — a resolver holds the config to what it measured", () => {
+    const resolve = createCeilingResolver({ ceiling_gib: 24 }, LOWERS);
+
+    //  Nothing measured yet: the config stands in, as it always did.
+    assertEquals(resolve(FAILED).ceilingBytes, gibToBytes(24));
+
+    //  A reading works, and the card's own total counts.
+    assertEquals(resolve(CARD).ceilingBytes, gibToBytes(4));
+
+    //  From then on a failed reading is held to that total.
+    assertEquals(resolve(FAILED).ceilingBytes, gibToBytes(4));
+    assertEquals(resolve(MISMATCH).ceilingBytes, gibToBytes(4));
+    assertEquals(resolve(BLOCKED).ceilingBytes, gibToBytes(4));
+});
+
+Deno.test("ceiling — a resolver keeps the latest total, not the first", () => {
+    const resolve = createCeilingResolver({ ceiling_gib: 24 }, LOWERS);
+    const bigger = reading(gibToBytes(16), "nvidia-smi memory.total");
+
+    resolve(CARD);
+    resolve(bigger);
+
+    assertEquals(resolve(FAILED).ceilingBytes, gibToBytes(16));
+
+    //  And a smaller card read later lowers it again.
+    resolve(CARD);
+
+    assertEquals(resolve(FAILED).ceilingBytes, gibToBytes(4));
+});
+
+Deno.test("ceiling — a resolver with no config keeps nothing in play", () => {
+    const resolve = createCeilingResolver({}, LOWERS);
+
+    assertEquals(resolve(CARD).ceilingBytes, gibToBytes(4));
+    assertEquals(resolve(FAILED).ceilingBytes, null);
+    assertEquals(resolve(BLOCKED).ceilingBytes, null);
+});
+
+Deno.test("ceiling — a resolver never keeps a total that is no number", () => {
+    const resolve = createCeilingResolver({ ceiling_gib: 24 }, LOWERS);
+
+    resolve(CARD);
+    resolve(reading(NaN, "nvidia-smi memory.total"));
+    resolve(reading(Infinity, "nvidia-smi memory.total"));
+
+    //  Still held to the last real total.
+    assertEquals(resolve(FAILED).ceilingBytes, gibToBytes(4));
+});
+
+Deno.test("ceiling — a resolver for macOS uses no kept total", () => {
+    const resolve = createCeilingResolver({ ceiling_gib: 120 }, MEASURED_WINS);
+    const unset = reading(null, `${WIRED_LIMIT_KEY} could not be read`);
+
+    assertEquals(resolve(MAC).ceilingBytes, gibToBytes(96));
+
+    //  As before this branch: the config stands in at what it is set to.
+    assertEquals(resolve(unset).ceilingBytes, gibToBytes(120));
+});
+
+Deno.test("ceiling — the reviewer's case, with nothing ever measured", () => {
+    //  A 4 GiB card, 24 in the config. The first nvidia-smi sticks
+    //  past SIGKILL, so every reading after it is blocked. Before the
+    //  fix each of these counted 24.
+    const resolve = createCeilingResolver({ ceiling_gib: 24 }, LOWERS);
+
+    const stuck = reading(
+        null,
+        "/usr/bin/nvidia-smi gave no answer in 5 s and is still running " +
+            "after SIGKILL",
+        { ceilingBlocked: true },
+    );
+
+    assertEquals(resolve(stuck).ceilingBytes, null);
+    assertEquals(resolve(BLOCKED).ceilingBytes, null);
+    assertEquals(resolve(BLOCKED).ceilingBlocked, true);
 });
 
 //  =====================================================================
