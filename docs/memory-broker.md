@@ -385,15 +385,23 @@ job is refused while one exists ([Pinned models](#pinned-models)).
 But a job can already be running when it appears. A job registers
 again, with no budget check, after saxbyd restarts. A saved config
 can pin a model under a job that was admitted before. In both cases
-the pinned model's own load gets the 503 until the job ends, and the
-message names the fix:
+a request that names the pinned model gets the 503 until the job
+ends, and the message names the fix:
 
 ```
 Saxby is holding GPU memory for a running job: 'gemma4:31b' is pinned, but no space is held for it: it has no known size; give it size_gib, or load it once, whole, while no job holds memory
 ```
 
-With no job held, requests are not checked, so the model loads and is
-measured then.
+That is the gate, and the gate sees requests. It does not see Saxby's
+own call to the active embedder, which Tier 3 makes at boot, on a
+reload and for routed requests. An embedder with no known size can
+still load that way beside a running job ([Limits](#limits)).
+
+With no job held, requests are not checked, so the model loads. Its
+size is recorded the next time the broker reads what the backend
+holds, if the model is still loaded whole then: at the next
+`saxby reserve`, the next `GET /saxby/v1/reservations`, or the next
+start of saxbyd.
 
 `saxby/<model>` bypass requests and raw model names are checked the
 same way. They load models too.
@@ -797,6 +805,19 @@ the environment, so an MLX job sets it from `SAXBY_RESERVED_BYTES`
   model through Saxby is then judged by the catalog alone, so on the
   MLX runner it waits while a job holds memory. The reason says the
   profile's `size_gib` counts only once the model is loaded.
+- **Saxby's own call to the embedder is not checked or counted.**
+  Tier 3 calls the active embedder straight at the backend: when
+  saxbyd starts, when a saved config changes the exemplars or the
+  embedder, and for each routed request that reaches Tier 3. That
+  call does not pass the load gate and takes no hold, job or no job.
+  The embedder is pinned, so while its size is known its space is
+  held and the load fits. With no known size nothing is held for it:
+  no `size_gib` on its profile and never seen loaded whole, or on the
+  MLX runner with no `size_gib`. No new job is admitted then, but a
+  job that is already running, one that registered again after a
+  restart or one admitted before a reload changed the embedder, has
+  the embedder load beside it with nothing checked. Give the active
+  profile a `size_gib`.
 - **Two spellings of one name are two models to the broker.** Ollama
   ignores case in a model's name. The broker does not, except to
   raise a size it already knows to the `size_gib` of another spelling
