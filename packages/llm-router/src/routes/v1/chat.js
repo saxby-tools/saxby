@@ -2,6 +2,7 @@ import { USER_HEADER_PREFIX } from "@saxby/core";
 import { extractIntent, replaceMessageText } from "../../pipeline/extract.js";
 import { resolvePipeline } from "../../pipeline/resolve.js";
 import { classifyModel } from "../../pipeline/model-name.js";
+import { moveAudioFirst } from "../../pipeline/audio-first.js";
 import { startTrace } from "../../observability/trace.js";
 import { observeResponse } from "../../observability/stream.js";
 import { identifyClient } from "../../log/client.js";
@@ -230,6 +231,7 @@ export function registerChatRoutes(app) {
         let usage = { promptTokens: null, completionTokens: null };
         let systemPrefix = null;
         let messagePrefix = null;
+        let audioMoved = 0;
 
         //  ---- Direct hardware bypass: saxby/<model> -----------------
         if (requested.mode === "bypass") {
@@ -289,13 +291,19 @@ export function registerChatRoutes(app) {
 
             systemPrefix = applySystemPrefix(body, targetModel, config);
 
-            //  Last, so the note sits on what the model receives.
+            //  After the strip and the prefix, so the note sits on
+            //  what the model receives.
             messagePrefix = await applyMessagePrefix(body, conversation, {
                 config,
                 log,
                 receivedAt,
                 tracer,
             });
+
+            //  Last of all, so no rewrite above can leave text ahead of
+            //  a clip: on a message that is audio alone, the note is a
+            //  new text part in front of it.
+            audioMoved = moveAudioFirst(body, tracer);
 
             logId = log?.record({
                 requestId: tracer.id,
@@ -320,6 +328,7 @@ export function registerChatRoutes(app) {
                 systemPrefix,
                 clientDefaults,
                 messagePrefix,
+                audioMoved,
                 proxyCaller,
             });
 
@@ -368,6 +377,11 @@ export function registerChatRoutes(app) {
                 tracer,
             });
 
+            //  For every mode, last, as in the routed branch. A model
+            //  asked for by name needs its clip ahead of the text as
+            //  much as a routed one does.
+            audioMoved = moveAudioFirst(body, tracer);
+
             const passthroughTier = requested.mode;
 
             if (passthroughTier === "raw") {
@@ -408,6 +422,7 @@ export function registerChatRoutes(app) {
                 systemPrefix,
                 clientDefaults,
                 messagePrefix,
+                audioMoved,
                 proxyCaller,
             });
         }
