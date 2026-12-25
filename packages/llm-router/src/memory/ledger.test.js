@@ -106,27 +106,127 @@ Deno.test("ledger — a hold cannot be heartbeated", () => {
 Deno.test("ledger — a shared hold counts once, outlives one release", () => {
     const ledger = createLedger();
     const hold = ledger.addHold({ bytes: GIB, model: "m", requestId: "r1" });
+    const first = hold.holders[0];
 
     assertEquals(ledger.findHold("m")?.id, hold.id);
-    assertEquals(ledger.retainHold(hold.id)?.holders, 2);
+
+    const second = ledger.retainHold(hold.id, "r2", GIB);
+
+    assertEquals(hold.holders.length, 2);
     assertEquals(ledger.holds().length, 1);
 
-    assertEquals(ledger.releaseHold(hold.id), null);
+    assertEquals(ledger.releaseHold(hold.id, first), null);
     assertEquals(ledger.holds().length, 1);
     assertEquals(ledger.holdReleases(), 0);
 
-    assertEquals(ledger.releaseHold(hold.id)?.id, hold.id);
+    assertEquals(ledger.releaseHold(hold.id, second)?.id, hold.id);
     assertEquals(ledger.holds(), []);
     assertEquals(ledger.holdReleases(), 1);
     assertEquals(ledger.findHold("m"), null);
+});
+
+Deno.test("ledger — each holder is one request, oldest first", () => {
+    const time = clock(1000);
+    const ledger = createLedger(time.now);
+    const hold = ledger.addHold({ bytes: GIB, model: "m", requestId: "r1" });
+
+    time.advance(500);
+
+    assertEquals(ledger.retainHold(hold.id, "r2", GIB), {
+        requestId: "r2",
+        sinceMs: 1500,
+        gone: false,
+    });
+    assertEquals(hold.holders.map((holder) => holder.requestId), ["r1", "r2"]);
+    assertEquals(hold.holders[0].sinceMs, 1000);
+
+    //  The hold keeps the id of the request that opened it.
+    assertEquals(hold.requestId, "r1");
+});
+
+//  A release that lands twice must not take another request's share:
+//  the hold would end with that request still waiting on the load.
+Deno.test("ledger — a holder lets go once, and only of its own", () => {
+    const ledger = createLedger();
+    const hold = ledger.addHold({ bytes: GIB, model: "m", requestId: "r1" });
+    const first = hold.holders[0];
+
+    ledger.retainHold(hold.id, "r2", GIB);
+
+    assertEquals(ledger.releaseHold(hold.id, first), null);
+    assertEquals(ledger.releaseHold(hold.id, first), null);
+
+    assertEquals(ledger.holds().length, 1);
+    assertEquals(hold.holders.map((holder) => holder.requestId), ["r2"]);
+    assertEquals(ledger.holdReleases(), 0);
+});
+
+Deno.test("ledger — a holder of a hold that is gone lets go of nothing", () => {
+    const ledger = createLedger();
+    const old = ledger.addHold({ bytes: GIB, model: "m", requestId: "r1" });
+    const holder = old.holders[0];
+
+    ledger.remove(old.id);
+
+    const next = ledger.addHold({ bytes: GIB, model: "m", requestId: "r2" });
+
+    assertEquals(ledger.releaseHold(old.id, holder), null);
+    assertEquals(ledger.releaseHold(next.id, holder), null);
+    assertEquals(ledger.holds().length, 1);
+    assertEquals(ledger.holdReleases(), 1);
+});
+
+//  A hold counts at the largest size any of its requests was sized
+//  at, and at no known size once one of them had none. It is never
+//  counted below what the later request's own hold would have been.
+Deno.test("ledger — a shared hold takes its largest request's size", () => {
+    const ledger = createLedger();
+    const hold = ledger.addHold({
+        bytes: 2 * GIB,
+        model: "m",
+        requestId: "r1",
+    });
+
+    ledger.retainHold(hold.id, "r2", GIB);
+
+    assertEquals(ledger.holds()[0].bytes, 2 * GIB);
+
+    ledger.retainHold(hold.id, "r3", 3 * GIB);
+
+    assertEquals(ledger.holds()[0].bytes, 3 * GIB);
+
+    ledger.retainHold(hold.id, "r4", null);
+
+    assertEquals(ledger.holds()[0].bytes, null);
+
+    ledger.retainHold(hold.id, "r5", 4 * GIB);
+
+    assertEquals(ledger.holds()[0].bytes, null);
+});
+
+//  Marking a holder gone releases nothing. It is only what the sweep
+//  reads to tell a hold left behind from one still waited on.
+Deno.test("ledger — a holder marked gone still holds", () => {
+    const ledger = createLedger();
+    const hold = ledger.addHold({ bytes: GIB, model: "m", requestId: "r1" });
+
+    assertEquals(hold.holders[0].gone, false);
+
+    ledger.markGone(hold.holders[0]);
+
+    assertEquals(hold.holders[0].gone, true);
+    assertEquals(ledger.holds().length, 1);
+    assertEquals(ledger.holdReleases(), 0);
 });
 
 Deno.test("ledger — only holds can be shared", () => {
     const ledger = createLedger();
     const entry = ledger.addJob(job());
 
-    assertEquals(ledger.retainHold(entry.id), null);
-    assertEquals(ledger.releaseHold(entry.id), null);
+    assertEquals(ledger.retainHold(entry.id, "r1", GIB), null);
+    assertEquals(ledger.releaseHold(entry.id, { requestId: "r1" }), null);
+    assertEquals(ledger.retainHold("ghost", "r1", GIB), null);
+    assertEquals(entry.bytes, GIB);
     assertEquals(ledger.findHold("sleep"), null);
 });
 
