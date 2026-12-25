@@ -45,19 +45,26 @@ comments; it does not forgive broken structure.
 - unknown field 'listen_prot' — check the spelling
 ```
 
-Every problem is listed at once, each with its path. Unknown fields
-are errors on purpose, so a typo cannot be silently ignored. A model
-named anywhere — `global_default_model`, a persona's
-`default_model`, a client route — must exist in the catalog, and
-`semantic.active` must name one of `semantic.profiles`. See
-[Configuration](configuration.md).
+Every problem with the file's shape is listed at once, each with its
+path. Unknown fields are errors on purpose, so a typo cannot be
+silently ignored. A model named anywhere — `global_default_model`, a
+persona's `default_model`, a client route — must exist in the
+catalog, and `semantic.active` must name one of `semantic.profiles`.
+See [Configuration](configuration.md).
+
+Two checks run only on a file whose shape is right: first the keys
+the validator would leave out with nothing said, all listed together,
+then the names that point at something missing, one at a time. So
+fixing one message can bring up the next.
 
 ```
 - personas.prototype: 'prototype' cannot be a name here. The config validator leaves that name out, so the entry would be dropped with nothing said. Use another name.
 ```
 
-`constructor`, `prototype` and `__proto__` cannot be a key anywhere
-in the file. Rename the entry.
+`constructor`, `prototype` and `__proto__` cannot name an entry in
+`personas`, `catalog`, `client_names`, `client_defaults`,
+`client_routes` or `semantic.profiles`. Rename the entry. Written as
+a field anywhere else, each is an unknown field like any other.
 
 ```
 - client_routes.LeanType: a client signature holds only lowercase letters, digits, '_', '.' and '-', such as 'leantype'
@@ -116,8 +123,8 @@ Anything in the catalog can be asked for as `saxby/<model>`, and an
 embedding model cannot answer a chat request. Delete its catalog
 entry. Tier 3 reads the profile, not the catalog, so it keeps
 working; if the entry carried a `size_gib`, move that to the profile.
-The warning is printed at every boot and after every reload until
-the entry is gone. Saxby still runs.
+The warning is printed at every boot, and each time a saved config is
+applied, until the entry is gone. Saxby still runs.
 
 ### Tier 3 is off
 
@@ -227,6 +234,8 @@ No model in this Saxby catalog fits a request of about 1500000 tokens. The large
 The whole conversation is bigger than any model's `max_context`.
 Start a new conversation, or have the client trim history.
 
+### 400, only a model kept out of routing has room
+
 ```
 No model that automatic routing may pick fits a request of about 150000 tokens. Large enough, but reachable by name only: 'big-model:70b'. A model with no capabilities that is not a default model is kept out of automatic routing.
 ```
@@ -250,7 +259,7 @@ claim `TAG_VISION` or `TAG_AUDIO` for an image or audio the request
 carries. Saxby refuses instead of moving the request to another
 model. Point the entry at a model that can take what this client
 sends, or remove it and the request is routed by its content. The
-code is `unmet_requirement`, as for the two above. See
+code is `unmet_requirement`, as for the three above. See
 [Client routes](configuration.md#client-routes).
 
 ### 502, upstream unreachable
