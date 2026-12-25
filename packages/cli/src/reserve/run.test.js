@@ -1,4 +1,5 @@
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
+import { SystemdRunLimiter } from "../limiters/systemd-run.js";
 import { BrokerUnreachable } from "./client.js";
 import {
     EXIT_INTERRUPTED,
@@ -57,6 +58,39 @@ const FAKE_LIMITER = {
     }),
 };
 
+//  A limiter that caps by wrapping: its program and arguments go in
+//  front of the job's command.
+const FAKE_WRAPPER = {
+    displayName: "Fake wrap",
+    wrap: ({ reservedBytes }) => ({
+        prefix: ["/fake/wrap", `--max=${reservedBytes}`, "--"],
+        summary: `max ${reservedBytes}`,
+    }),
+};
+
+//  A Linux host where the systemd-run limiter applies, so the real
+//  limiter can be run through the whole flow on any OS.
+const SYSTEMD_CONTROLLERS = "/sys/fs/cgroup/user.slice/user-1000.slice/" +
+    "user@1000.service/cgroup.controllers";
+
+const SYSTEMD_HOST_FILES = {
+    "/usr/bin/systemd-run": null,
+    "/run/user/1000/systemd/private": null,
+    [SYSTEMD_CONTROLLERS]: "cpuset cpu io memory pids\n",
+};
+
+const SYSTEMD_HOST = {
+    env: (name) => ({ XDG_RUNTIME_DIR: "/run/user/1000" })[name],
+    exists: (path) => path in SYSTEMD_HOST_FILES,
+    readText: (path) => SYSTEMD_HOST_FILES[path],
+    uid: () => 1000,
+};
+
+const SYSTEMD_RUN_ON_FAKE_HOST = {
+    displayName: SystemdRunLimiter.displayName,
+    wrap: (limitPlan) => SystemdRunLimiter.wrap(limitPlan, SYSTEMD_HOST),
+};
+
 function harness(options = {}) {
     const calls = { create: [], heartbeat: [], release: [], spawn: [] };
     const lines = [];
@@ -96,7 +130,7 @@ function harness(options = {}) {
                     ceilingSource: "probe fixture",
                 }),
         },
-        limiters: [FAKE_LIMITER],
+        limiters: options.limiters ?? [FAKE_LIMITER],
         pid: WRAPPER,
         port: 11436,
         say: (line) => lines.push(line),
@@ -374,4 +408,174 @@ Deno.test("reserve — the job can read its reservation's size", async () => {
         control.calls.spawn[0].env[RESERVED_BYTES_VAR],
         String(2 * GIB),
     );
+});
+
+//  =====================================================================
+//  Wrapping
+//  =====================================================================
+
+Deno.test("reserve — a wrapper goes in front of the job", async () => {
+    const control = harness({ limiters: [FAKE_LIMITER, FAKE_WRAPPER] });
+    const running = runReserved(plan(), control.deps);
+
+    await settle();
+
+    const spawned = control.calls.spawn[0];
+
+    assertEquals(spawned.command, "/fake/wrap");
+    assertEquals(spawned.args, [`--max=${GIB}`, "--", "sleep", "5"]);
+
+    //  The environment caps still apply, and still reach the job.
+    assertEquals(spawned.env, {
+        SAXBY_RESERVED_BYTES: String(GIB),
+        FAKE_RATIO: String(1 / 96),
+        FAKE_SOURCE: "iogpu.wired_limit_mb",
+    });
+    assertStringIncludes(control.output(), `Fake wrap: max ${GIB}`);
+
+    //  saxbyd is told the pid of what was started. A wrapper that
+    //  execs the job, as systemd-run --scope does, keeps that pid.
+    assertEquals(control.calls.heartbeat[0].childPid, CHILD);
+
+    control.exit(0);
+
+    assertEquals(await running, 0);
+});
+
+Deno.test("reserve — spaces in a command survive the wrapper", async () => {
+    const control = harness({ limiters: [FAKE_WRAPPER] });
+
+    const job = plan({
+        command: "/opt/my tools/job",
+        args: ["--out=a b.png", "", 'it\'s "quoted"', "--", "-x"],
+    });
+
+    const running = runReserved(job, control.deps);
+
+    await settle();
+
+    //  One element each, untouched: no shell reads this, so there is
+    //  nothing to quote.
+    assertEquals(control.calls.spawn[0].args, [
+        `--max=${GIB}`,
+        "--",
+        "/opt/my tools/job",
+        "--out=a b.png",
+        "",
+        'it\'s "quoted"',
+        "--",
+        "-x",
+    ]);
+
+    control.exit(0);
+    await running;
+});
+
+Deno.test("reserve — a wrapper that can't apply is said", async () => {
+    const control = harness({
+        limiters: [{
+            displayName: "Fake wrap",
+            wrap: () => ({ problem: "no wrapper on this machine" }),
+        }],
+    });
+
+    const running = runReserved(plan(), control.deps);
+
+    await settle();
+
+    //  Under its reservation, and without the cap.
+    assertEquals(control.calls.create.length, 1);
+    assertEquals(control.calls.spawn[0].command, "sleep");
+    assertEquals(control.calls.spawn[0].args, ["5"]);
+    assertStringIncludes(
+        control.output(),
+        "Fake wrap not set: no wrapper on this machine.",
+    );
+
+    control.exit(0);
+
+    assertEquals(await running, 0);
+    assertEquals(control.calls.release, [RESERVATION.id]);
+});
+
+Deno.test("reserve — a later wrapper goes outside", async () => {
+    const outer = {
+        displayName: "Outer",
+        wrap: () => ({ prefix: ["/fake/outer"], summary: "outer" }),
+    };
+
+    const control = harness({ limiters: [FAKE_WRAPPER, outer] });
+    const running = runReserved(plan(), control.deps);
+
+    await settle();
+
+    assertEquals(control.calls.spawn[0].command, "/fake/outer");
+    assertEquals(control.calls.spawn[0].args, [
+        "/fake/wrap",
+        `--max=${GIB}`,
+        "--",
+        "sleep",
+        "5",
+    ]);
+
+    control.exit(0);
+    await running;
+});
+
+Deno.test("reserve — --no-broker still wraps the job", async () => {
+    const control = harness({ limiters: [FAKE_WRAPPER] });
+    const running = runReserved(plan({ useBroker: false }), control.deps);
+
+    await settle();
+    control.exit(0);
+
+    assertEquals(await running, 0);
+    assertEquals(control.calls.create, []);
+    assertEquals(control.calls.spawn[0].command, "/fake/wrap");
+});
+
+Deno.test("reserve — a wrapper that can't start is named", async () => {
+    const control = harness({
+        limiters: [FAKE_WRAPPER],
+        spawnError: new Deno.errors.NotFound("No such file"),
+    });
+
+    const code = await runReserved(plan(), control.deps);
+
+    assertEquals(code, EXIT_NOT_FOUND);
+    assertStringIncludes(control.output(), "could not start '/fake/wrap'");
+    assertEquals(control.calls.release, [RESERVATION.id]);
+});
+
+Deno.test("reserve — the systemd-run limiter's whole command", async () => {
+    //  The real limiter on a made-up Linux host: what systemd-run would
+    //  be started with. Nothing is started.
+    const control = harness({ limiters: [SYSTEMD_RUN_ON_FAKE_HOST] });
+
+    const job = plan({
+        command: "/opt/my tools/job",
+        args: ["--out=a b.png"],
+    });
+
+    const running = runReserved(job, control.deps);
+
+    await settle();
+
+    assertEquals(control.calls.spawn[0], {
+        command: "/usr/bin/systemd-run",
+        args: [
+            "--user",
+            "--scope",
+            `--property=MemoryMax=${GIB}`,
+            "--",
+            "/opt/my tools/job",
+            "--out=a b.png",
+        ],
+        env: { SAXBY_RESERVED_BYTES: String(GIB) },
+    });
+    assertStringIncludes(control.output(), "systemd-run RAM cap:");
+    assertStringIncludes(control.output(), "GPU card is not capped");
+
+    control.exit(0);
+    await running;
 });
