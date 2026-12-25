@@ -3,6 +3,7 @@ import { extractIntent, replaceMessageText } from "../../pipeline/extract.js";
 import { resolvePipeline } from "../../pipeline/resolve.js";
 import { classifyModel } from "../../pipeline/model-name.js";
 import { moveAudioFirst } from "../../pipeline/audio-first.js";
+import { checkChatBody } from "../../pipeline/body-check.js";
 import { startTrace } from "../../observability/trace.js";
 import { observeResponse } from "../../observability/stream.js";
 import { identifyClient } from "../../log/client.js";
@@ -20,6 +21,15 @@ import { applyMessagePrefix, readConversation } from "../../prefix/apply.js";
 //  allows the same list and no more, so a default is never a way to
 //  rewrite an arbitrary part of a request.
 const CLIENT_DEFAULT_FIELDS = ["reasoning_effort"];
+
+//  A body Saxby cannot read: the code on its 400, and the start of
+//  its row's route, which ends with the part the body check named
+//  (`invalid:messages`). A body that is not JSON never reaches the
+//  check, so its part and its sentence are set here.
+const CODE_INVALID_BODY = "invalid_body";
+const ROUTE_INVALID = "invalid:";
+const PART_JSON = "json";
+const PROBLEM_NOT_JSON = "Body must be valid JSON.";
 
 //  ---------------------------------------------------------------------
 //  Header construction
@@ -175,6 +185,136 @@ function applySystemPrefix(body, targetModel, config) {
 }
 
 //  ---------------------------------------------------------------------
+//  A body Saxby cannot read
+//  ---------------------------------------------------------------------
+
+/**
+ * Reads the request's JSON and checks it (pipeline/body-check.js).
+ * A body that is not JSON is a problem like any the check finds. The
+ * parser's own message is dropped: it can quote the body.
+ * @returns {Promise<{ body: unknown, problem: { part: string,
+ *     message: string } | null }>}
+ */
+async function readBody(c) {
+    let body;
+
+    try {
+        body = await c.req.json();
+    } catch {
+        return {
+            body: null,
+            problem: { part: PART_JSON, message: PROBLEM_NOT_JSON },
+        };
+    }
+
+    return { body, problem: checkChatBody(body) };
+}
+
+/**
+ * The two request fields a row holds, read from a body that failed
+ * the check. The model name only when it was a string, since the
+ * column is text and a row that cannot be written drops its whole
+ * batch.
+ */
+function readUnchecked(body) {
+    if (typeof body !== "object") {
+        return { model: "", stream: null };
+    }
+
+    if (body === null) {
+        return { model: "", stream: null };
+    }
+
+    return {
+        model: typeof body.model === "string" ? body.model : "",
+        stream: body.stream ?? null,
+    };
+}
+
+/**
+ * The intent of a request whose messages were never read: a bypass, a
+ * raw passthrough, and a body refused before routing. Nothing was
+ * measured, so every count is zero.
+ */
+function unreadIntent() {
+    return {
+        override: null,
+        tags: [],
+        features: {},
+        histogram: {},
+        metrics: {
+            estimatedTokens: 0,
+            chars: 0,
+            lines: 0,
+            codeRatio: 0,
+        },
+    };
+}
+
+/**
+ * Answers a body Saxby cannot read: a 400 that says what was wrong,
+ * and a row closed at once, so a client that sends such bodies is
+ * counted like any other. The row holds nothing from the body but
+ * its model name and whether it asked to stream. The sentence names
+ * a field by path and never quotes it, so it is safe on the trace.
+ *
+ * @param {Object} read - from readBody, with its problem set
+ * @param {Object} request - what the handler knows of the request
+ */
+async function refuseBody(c, read, request) {
+    const { log, tracer } = request;
+    const problem = read.problem;
+    const asked = readUnchecked(read.body);
+
+    tracer.warn(problem.message);
+
+    const logId = log?.record({
+        requestId: tracer.id,
+        receivedAt: request.receivedAt,
+        client: request.client,
+        requestedModel: asked.model,
+        stream: asked.stream,
+        decision: {
+            tier: "refused",
+            route: `${ROUTE_INVALID}${problem.part}`,
+            model: null,
+            candidates: [],
+            scores: [],
+            skipped: [],
+            abstentions: [],
+            exhausted: false,
+        },
+        intent: unreadIntent(),
+        prompt: null,
+        promptHash: await log?.hashPrompt(""),
+        semantic: null,
+        systemPrefix: null,
+        clientDefaults: null,
+        messagePrefix: null,
+        audioMoved: 0,
+        proxyCaller: request.proxyCaller,
+    });
+
+    if (logId) {
+        log.complete(logId, {
+            outcome: "refused",
+            ttfbMs: null,
+            durationMs: Math.round(performance.now() - request.startedAt),
+            promptTokens: null,
+            completionTokens: null,
+        });
+    }
+
+    return c.json({
+        error: {
+            message: problem.message,
+            type: "invalid_request_error",
+            code: CODE_INVALID_BODY,
+        },
+    }, 400);
+}
+
+//  ---------------------------------------------------------------------
 //  Route
 //  ---------------------------------------------------------------------
 
@@ -192,19 +332,12 @@ export function registerChatRoutes(app) {
         const semantic = c.get("semantic");
         const broker = c.get("broker");
 
-        const body = await c.req.json();
-        const rawModel = body.model || "";
-        const requested = classifyModel(rawModel);
+        const read = await readBody(c);
 
         const startedAt = performance.now();
         const receivedAt = new Date().toISOString();
 
         const tracer = startTrace("chat");
-        tracer.ingest(body);
-
-        //  Read before the /command strip or the time note rewrites
-        //  a message: its hash must match what the client sends back.
-        const conversation = readConversation(body);
 
         const client = identifyClient(
             (name) => c.req.header(name),
@@ -216,6 +349,30 @@ export function registerChatRoutes(app) {
         //  from the guard and never from the headers here: on a direct
         //  request any local program could have sent them.
         const proxyCaller = c.get("proxyCaller") ?? null;
+
+        //  Before anything reads the body. Every step below trusts
+        //  its shape: `messages` is an array of objects or is not
+        //  there, and `model` is a string or is not there.
+        if (read.problem) {
+            return refuseBody(c, read, {
+                log,
+                tracer,
+                client,
+                proxyCaller,
+                startedAt,
+                receivedAt,
+            });
+        }
+
+        const body = read.body;
+        const rawModel = body.model || "";
+        const requested = classifyModel(rawModel);
+
+        tracer.ingest(body);
+
+        //  Read before the /command strip or the time note rewrites
+        //  a message: its hash must match what the client sends back.
+        const conversation = readConversation(body);
 
         //  For every mode. A default belongs to the client, whichever
         //  way its request names a model.
@@ -406,18 +563,7 @@ export function registerChatRoutes(app) {
                     abstentions: [],
                     exhausted: false,
                 },
-                intent: {
-                    override: null,
-                    tags: [],
-                    features: {},
-                    histogram: {},
-                    metrics: {
-                        estimatedTokens: 0,
-                        chars: 0,
-                        lines: 0,
-                        codeRatio: 0,
-                    },
-                },
+                intent: unreadIntent(),
                 prompt: null,
                 promptHash: await log?.hashPrompt(""),
                 semantic: null,
