@@ -1537,12 +1537,30 @@ export function createBroker(options) {
 
     //  ---- Reading the state -----------------------------------------
 
+    //  True for a model that is not pinned and that a semantic
+    //  profile gives a size_gib. Once the backend lists it, it is
+    //  sized by that profile (sizeGibOfRow), so no job is ever
+    //  refused for it. A pinned model is not sized that way: its own
+    //  size_gib is all its term reads.
+    function isSizedOnceLoaded(model) {
+        if (pinnedNames.has(model)) {
+            return false;
+        }
+
+        return profileSizes.has(model);
+    }
+
     //  Every model the config names that is on the MLX runner with no
     //  size_gib, loaded or not, so the gap can be shown before a job
     //  meets it. `pinned` and `loaded` say whether it is refusing jobs
     //  now: a pinned one always is, any other only while it is loaded.
     //  A model outside the config shows only while it is loaded, in
     //  the budget's own unknowns.
+    //
+    //  A catalog model with no size_gib of its own that a semantic
+    //  profile does size is left out. Listed, it would be shown as
+    //  refusing jobs while loaded, which is when its profile sizes
+    //  it, and as needing a size_gib it has.
     function listUnsized(machine) {
         const loadedByName = loadedMap(machine);
         const runners = runnerMap(machine);
@@ -1552,6 +1570,10 @@ export function createBroker(options) {
             const runner = runners.get(entry.model) ?? null;
 
             if (!isUnsized(runner, entry.sizeGib)) {
+                continue;
+            }
+
+            if (isSizedOnceLoaded(entry.model)) {
                 continue;
             }
 
