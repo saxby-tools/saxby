@@ -720,8 +720,8 @@ export function registerChatRoutes(app) {
         //  gated, or it is judged after the load is noted, and counts
         //  it. An await between them is a turn in which a job can be
         //  admitted into the space this model is about to take, with
-        //  the request already past the gate. The body is rewritten
-        //  below for that reason, and not above.
+        //  the request already past the gate. The rewrite awaits, so
+        //  it comes after this line and never between the two.
         if (!loadHold.taken()) {
             loadHold.take(broker.trackLoad(targetModel, {
                 requestId: tracer.id,
