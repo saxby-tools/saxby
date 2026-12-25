@@ -32,7 +32,9 @@
 //  starts serving. Today that is one warning, an embedding model in
 //  the catalog. Such a file is applied, not declined: a config that
 //  ran before must still run, so the model is named at every boot and
-//  after every reload, and the choice stays the operator's.
+//  after every reload that is applied, and the choice stays the
+//  operator's. A save that is declined or changes nothing names
+//  nothing, since the config serving has not changed.
 //
 //  Everything outside this file is passed in (the loader, the Tier 3
 //  warm-up, what to do after a swap, the clock, the console), so tests
