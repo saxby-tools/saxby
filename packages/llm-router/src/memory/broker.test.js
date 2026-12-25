@@ -2006,6 +2006,113 @@ Deno.test("twin — each row is judged by its own runner", async () => {
     }
 });
 
+//  A pinned name listed twice. The pinned term is one model at full
+//  size, so it is sized from the larger row, and the other row is
+//  counted as loaded, the way the second row of any other name is.
+//  Counted once, at the last row listed, the pair below read as 5 GiB
+//  or as 40 by the order the backend gave them in.
+
+function pinnedTwin(budget) {
+    return budget.pinned.find((pin) => pin.model === TWIN);
+}
+
+Deno.test("twin — every row of a pinned name is counted", async () => {
+    for (const rows of bothOrders(twinRow(40), twinRow(5))) {
+        const { broker } = twinHarness(rows, { pinned: true });
+        const { budget } = await broker.snapshot();
+
+        assertEquals(pinnedTwin(budget), {
+            model: TWIN,
+            runner: null,
+            bytes: gibToBytes(40),
+            source: "loaded",
+        });
+        assertEquals(budget.loaded, [{
+            model: TWIN,
+            runner: null,
+            bytes: gibToBytes(5),
+            source: "loaded",
+        }]);
+
+        //  The embedder's 1 GiB is pinned too.
+        assertEquals(budget.pinnedBytes, gibToBytes(40 + 1));
+        assertEquals(budget.loadedBytes, gibToBytes(5));
+        assertEquals(budget.freeBytes, gibToBytes(96 - 8 - 1 - 45));
+        assertEquals(budget.unknowns, []);
+
+        //  42 GiB free. Counted at one row it read 82 or 47, and this
+        //  job got in either way.
+        const got = await reserve(broker, 45, { timeoutMs: 0 });
+
+        assertEquals(got.admitted, false);
+        assertStringIncludes(got.reason, "pinned 41.0 GiB - loaded 5.0 GiB");
+    }
+});
+
+Deno.test("twin — a pinned name's rows are each floored", async () => {
+    for (const rows of bothOrders(twinRow(40), twinRow(5))) {
+        const { broker } = twinHarness(rows, { pinned: true, size_gib: 10 });
+        const { budget } = await broker.snapshot();
+
+        //  40 stays 40; 5 is raised to the floor of 10. The same 50
+        //  the two rows count at when the name is not pinned.
+        assertEquals(pinnedTwin(budget).bytes, gibToBytes(40));
+        assertEquals(budget.loaded, [{
+            model: TWIN,
+            runner: null,
+            bytes: gibToBytes(10),
+            source: "size_gib",
+        }]);
+        assertEquals(budget.freeBytes, gibToBytes(96 - 8 - 1 - 50));
+    }
+});
+
+Deno.test("twin — a third row of a pinned name counts too", async () => {
+    const rows = [twinRow(10), twinRow(30), twinRow(20)];
+    const { broker } = twinHarness(rows, { pinned: true });
+    const { budget } = await broker.snapshot();
+
+    assertEquals(pinnedTwin(budget).bytes, gibToBytes(30));
+    assertEquals(
+        budget.loaded.map((term) => term.bytes),
+        [gibToBytes(10), gibToBytes(20)],
+    );
+    assertEquals(budget.freeBytes, gibToBytes(96 - 8 - 1 - 60));
+});
+
+Deno.test("twin — a pinned name's rows keep their own runners", async () => {
+    const pairs = bothOrders(twinRow(40, "mlx"), twinRow(5, "llamacpp"));
+
+    for (const rows of pairs) {
+        const { broker } = twinHarness(rows, { pinned: true, size_gib: 10 });
+        const { budget } = await broker.snapshot();
+
+        //  With a size_gib the MLX row is sized like any other.
+        assertEquals(budget.unknowns, []);
+        assertEquals(pinnedTwin(budget), {
+            model: TWIN,
+            runner: "mlx",
+            bytes: gibToBytes(40),
+            source: "loaded",
+        });
+        assertEquals(budget.loaded, [{
+            model: TWIN,
+            runner: "llamacpp",
+            bytes: gibToBytes(10),
+            source: "size_gib",
+        }]);
+    }
+});
+
+Deno.test("twin — a pinned name loaded once still counts once", async () => {
+    const { broker } = twinHarness([twinRow(40)], { pinned: true });
+    const { budget } = await broker.snapshot();
+
+    assertEquals(pinnedTwin(budget).bytes, gibToBytes(40));
+    assertEquals(budget.loaded, []);
+    assertEquals(budget.freeBytes, gibToBytes(96 - 8 - 1 - 40));
+});
+
 Deno.test("twin — a pinned name keeps MLX if its rows disagree", async () => {
     const pairs = bothOrders(twinRow(40, "mlx"), twinRow(5, "llamacpp"));
 
@@ -2020,6 +2127,12 @@ Deno.test("twin — a pinned name keeps MLX if its rows disagree", async () => {
             bytes: null,
             source: "unknown",
         });
+
+        //  The smaller row is counted as loaded, by its own runner,
+        //  and free stays unknown whichever row that is.
+        assertEquals(budget.loaded.length, 1);
+        assertEquals(budget.loaded[0].model, TWIN);
+        assertEquals(budget.freeBytes, null);
 
         const got = await reserve(broker, 1);
 
