@@ -445,10 +445,11 @@ Deno.test("config — a proxy with no host is refused", () => {
 //  =====================================================================
 //  Client signatures
 //  =====================================================================
-//  A key in client_defaults or client_routes is a signature as the
-//  router's log/client.js spells one. The check takes every shape a
-//  header can give and no other, and says which rule a key broke: a
-//  key starting with a digit was once refused as "not lowercase".
+//  A key in client_names, client_defaults or client_routes is a
+//  signature as the router's log/client.js spells one. The check takes
+//  every shape a header can give and no other, and says which rule a
+//  key broke: a key starting with a digit was once refused as "not
+//  lowercase".
 
 const SIGNATURE_CHARACTERS = "a client signature holds only lowercase " +
     "letters, digits, '_', '.' and '-'";
@@ -516,6 +517,71 @@ Deno.test("config — a wrong character is refused for that alone", () => {
         assert(message.includes(SIGNATURE_CHARACTERS), key);
         assert(!message.includes(SIGNATURE_ENDS), key);
     }
+});
+
+//  =====================================================================
+//  Client names
+//  =====================================================================
+//  A friendly name is looked up by signature. Under a key no client
+//  can have it is never used, and the log goes on showing the
+//  signature. Through v0.9.10 such a key passed with nothing said,
+//  where the same key in the two maps above stopped the boot.
+
+Deno.test("config — no client is renamed unless one is set", () => {
+    const parsed = validateConfig(config());
+
+    assertEquals(parsed.client_names, {});
+});
+
+Deno.test("config — every shape a signature takes may be named", () => {
+    for (const key of SIGNATURES) {
+        const parsed = validateConfig(config({
+            client_names: { [key]: "friendly" },
+        }));
+
+        assertEquals(parsed.client_names, { [key]: "friendly" });
+    }
+});
+
+Deno.test("config — a name for a signature no client has is refused", () => {
+    for (const key of ["OpenClaw", "OpenClaw/2026.6.11", "open claw", ""]) {
+        const message = messageFor(config({
+            client_names: { [key]: "my-agent" },
+        }));
+
+        assertEquals(
+            message,
+            `- client_names.${key}: ${SIGNATURE_CHARACTERS}, such as ` +
+                `'leantype'`,
+        );
+    }
+});
+
+Deno.test("config — a name under a shape no header gives is refused", () => {
+    for (const key of NEVER_SIGNATURES) {
+        const message = messageFor(config({
+            client_names: { [key]: "my-agent" },
+        }));
+
+        assert(
+            message.startsWith(`- client_names.${key}: ${SIGNATURE_ENDS}`),
+            `${key}: ${message}`,
+        );
+
+        //  Its characters are fine, and the message must not say
+        //  otherwise.
+        assert(!message.includes(SIGNATURE_CHARACTERS), key);
+    }
+});
+
+Deno.test("config — the friendly name itself is not a signature", () => {
+    //  Only the key is matched against a client. The value is what
+    //  the log shows, in whatever case its author likes.
+    const parsed = validateConfig(config({
+        client_names: { openclaw: "OpenClaw (work laptop)" },
+    }));
+
+    assertEquals(parsed.client_names.openclaw, "OpenClaw (work laptop)");
 });
 
 //  =====================================================================
