@@ -1411,6 +1411,141 @@ Deno.test("mlx — a size_gib added by a reload sizes the model", async () => {
 });
 
 //  =====================================================================
+//  One name listed twice
+//  =====================================================================
+//  A tag may hold a build per runner, and the backend lists each
+//  loaded build as a row of its own, under the one name. Each row
+//  holds its own memory, so each is counted from the row itself. A
+//  lookup by name would count both at the last row's bytes and judge
+//  both by the last row's runner. Nothing pinned here but the
+//  embedder, 1 GiB, so free is 96 - 8 - 1 - loaded.
+
+const TWIN = "fixture-twin:1b";
+
+function twinRow(gib, runner) {
+    const row = { name: TWIN, bytes: gibToBytes(gib), partial: false };
+
+    if (runner !== undefined) {
+        row.runner = runner;
+    }
+
+    return row;
+}
+
+//  The same two rows in both orders: the answer must not depend on
+//  which one the backend lists last.
+function bothOrders(first, second) {
+    return [[first, second], [second, first]];
+}
+
+function twinHarness(rows, entry = {}, options = {}) {
+    return harness({
+        config: { catalog: { [TWIN]: { pinned: false, ...entry } } },
+        loaded: rows,
+        ...options,
+    });
+}
+
+Deno.test("twin — two rows of one name are both counted", async () => {
+    //  No runner named, as from a backend that names none.
+    for (const rows of bothOrders(twinRow(40), twinRow(5))) {
+        const { broker } = twinHarness(rows);
+        const { budget } = await broker.snapshot();
+
+        assertEquals(budget.loadedBytes, gibToBytes(45));
+        assertEquals(budget.freeBytes, gibToBytes(96 - 8 - 1 - 45));
+        assertEquals(budget.unknowns, []);
+
+        //  42 GiB free. Counted at the last row twice, it would read
+        //  77 or 7.
+        const got = await reserve(broker, 60, { timeoutMs: 0 });
+
+        assertEquals(got.admitted, false);
+        assertStringIncludes(got.reason, "loaded 45.0 GiB");
+    }
+});
+
+Deno.test("twin — each row is floored on its own", async () => {
+    for (const rows of bothOrders(twinRow(40), twinRow(5))) {
+        const { broker } = twinHarness(rows, { size_gib: 10 });
+        const { budget } = await broker.snapshot();
+
+        //  40 stays 40; 5 is raised to the floor of 10.
+        assertEquals(budget.loadedBytes, gibToBytes(50));
+    }
+});
+
+Deno.test("twin — an MLX row is unknown whichever is last", async () => {
+    const pairs = bothOrders(twinRow(40, "mlx"), twinRow(5, "llamacpp"));
+
+    for (const rows of pairs) {
+        const { broker } = twinHarness(rows);
+        const { budget, unsized } = await broker.snapshot();
+
+        assertEquals(budget.freeBytes, null);
+
+        //  The llama.cpp row is still counted; the MLX one is not a size.
+        assertEquals(budget.loadedBytes, gibToBytes(5));
+        assertEquals(
+            budget.loaded.map((term) => [term.runner, term.bytes]).sort(),
+            [["llamacpp", gibToBytes(5)], ["mlx", null]],
+        );
+        assertEquals(budget.unknowns.length, 1);
+        assertStringIncludes(
+            budget.unknowns[0],
+            `'${TWIN}' is loaded on Ollama's MLX runner and has no size_gib`,
+        );
+
+        //  The name as a whole is judged by its MLX row.
+        assertEquals(unsized, [{
+            model: TWIN,
+            runner: "mlx",
+            pinned: false,
+            loaded: true,
+        }]);
+
+        const got = await reserve(broker, 1, { timeoutMs: 0 });
+
+        assertEquals(got.admitted, false);
+    }
+});
+
+Deno.test("twin — each row is judged by its own runner", async () => {
+    const pairs = bothOrders(twinRow(40, "mlx"), twinRow(5, "llamacpp"));
+
+    for (const rows of pairs) {
+        const { broker } = twinHarness(rows, { size_gib: 10 });
+        const { budget } = await broker.snapshot();
+
+        assertEquals(budget.unknowns, []);
+        assertEquals(budget.loadedBytes, gibToBytes(40 + 10));
+    }
+});
+
+Deno.test("twin — a pinned name keeps MLX if its rows disagree", async () => {
+    const pairs = bothOrders(twinRow(40, "mlx"), twinRow(5, "llamacpp"));
+
+    for (const rows of pairs) {
+        const { broker, sleeps } = twinHarness(rows, { pinned: true });
+        const { budget } = await broker.snapshot();
+        const term = budget.pinned.find((pin) => pin.model === TWIN);
+
+        assertEquals(term, {
+            model: TWIN,
+            runner: "mlx",
+            bytes: null,
+            source: "unknown",
+        });
+
+        const got = await reserve(broker, 1);
+
+        assertEquals(got.admitted, false);
+        assertEquals(sleeps.length, 0);
+        assertStringIncludes(got.reason, `pinned model '${TWIN}' is on Ollama`);
+    }
+});
+
+//  =====================================================================
 //  Reads overtaken by a hold's release
 //  =====================================================================
 //  A hold ends at the first byte, when the backend has the model. An
