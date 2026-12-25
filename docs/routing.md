@@ -30,7 +30,8 @@ Before anything else, Saxby checks that it can read the request:
 - `messages`, when sent, is an array of objects.
 - A message's `content` is a string or an array of parts, or is left
   out, as on an agent's tool-call turn.
-- Each part is an object, and a text part's `text` is a string.
+- Each part is an object, and a text part's `text`, when sent, is a
+  string.
 
 A body that fails is refused with a 400 and code `invalid_body`. The
 message names the field by its place and never repeats what was in
@@ -453,23 +454,27 @@ there, not 0.
 too, so a client that sends such bodies is still counted. Its tier is
 `refused` and its `route` names the part at fault: `invalid:json`,
 `invalid:body`, `invalid:model` or `invalid:messages`. Nothing in it
-was measured, so it holds the same zeros, and `requested_model` is
-empty unless the request's `model` was a string.
+was measured, so it holds the same zeros, and `v_client_mix` leaves
+it out of `avg_est_tokens` the same way. `requested_model` is empty
+unless the request's `model` was a string.
 
 Four columns record what Saxby added to a body: `system_prefix`,
 `client_defaults`, `message_prefix` with `message_prefix_gap_hours`,
 and `audio_moved`. They describe a body that went to the backend. A
-request Saxby stopped was never rewritten, and its row says so:
-`system_prefix`, `client_defaults` and the gap are empty, and
-`message_prefix` and `audio_moved` are 0. That is every row whose
-`outcome` is `refused` or `memory_refused`, and an `aborted` row
-whose client left while the request waited for memory.
+row is written when the routing decision is made, with nothing in
+them, and they are filled in when the body is rewritten and sent. A
+request Saxby stopped was never rewritten, so its row goes on saying
+nothing was added: `system_prefix`, `client_defaults` and the gap are
+empty, and `message_prefix` and `audio_moved` are 0. That is every row
+whose `outcome` is `refused` or `memory_refused`, an `aborted` row
+whose client left while the request waited for memory, and the open
+row of a request that was still waiting when saxbyd stopped.
 
-A row is written when its request goes to the backend, or when Saxby
-stops it. While a `saxby reserve` job holds memory, a request can
-wait for its model to fit, and it has no row until that wait ends.
-Its wait is in `memory_events` meanwhile, under the same
-`request_id` ([Memory broker](memory-broker.md#the-log)).
+`est_tokens` is worked out at the decision, before anything is added.
+So a stopped row's estimate still counts the time note, and the
+picked model's `system_prefix` when a model was picked, though the
+row says neither was added. It is the size the request would have
+gone out at, and the number a refusal for size names.
 
 ### Checking the estimate
 
