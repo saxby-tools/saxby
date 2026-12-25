@@ -217,3 +217,91 @@ Deno.test("explain — a refusal names the config line", async () => {
     assertEquals(got.skipped.length, 1);
     assertEquals(got.skipped[0].modelId, "tiny-model");
 });
+
+//  =====================================================================
+//  A body explain cannot read
+//  =====================================================================
+//  pipeline/body-check.test.js pins the check. These pin explain's
+//  side: a bad body is a 400 that names the field, in every mode, and
+//  never a 500. Through v0.9.10 a null entry in `messages` and a
+//  `model` that was not a string each threw.
+
+async function explainRaw(payload) {
+    const response = await app(fixtureConfig()).request("/saxby/v1/explain", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: payload,
+    });
+
+    return { status: response.status, answer: await response.json() };
+}
+
+Deno.test("explain — a body that is not JSON is a 400", async () => {
+    const got = await explainRaw("{not json");
+
+    assertEquals(got.status, 400);
+    assertEquals(got.answer.error.message, "Body must be valid JSON.");
+});
+
+Deno.test("explain — a body that is not an object is a 400", async () => {
+    for (const payload of ["null", "5", '"hello"', "[]"]) {
+        const got = await explainRaw(payload);
+
+        assertEquals(got.status, 400, payload);
+        assertEquals(
+            got.answer.error.message,
+            "Body must be a JSON object.",
+            payload,
+        );
+    }
+});
+
+Deno.test("explain — a malformed field is a 400 that names it", async () => {
+    const user = { role: "user", content: "hello" };
+
+    const cases = [
+        [{ model: 5, messages: [user] }, "'model' must be a string."],
+        [{ messages: "hello" }, "'messages' must be an array."],
+        [{ messages: [user, null] }, "'messages[1]' must be an object."],
+        [
+            { messages: [{ role: "user", content: 5 }] },
+            "'messages[0].content' must be a string or an array of parts.",
+        ],
+        [
+            { messages: [{ role: "user", content: [null] }] },
+            "'messages[0].content[0]' must be an object.",
+        ],
+        [
+            {
+                messages: [{
+                    role: "user",
+                    content: [{ type: "text", text: {} }],
+                }],
+            },
+            "'messages[0].content[0].text' must be a string.",
+        ],
+    ];
+
+    //  Routed, bypass and raw: no mode reads a body the others refuse.
+    for (const model of ["saxby", "saxby/code-model", "code-model"]) {
+        for (const [fields, message] of cases) {
+            const got = await explainRaw(JSON.stringify({ model, ...fields }));
+
+            assertEquals(got.status, 400, `${model}: ${message}`);
+            assertEquals(got.answer.error.message, message, model);
+        }
+    }
+});
+
+//  explain has always asked for `messages`, which the chat route does
+//  not: with none there is no decision to explain.
+Deno.test("explain — a body with no messages is still a 400", async () => {
+    for (const fields of [{}, { messages: null }]) {
+        const got = await explainRaw(
+            JSON.stringify({ model: "saxby", ...fields }),
+        );
+
+        assertEquals(got.status, 400);
+        assertStringIncludes(got.answer.error.message, "'messages' array");
+    }
+});
