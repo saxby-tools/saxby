@@ -1,0 +1,303 @@
+import { assertEquals, assertStringIncludes } from "@std/assert";
+import { AmdMemoryProbe, listCards } from "./amd.js";
+
+//  =====================================================================
+//  Fixtures
+//  =====================================================================
+//  Made up to fit the kernel's documentation of the amdgpu sysfs files
+//  (Documentation/gpu/amdgpu/driver-misc.rst): each file holds one
+//  whole number of bytes. NONE of it was read from AMD hardware; there
+//  was none at hand (issue #36). Nothing here reads a real file.
+
+const MIB = 2 ** 20;
+const GIB = 2 ** 30;
+
+const AMD = "0x1002\n";
+const INTEL = "0x8086\n";
+
+function bytes(count) {
+    return `${count}\n`;
+}
+
+//  A card: 24 GiB of its own, in a machine whose GTT, a share of
+//  system RAM, is larger. The larger number is not the ceiling.
+const CARD = {
+    vendor: AMD,
+    mem_info_vram_total: bytes(24 * GIB),
+    mem_info_vram_used: bytes(3 * GIB),
+    mem_info_gtt_total: bytes(32 * GIB),
+    mem_info_gtt_used: bytes(1 * GIB),
+};
+
+//  A shared-memory chip: a 512 MiB carve-out, and a GTT raised with
+//  kernel parameters to most of the machine's RAM.
+const CHIP = {
+    vendor: AMD,
+    mem_info_vram_total: bytes(512 * MIB),
+    mem_info_vram_used: bytes(300 * MIB),
+    mem_info_gtt_total: bytes(120 * GIB),
+    mem_info_gtt_used: bytes(20 * GIB),
+};
+
+//  An Intel device has a vendor file and none of amdgpu's.
+const INTEL_CARD = { vendor: INTEL };
+
+//  What else sits in /sys/class/drm beside the cards.
+const OTHER_NAMES = ["card0-DP-1", "card0-eDP-1", "renderD128", "version"];
+
+/**
+ * A fake /sys/class/drm. `cards` maps a card's name to its device
+ * files; a file that is missing rejects as NotFound, and one mapped
+ * to an Error rejects with it.
+ */
+function fakeSysfs(cards) {
+    const listDir = () =>
+        Promise.resolve([...OTHER_NAMES, ...Object.keys(cards)]);
+
+    const readText = (path) => {
+        const [, card, file] = path.match(
+            /^\/sys\/class\/drm\/(card\d+)\/device\/(\w+)$/,
+        );
+
+        const content = cards[card]?.[file];
+
+        if (content === undefined) {
+            return Promise.reject(new Deno.errors.NotFound(path));
+        }
+
+        if (content instanceof Error) {
+            return Promise.reject(content);
+        }
+
+        return Promise.resolve(content);
+    };
+
+    return [listDir, readText];
+}
+
+function read(cards) {
+    return AmdMemoryProbe.read(...fakeSysfs(cards));
+}
+
+//  =====================================================================
+//  listCards()
+//  =====================================================================
+
+Deno.test("amd — cards are picked out and put in number order", () => {
+    const names = ["renderD128", "card10", "card1-HDMI-A-1", "card2", "card0"];
+
+    assertEquals(listCards(names), ["card0", "card2", "card10"]);
+});
+
+//  =====================================================================
+//  read(): one device
+//  =====================================================================
+
+Deno.test("amd — a card's ceiling is its VRAM, not its GTT", async () => {
+    assertEquals(await read({ card0: CARD }), {
+        ceilingBytes: 24 * GIB,
+        ceilingSource: "amdgpu card0 mem_info_vram_total",
+        usedBytes: 3 * GIB,
+        usedSource: "amdgpu card0 mem_info_vram_used",
+    });
+});
+
+Deno.test("amd — a shared-memory chip's ceiling is its GTT", async () => {
+    assertEquals(await read({ card0: CHIP }), {
+        ceilingBytes: 120 * GIB,
+        ceilingSource: "amdgpu card0 mem_info_gtt_total (shared memory)",
+        usedBytes: 300 * MIB + 20 * GIB,
+        usedSource: "amdgpu card0 mem_info_vram_used + mem_info_gtt_used",
+    });
+});
+
+Deno.test("amd — exactly 1 GiB of VRAM reads as a card", async () => {
+    const reading = await read({
+        card0: { ...CHIP, mem_info_vram_total: bytes(GIB) },
+    });
+
+    assertEquals(reading.ceilingBytes, GIB);
+});
+
+Deno.test("amd — a chip with a large carve-out reads low", async () => {
+    //  The known miss: the files do not say this is a chip, so its
+    //  4 GiB carve-out is taken for a card's VRAM. Too low, never too
+    //  high.
+    const reading = await read({
+        card0: { ...CHIP, mem_info_vram_total: bytes(4 * GIB) },
+    });
+
+    assertEquals(reading.ceilingBytes, 4 * GIB);
+    assertEquals(reading.ceilingSource, "amdgpu card0 mem_info_vram_total");
+});
+
+Deno.test("amd — an Intel card0 is skipped for the AMD card1", async () => {
+    const reading = await read({ card0: INTEL_CARD, card1: CARD });
+
+    assertEquals(reading.ceilingBytes, 24 * GIB);
+    assertEquals(reading.ceilingSource, "amdgpu card1 mem_info_vram_total");
+});
+
+Deno.test("amd — a vendor id in capitals is still AMD's", async () => {
+    const reading = await read({ card0: { ...CARD, vendor: "0X1002\n" } });
+
+    assertEquals(reading.ceilingBytes, 24 * GIB);
+});
+
+//  =====================================================================
+//  read(): more than one device
+//  =====================================================================
+
+Deno.test("amd — two devices leave the ceiling unknown", async () => {
+    const reading = await read({ card0: CARD, card1: CHIP });
+
+    assertEquals(reading.ceilingBytes, null);
+    assertStringIncludes(reading.ceilingSource, "2 AMD devices");
+    assertStringIncludes(reading.ceilingSource, "card0 24.0 GiB");
+    assertStringIncludes(reading.ceilingSource, "card1 120.0 GiB shared");
+});
+
+Deno.test("amd — two devices' usage is their sum", async () => {
+    const reading = await read({ card0: CARD, card1: CHIP });
+
+    assertEquals(reading.usedBytes, 3 * GIB + 300 * MIB + 20 * GIB);
+    assertEquals(reading.usedSource, "amdgpu, summed over 2 devices");
+});
+
+Deno.test("amd — one unread device leaves the sum unknown", async () => {
+    //  A sum that skipped the unread device would undercount.
+    const reading = await read({
+        card0: CARD,
+        card1: { ...CARD, mem_info_vram_used: "?\n" },
+    });
+
+    assertEquals(reading.usedBytes, null);
+    assertStringIncludes(reading.usedSource, "card1");
+});
+
+//  =====================================================================
+//  read(): failures
+//  =====================================================================
+
+Deno.test("amd — no AMD device is unknown", async () => {
+    assertEquals(await read({ card0: INTEL_CARD }), {
+        ceilingBytes: null,
+        ceilingSource: "no AMD device under /sys/class/drm",
+        usedBytes: null,
+        usedSource: "no AMD device under /sys/class/drm",
+    });
+});
+
+Deno.test("amd — a /sys/class/drm that can't be listed says so", async () => {
+    const reading = await AmdMemoryProbe.read(
+        () => Promise.reject(new Deno.errors.NotFound("no drm")),
+        () => Promise.reject(new Error("unreachable")),
+    );
+
+    assertEquals(reading.ceilingBytes, null);
+    assertEquals(reading.usedBytes, null);
+    assertStringIncludes(reading.ceilingSource, "/sys/class/drm");
+    assertStringIncludes(reading.ceilingSource, "NotFound");
+});
+
+Deno.test("amd — missing memory files name the file", async () => {
+    //  An AMD device on another driver has the vendor id and none of
+    //  amdgpu's files.
+    const reading = await read({ card0: { vendor: AMD } });
+
+    assertEquals(reading.ceilingBytes, null);
+    assertEquals(reading.usedBytes, null);
+    assertStringIncludes(
+        reading.ceilingSource,
+        "/sys/class/drm/card0/device/mem_info_vram_total is not there",
+    );
+});
+
+Deno.test("amd — an unreadable total is unknown, not 0", async () => {
+    const reading = await read({
+        card0: {
+            ...CARD,
+            mem_info_vram_total: new Deno.errors.PermissionDenied("no"),
+        },
+    });
+
+    assertEquals(reading.ceilingBytes, null);
+    assertEquals(reading.usedBytes, null);
+    assertStringIncludes(reading.ceilingSource, "could not be read");
+    assertStringIncludes(reading.ceilingSource, "PermissionDenied");
+});
+
+Deno.test("amd — an unreadable usage costs usage only", async () => {
+    const reading = await read({
+        card0: {
+            ...CARD,
+            mem_info_vram_used: new Deno.errors.PermissionDenied("no"),
+        },
+    });
+
+    assertEquals(reading.ceilingBytes, 24 * GIB);
+    assertEquals(reading.usedBytes, null);
+    assertStringIncludes(reading.usedSource, "mem_info_vram_used");
+});
+
+Deno.test("amd — a total that is not a number is unknown", async () => {
+    for (const content of ["garbage\n", "", "24 GiB\n", "-5\n", "1.5e10\n"]) {
+        const reading = await read({
+            card0: { ...CARD, mem_info_vram_total: content },
+        });
+
+        assertEquals(reading.ceilingBytes, null);
+        assertStringIncludes(reading.ceilingSource, "is not a whole number");
+    }
+});
+
+Deno.test("amd — a chip with no GTT total is unknown", async () => {
+    const { mem_info_gtt_total: _gone, ...files } = CHIP;
+    const reading = await read({ card0: files });
+
+    assertEquals(reading.ceilingBytes, null);
+    assertStringIncludes(reading.ceilingSource, "mem_info_gtt_total");
+});
+
+Deno.test("amd — a chip with a GTT total of 0 is unknown", async () => {
+    const reading = await read({
+        card0: { ...CHIP, mem_info_gtt_total: bytes(0) },
+    });
+
+    assertEquals(reading.ceilingBytes, null);
+    assertStringIncludes(reading.ceilingSource, "is 0");
+});
+
+Deno.test("amd — a chip missing one usage file has no usage", async () => {
+    //  VRAM used alone would undercount what the chip holds.
+    const { mem_info_gtt_used: _gone, ...files } = CHIP;
+    const reading = await read({ card0: files });
+
+    assertEquals(reading.ceilingBytes, 120 * GIB);
+    assertEquals(reading.usedBytes, null);
+});
+
+//  =====================================================================
+//  isSupported()
+//  =====================================================================
+
+Deno.test("amd — picked on Linux with an AMD device", () => {
+    assertEquals(AmdMemoryProbe.isSupported("linux", () => true), true);
+});
+
+Deno.test("amd — not picked on Linux without one", () => {
+    assertEquals(AmdMemoryProbe.isSupported("linux", () => false), false);
+});
+
+Deno.test("amd — never picked off Linux, sysfs unread", () => {
+    let asked = false;
+
+    const supported = AmdMemoryProbe.isSupported("darwin", () => {
+        asked = true;
+
+        return true;
+    });
+
+    assertEquals(supported, false);
+    assertEquals(asked, false);
+});
