@@ -22,6 +22,13 @@
 //  audio model was measured. A message that puts text between two
 //  clips on purpose loses that layout: both clips lead, then the text.
 //
+//  Only the chat route calls this (routes/v1/chat.js), in all three
+//  of its modes, on a request it is about to send. The catch-all
+//  (routes/catch-all.js) passes every other path to the backend as it
+//  came and reorders nothing. Ollama's own /api/chat put the clip
+//  first by itself when that was measured. On any other path that
+//  takes parts in order, the order is the client's.
+//
 //  Every message is moved, not only the latest, and the same way each
 //  time. A client keeps its own copy of the conversation and sends it
 //  all back on the next turn, text first again. If only the latest
