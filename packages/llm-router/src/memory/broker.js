@@ -187,15 +187,6 @@ function listPinned(config, canonicalName) {
 }
 
 /**
- * Each pinned model's size_gib by name, undefined where it has none.
- * Every pinned name is a key, so the map also says which names are
- * pinned.
- */
-function mapPinnedSizes(pinned) {
-    return new Map(pinned.map((term) => [term.model, term.sizeGib]));
-}
-
-/**
  * Every model the config names, with its size_gib where it has one:
  * the catalog, then the active embedder. These are the models an
  * operator can give a size, so they are the ones the broker can name
@@ -334,6 +325,15 @@ function foldSizes(pairs) {
     }
 
     return folded;
+}
+
+//  The case-blind floors for a model sized by name, before the
+//  backend lists it: the catalog's sizes and each pinned model's own,
+//  which for the active embedder is its profile's.
+function foldNamedSizes(catalogSizes, pinned) {
+    const own = pinned.map((term) => [term.model, term.sizeGib]);
+
+    return foldSizes([...catalogSizes, ...own]);
 }
 
 //  One model as the budget takes it, once its size has been worked
@@ -481,7 +481,6 @@ export function createBroker(options) {
     //  every decision reads them fresh, so none sees half of each.
     let pinned = listPinned(config, backend.canonicalName);
     let pinnedNames = new Set(pinned.map((term) => term.model));
-    let pinnedSizes = mapPinnedSizes(pinned);
     let configured = listConfigured(config, backend.canonicalName);
     let catalogSizes = mapCatalogSizes(config, backend.canonicalName);
     let profileSizes = mapProfileSizes(config, backend.canonicalName);
@@ -491,7 +490,7 @@ export function createBroker(options) {
     //  before the backend lists it, reads the catalog and each pinned
     //  model's own size_gib. A row counted as loaded also reads every
     //  semantic profile (sizeGibOfRow).
-    let namedFloors = foldSizes([...catalogSizes, ...pinnedSizes]);
+    let namedFloors = foldNamedSizes(catalogSizes, pinned);
     let rowFloors = foldSizes([...catalogSizes, ...profileSizes]);
 
     let upstreamUrl = options.upstreamUrl;
@@ -685,11 +684,13 @@ export function createBroker(options) {
         return runners.get(row.name) ?? null;
     }
 
-    //  The size_gib the operator gave a loaded model that is not
-    //  pinned: its catalog entry's, or a semantic profile's, active
+    //  The size_gib the operator gave a row that is counted as
+    //  loaded: its catalog entry's, or a semantic profile's, active
     //  or not. Without the profiles, a loaded embedder whose profile
     //  has a size_gib but is not the active one would be told to get
-    //  the size_gib it already has.
+    //  the size_gib it already has. A further row of a pinned name is
+    //  such a row too, and a pinned model's own size_gib is always
+    //  one of the two read here.
     //
     //  When both give one, the larger counts. Each is a floor, a
     //  number the model is never to be counted below, and only the
@@ -715,17 +716,6 @@ export function createBroker(options) {
         return Math.max(catalogGib, profileGib);
     }
 
-    //  The size_gib that floors one /api/ps row: for a pinned name,
-    //  the one its pinned term is sized by, so every row of the name
-    //  is held to the same floor; for any other, sizeGibOfRow.
-    function floorGibOfRow(row) {
-        if (pinnedSizes.has(row.name)) {
-            return pinnedSizes.get(row.name);
-        }
-
-        return sizeGibOfRow(row);
-    }
-
     //  The one /api/ps row each pinned model's own term is sized from:
     //  the largest row of its name, the same one loadedMap keeps. A
     //  pinned term is one model at full size, held whether it is
@@ -745,7 +735,7 @@ export function createBroker(options) {
         const largest = new Map();
 
         for (const row of loaded) {
-            if (!pinnedSizes.has(row.name)) {
+            if (!pinnedNames.has(row.name)) {
                 continue;
             }
 
@@ -874,7 +864,7 @@ export function createBroker(options) {
         //  its bytes are null (isUnsized).
         const others = loaded
             .filter((row) => pinnedRows.get(row.name) !== row)
-            .map((row) => sizeRow(row, runners, floorGibOfRow(row)));
+            .map((row) => sizeRow(row, runners, sizeGibOfRow(row)));
 
         return computeBudget({
             ...readCeiling(machine.reading, memory),
@@ -1534,11 +1524,10 @@ export function createBroker(options) {
     function reconfigure(next) {
         pinned = listPinned(next, backend.canonicalName);
         pinnedNames = new Set(pinned.map((term) => term.model));
-        pinnedSizes = mapPinnedSizes(pinned);
         configured = listConfigured(next, backend.canonicalName);
         catalogSizes = mapCatalogSizes(next, backend.canonicalName);
         profileSizes = mapProfileSizes(next, backend.canonicalName);
-        namedFloors = foldSizes([...catalogSizes, ...pinnedSizes]);
+        namedFloors = foldNamedSizes(catalogSizes, pinned);
         rowFloors = foldSizes([...catalogSizes, ...profileSizes]);
         upstreamUrl = next.upstream_url;
 
