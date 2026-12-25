@@ -699,6 +699,28 @@ Without systemd, start `saxbyd` with whatever starts programs on that
 machine. In a container, see [Docker](docker.md).
 
 ```
+❌ "/home/you/it's here/saxbyd" cannot run as a systemd service: its path holds an apostrophe.
+   systemd does not start a program whose path holds a quote, an apostrophe, a backslash or a control character, such as a tab or a line break.
+   Link or move the program to a path with none of them, and pass that path with --bin.
+```
+
+Linux only. The path to `saxbyd` holds a character systemd will not
+have in the path of a program it runs, however the unit file is
+written. So install stops before it writes one. The first line names
+the character it found. The path is printed the way JSON writes text,
+so a tab shows as `\t` and a line break as `\n`.
+
+Give systemd a path without the character. A link is enough:
+
+```bash
+ln -s "/home/you/it's here/saxbyd" ~/.local/bin/saxbyd
+saxby service install --bin ~/.local/bin/saxbyd
+```
+
+The same characters in `XDG_CONFIG_HOME` are fine.
+[Services](services.md) has the reasons.
+
+```
 ❌ No service manager is supported on windows.
 ```
 
