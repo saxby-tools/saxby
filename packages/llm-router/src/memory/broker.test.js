@@ -2104,6 +2104,51 @@ Deno.test("profile — once it is loaded no reason is given", async () => {
     assertEquals(got.budget.loadedBytes, gibToBytes(2));
 });
 
+Deno.test("profile — a catalog model it sizes is not listed", async () => {
+    //  A catalog entry with no size_gib of its own, for a model a
+    //  profile does size. Loaded, it is sized by the profile, so it
+    //  refuses no job and needs nothing set.
+    const catalog = { [SPARE]: { pinned: false } };
+    const sized = { size_gib: 2 };
+
+    const atRest = spareHarness(sized, [], { catalog });
+    const held = spareHarness(sized, [spareRow(1, "mlx")], { catalog });
+
+    assertEquals((await atRest.broker.snapshot()).unsized, []);
+
+    const loaded = await held.broker.snapshot();
+
+    assertEquals(loaded.unsized, []);
+    assertEquals(loaded.budget.unknowns, []);
+    assertEquals(loaded.budget.loadedBytes, gibToBytes(2));
+
+    //  With no size_gib on the profile either, it is listed.
+    const bare = spareHarness({}, [], { catalog });
+
+    assertEquals((await bare.broker.snapshot()).unsized, [{
+        model: SPARE,
+        runner: "mlx",
+        pinned: false,
+        loaded: false,
+    }]);
+
+    //  Pinned, it is listed too: a pinned model reads its own entry's
+    //  size_gib and no profile's, so it is refusing jobs now.
+    const pinned = spareHarness(sized, [], {
+        catalog: { [SPARE]: { pinned: true } },
+    });
+
+    const snapshot = await pinned.broker.snapshot();
+
+    assertEquals(snapshot.budget.freeBytes, null);
+    assertEquals(snapshot.unsized, [{
+        model: SPARE,
+        runner: "mlx",
+        pinned: true,
+        loaded: false,
+    }]);
+});
+
 Deno.test("profile — a load not yet listed is not sized by it", async () => {
     let hold = null;
 
