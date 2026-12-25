@@ -108,7 +108,9 @@ once the guard has let it through:
    ([`pipeline/resolve.js`](../packages/llm-router/src/pipeline/resolve.js)).
    Tiers 1 and 2 are synchronous and cost microseconds. Tier 3 makes one
    embedding call, so it runs only when both abstain. Every tier that
-   declines records why.
+   declines records why. A `client_routes` entry for the client from
+   step 1 answers between tiers 1 and 2 and ends routing there, with
+   one model and no fallback.
 4. **Select.** The first candidate whose context window fits wins.
    Requests nothing can serve are refused with a 400 here, without
    touching the backend.
@@ -143,7 +145,7 @@ the time note, so nothing can put text back in front of a clip.
 | Route                    | What it does                                       |
 | ------------------------ | -------------------------------------------------- |
 | `GET /v1/models`         | Lists `saxby` and `saxby/<model>`                  |
-| `POST /saxby/v1/explain` | Runs steps 2 to 4 only; returns the decision       |
+| `POST /saxby/v1/explain` | Runs steps 1 to 4 only; returns the decision       |
 | `GET /saxby/v1/status`   | Instance, port, pid and version                    |
 | `/saxby/v1/reservations` | The memory broker's API, for `saxby reserve`       |
 | anything else            | Proxied to the backend unchanged, minus management |
