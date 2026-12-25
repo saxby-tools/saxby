@@ -346,6 +346,92 @@ Deno.test("reload — a route to a missing model is declined", async () => {
 });
 
 //  =====================================================================
+//  An embedder in the catalog
+//  =====================================================================
+//  A warning, not a refusal, so the file is applied and the model is
+//  named: once for the config saxbyd boots with, when the reloader is
+//  handed it, and once for every config a save swaps in.
+
+const EMBEDDER_IN_CATALOG = {
+    semantic: SEMANTIC_BLOCK,
+    catalog: {
+        "model-a": { name: "model-a", max_context: 8000 },
+        "bge-m3": { name: "bge-m3", max_context: 8000 },
+    },
+};
+
+Deno.test("embedder — one in the catalog is named at boot", () => {
+    const h = harness({ config: testConfig(EMBEDDER_IN_CATALOG) });
+
+    assertEquals(h.warned.length, 1);
+    assert(h.warned[0].startsWith("⚠️  Catalog model 'bge-m3'"));
+    assertStringIncludes(h.warned[0], "semantic.profiles.bge");
+    assertStringIncludes(h.warned[0], "cannot answer a chat request");
+});
+
+Deno.test("embedder — one outside the catalog boots with no word", () => {
+    const h = harness({ config: testConfig({ semantic: SEMANTIC_BLOCK }) });
+
+    assertEquals(h.warned, []);
+});
+
+Deno.test("embedder — a save that adds one is applied and named", async () => {
+    const h = harness({ config: testConfig({ semantic: SEMANTIC_BLOCK }) });
+
+    h.save(testConfig(EMBEDDER_IN_CATALOG));
+
+    const got = await h.reloader.reload();
+
+    //  Named, not refused: the edit is the running config.
+    assertEquals(got.outcome, RELOAD_APPLIED);
+    assert(Object.hasOwn(h.reloader.current().config.catalog, "bge-m3"));
+
+    assertEquals(h.warned.length, 1);
+    assertStringIncludes(h.warned[0], "Catalog model 'bge-m3'");
+});
+
+Deno.test("embedder — every reload names one still there", async () => {
+    const h = harness({ config: testConfig(EMBEDDER_IN_CATALOG) });
+
+    //  An edit that has nothing to do with the catalog.
+    h.save(testConfig({ ...EMBEDDER_IN_CATALOG, log_prompts: true }));
+
+    await h.reloader.reload();
+
+    assertEquals(h.warned.length, 2);
+    assertStringIncludes(h.warned[1], "Catalog model 'bge-m3'");
+});
+
+Deno.test("embedder — taking it out of the catalog ends it", async () => {
+    const h = harness({ config: testConfig(EMBEDDER_IN_CATALOG) });
+
+    h.save(testConfig({ semantic: SEMANTIC_BLOCK }));
+
+    const got = await h.reloader.reload();
+
+    assertEquals(got.outcome, RELOAD_APPLIED);
+    assertEquals(h.warned.length, 1);
+});
+
+Deno.test("embedder — a save that is not applied names nothing", async () => {
+    const h = harness({ config: testConfig(EMBEDDER_IN_CATALOG) });
+
+    //  Nothing changed, so nothing new is serving.
+    await h.reloader.reload();
+
+    assertEquals(h.warned.length, 1);
+
+    //  Declined: the one line is the decline, and the old config,
+    //  already named at boot, keeps serving.
+    h.save(new Error("❌ Invalid config in config.jsonc:\n- oops"));
+
+    await h.reloader.reload();
+
+    assertEquals(h.warned.length, 2);
+    assertStringIncludes(h.warned[1], "NOT applied");
+});
+
+//  =====================================================================
 //  Tier 3
 //  =====================================================================
 
