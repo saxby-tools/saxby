@@ -778,10 +778,29 @@ export function createBroker(options) {
         return finishTerm(row.name, runner, size, rowFloors);
     }
 
+    //  Marks a model of no known size that a semantic profile gives
+    //  a size_gib, so the reason does not say it has none. Such a
+    //  model is never pinned: the active profile's is, and is sized
+    //  by its profile whether loaded or not. Any other profile's
+    //  size_gib counts only for a loaded row (sizeGibOfRow), so
+    //  before the backend lists the model its size is unknown, and
+    //  the true reason is that the size_gib does not count yet.
+    function noteProfile(term) {
+        if (term.bytes !== null) {
+            return term;
+        }
+
+        if (!profileSizes.has(term.model)) {
+            return term;
+        }
+
+        return { ...term, profileSized: true };
+    }
+
     //  A forwarded load the budget cannot count, as the budget is
     //  told of it: sized by name, so with the by-name floors' alias.
     function unknownLoad(model, runner) {
-        return finishTerm(model, runner, UNSIZED, namedFloors);
+        return noteProfile(finishTerm(model, runner, UNSIZED, namedFloors));
     }
 
     //  Jobs, plus the holds for loads the backend does not list yet.
@@ -1114,11 +1133,9 @@ export function createBroker(options) {
         }
 
         const sizeGib = catalogSizes.get(name);
+        const term = sizeTerm(name, sizeGib, loadedByName, runners);
 
-        return {
-            pinned: false,
-            ...sizeTerm(name, sizeGib, loadedByName, runners),
-        };
+        return { pinned: false, ...noteProfile(term) };
     }
 
     function holdHandle(entry) {

@@ -41,6 +41,15 @@ const MLX_GAP = `what Ollama reports for that runner may be only ` +
     `what it holds so far; give it size_gib in the config, sized at ` +
     `the context length it is loaded with`;
 
+//  Said of a model that is not loaded yet when a semantic profile
+//  that is not the active one gives it a size_gib. The broker counts
+//  such a size_gib only for a model the backend lists as loaded
+//  (broker.js, sizeGibOfRow), so before that the model's size is
+//  unknown. "Has no size_gib" would be false, and "give it size_gib"
+//  a fix already made.
+const PROFILE_GAP = `the size_gib on its semantic profile counts only ` +
+    `once the model is loaded, because that profile is not the active one`;
+
 //  The most the formula takes for a ceiling: 64 TiB. That is all the
 //  memory Linux maps on an x86-64 machine with four-level page tables
 //  ("direct mapping of all physical memory", 64 TB, in the kernel's
@@ -76,9 +85,12 @@ const MAX_CEILING_BYTES = 2 ** 46;
  * @property {ModelTerm[]} loaded - Not pinned.
  * @property {number} reservedBytes - Every job, plus every forwarded
  *     load of known size the backend does not list yet.
- * @property {{ model: string, runner: string | null,
- *     alias?: string }[]} unknownLoads - Forwarded loads the backend
- *     does not list yet whose models have no known size.
+ * @property {{ model: string, runner: string | null, alias?: string,
+ *     profileSized?: boolean }[]} unknownLoads - Forwarded loads the
+ *     backend does not list yet whose models have no known size.
+ *     `profileSized` is true when a semantic profile that is not the
+ *     active one gives the model a size_gib, which counts only once
+ *     the model is loaded.
  * @property {string | null} residencyError - Why the backend could
  *     not say what it has loaded, or null when it did.
  * @property {string | null} runnersError - Why the backend could not
@@ -166,8 +178,18 @@ export function describeLoadedGap(term) {
 
 function describeLoadingGap(load) {
     if (isOnMlx(load)) {
+        if (load.profileSized) {
+            return `'${load.model}' is loading on Ollama's MLX runner, ` +
+                `where only a size_gib sizes a model, and ${PROFILE_GAP}`;
+        }
+
         return `'${load.model}' is loading on Ollama's MLX runner and ` +
             `has no size_gib: ${MLX_GAP}` + describeAlias(load);
+    }
+
+    if (load.profileSized) {
+        return `'${load.model}' is loading with no known size: it has ` +
+            `not been seen loaded, and ${PROFILE_GAP}`;
     }
 
     return `'${load.model}' is loading with no known size: it has not ` +
@@ -176,7 +198,17 @@ function describeLoadingGap(load) {
 
 function describeTargetGap(target) {
     if (isOnMlx(target)) {
+        if (target.profileSized) {
+            return `'${target.model}' is on Ollama's MLX runner, where ` +
+                `only a size_gib sizes a model, and ${PROFILE_GAP}`;
+        }
+
         return describeMlxGap(target.model) + describeAlias(target);
+    }
+
+    if (target.profileSized) {
+        return `'${target.model}' has no known size: it has not been ` +
+            `seen loaded, and ${PROFILE_GAP}`;
     }
 
     return `'${target.model}' has no known size: it has not been seen ` +
@@ -435,7 +467,9 @@ export function decideReservation(budget, bytes) {
  * set aside, beside a job that is using its own.
  * @param {ReturnType<typeof computeBudget>} budget
  * @param {{ model: string, pinned: boolean, bytes: number | null,
- *     source: string, runner: string | null }} target
+ *     source: string, runner: string | null, alias?: string,
+ *     profileSized?: boolean }} target - `alias` and `profileSized`
+ *     as on a ModelTerm and an unknown load.
  * @returns {{ fits: boolean, neverFits: boolean, reason: string }}
  */
 export function decideLoad(budget, target) {
