@@ -649,3 +649,58 @@ export function validateConfig(rawConfig) {
 
     return result.output;
 }
+
+/**
+ * Names each catalog model that a semantic profile also names as its
+ * embedding model, one warning per model.
+ *
+ * An embedding model must never be in the catalog: anything there can
+ * be sent a chat request, and an embedder cannot answer one. That
+ * rule was kept only by `saxby config generate`, which a hand-written
+ * file never met.
+ *
+ * Returns warnings and refuses nothing. A config with an embedder in
+ * its catalog ran before this check, and an upgrade must not stop it.
+ * The lines are for saxbyd to print each time it starts serving a
+ * config, so the model is named and the choice stays the operator's,
+ * as with a short API token.
+ *
+ * A semantic profile is the only place a config says a model is an
+ * embedder, so one that no profile names is not seen here. The names
+ * are compared as written. A profile that is not active counts: its
+ * model is an embedder by the file's own word.
+ * @param {Object} config - A validated config.
+ * @returns {string[]} human-readable warnings
+ */
+export function describeCatalogEmbedders(config) {
+    const profiles = config.semantic?.profiles ?? {};
+
+    //  Model, then every profile that names it, in the file's order.
+    const named = new Map();
+
+    for (const [profileName, profile] of Object.entries(profiles)) {
+        if (!Object.hasOwn(config.catalog, profile.model)) {
+            continue;
+        }
+
+        const paths = named.get(profile.model) ?? [];
+
+        paths.push(`semantic.profiles.${profileName}`);
+        named.set(profile.model, paths);
+    }
+
+    const warnings = [];
+
+    for (const [model, paths] of named) {
+        warnings.push(
+            `Catalog model '${model}' is also the embedding model of ` +
+                `${paths.join(" and ")}. An embedding model cannot ` +
+                `answer a chat request, and any catalog model can be ` +
+                `sent one, by name or by routing. If '${model}' is an ` +
+                `embedding model, take it out of the catalog. If it is ` +
+                `a chat model, point the profile at an embedding model.`,
+        );
+    }
+
+    return warnings;
+}
