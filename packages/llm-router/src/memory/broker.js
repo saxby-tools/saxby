@@ -217,6 +217,38 @@ function mapCatalogSizes(config, canonicalName) {
     return sizes;
 }
 
+/**
+ * The size_gib of every semantic profile's model, active or not. A
+ * profile that is not active is not pinned, but its model can still
+ * be loaded, by a client that asks for it or left over from before a
+ * switch, and the operator has said how big it is. Two profiles may
+ * name one model, to compare thresholds; the larger size is kept.
+ */
+function mapProfileSizes(config, canonicalName) {
+    const sizes = new Map();
+
+    if (!config.semantic) {
+        return sizes;
+    }
+
+    for (const profile of Object.values(config.semantic.profiles)) {
+        if (profile.size_gib === undefined) {
+            continue;
+        }
+
+        const model = canonicalName(profile.model);
+        const known = sizes.get(model) ?? 0;
+
+        if (known >= profile.size_gib) {
+            continue;
+        }
+
+        sizes.set(model, profile.size_gib);
+    }
+
+    return sizes;
+}
+
 //  size_gib is a floor under what the backend reports, not a stand-in
 //  that the first report replaces. The backend's number can be less
 //  than the model needs, and the catalog's number is the one thing
@@ -344,6 +376,7 @@ export function createBroker(options) {
     let pinnedNames = new Set(pinned.map((term) => term.model));
     let configured = listConfigured(config, backend.canonicalName);
     let catalogSizes = mapCatalogSizes(config, backend.canonicalName);
+    let profileSizes = mapProfileSizes(config, backend.canonicalName);
     let upstreamUrl = options.upstreamUrl;
 
     let sweepTimer = null;
@@ -514,6 +547,20 @@ export function createBroker(options) {
         return runners.get(row.name) ?? null;
     }
 
+    //  The size_gib the operator gave a loaded model that is not
+    //  pinned: its catalog entry's, else a semantic profile's, active
+    //  or not. Without the profiles, a loaded embedder whose profile
+    //  has a size_gib but is not the active one would be told to get
+    //  the size_gib it already has.
+    //
+    //  Only a loaded row reads the profiles. There the number can only
+    //  raise the count, or stand where the MLX rule would have had
+    //  none. A load not yet listed is still sized by the catalog
+    //  alone, as before.
+    function sizeGibOfRow(row) {
+        return catalogSizes.get(row.name) ?? profileSizes.get(row.name);
+    }
+
     //  One /api/ps row that is not pinned, as the budget counts it:
     //  from the row itself, its own bytes and its own runner, and
     //  never looked up by name. When the backend lists one name twice,
@@ -522,7 +569,7 @@ export function createBroker(options) {
     //  pair and can skip the MLX rule for one of them.
     function sizeRow(row, runners) {
         const runner = runnerOfRow(row, runners);
-        const sizeGib = catalogSizes.get(row.name);
+        const sizeGib = sizeGibOfRow(row);
 
         if (isUnsized(runner, sizeGib)) {
             return { model: row.name, runner, bytes: null, source: "unknown" };
@@ -1244,6 +1291,7 @@ export function createBroker(options) {
         pinnedNames = new Set(pinned.map((term) => term.model));
         configured = listConfigured(next, backend.canonicalName);
         catalogSizes = mapCatalogSizes(next, backend.canonicalName);
+        profileSizes = mapProfileSizes(next, backend.canonicalName);
         upstreamUrl = next.upstream_url;
 
         //  The runners in hand came from the old address.
