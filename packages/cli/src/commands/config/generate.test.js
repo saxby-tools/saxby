@@ -228,16 +228,23 @@ Deno.test("mlx — the catalog's comment names each model", () => {
     assert(comments.some((line) => line.includes('"size_gib"')));
 });
 
-Deno.test("mlx — no size_gib is written, and the file loads", () => {
-    const rendered = renderJsoncConfig(MLX_PAYLOAD, {
+Deno.test("mlx — the notes are comments and change no value", () => {
+    //  The payload here is built by hand, so this cannot show what
+    //  the wizard puts in one. It shows what the notes do to a file:
+    //  nothing but comments. With them the file loads to the same
+    //  config as without, so a note never turns into a size_gib.
+    const noted = renderJsoncConfig(MLX_PAYLOAD, {
         catalog: describeMlxCatalog([MLX_MODEL]),
         semantic: describeMlxEmbedder(MLX_EMBEDDER),
     });
 
-    const config = validateConfig(parseJsonc(rendered));
+    const plain = renderJsoncConfig(MLX_PAYLOAD);
 
-    assertEquals(config.catalog[MLX_MODEL].size_gib, undefined);
-    assertEquals(config.semantic.profiles[MLX_EMBEDDER].size_gib, undefined);
+    assert(noted !== plain);
+    assertEquals(
+        validateConfig(parseJsonc(noted)),
+        validateConfig(parseJsonc(plain)),
+    );
 });
 
 Deno.test("mlx — an embedder on the MLX runner is named too", () => {
