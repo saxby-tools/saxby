@@ -918,6 +918,105 @@ Deno.test("load — a pinned model passes once the budget is back", async () => 
     assertEquals(control.events[2].budget.freeBytes, gibToBytes(7));
 });
 
+//  The wait must not end because a term could not be read. Pinned 51
+//  and reserved 60 are 23 GiB over a room of 88 whatever is loaded,
+//  so a read of the backend that fails changes nothing that matters.
+
+const OVER_AT_LEAST = `'${BIG}' is pinned, but the budget is over by ` +
+    `at least 23.0 GiB, so its space is not free; that counts only what ` +
+    `is known (ceiling 96.0 GiB - margin 8.0 GiB - pinned 51.0 GiB - ` +
+    `loaded 0.0 GiB - reserved 60.0 GiB), and free memory is unknown: `;
+
+async function overBudget(options = {}) {
+    const control = bigHarness(options);
+
+    assert((await reserve(control.broker, 60)).admitted);
+    pinBig(control.broker);
+
+    return control;
+}
+
+Deno.test("load — one failed read does not end a pinned wait", async () => {
+    const DOWN = new Error("Could not reach Ollama");
+
+    //  /api/ps fails on the fourth poll of the wait and answers again
+    //  on the fifth. The load was let through at that fourth poll.
+    const control = await overBudget({
+        onSleep: (count, held) => {
+            if (count === 3) {
+                held.setLoaded(DOWN);
+            }
+
+            if (count === 4) {
+                held.setLoaded([]);
+            }
+        },
+    });
+
+    const got = await gate(control.broker, BIG);
+
+    assertEquals(got.admitted, false);
+    assertEquals(got.waitedMs, 10_000);
+    assertEquals(kinds(control.events).slice(-2), [
+        "load:wait",
+        "load:refuse",
+    ]);
+    assertStringIncludes(got.reason, "over by 23.0 GiB");
+});
+
+Deno.test("load — a silent backend holds an over-budget pin", async () => {
+    const control = await overBudget();
+
+    control.setLoaded(new Error("Could not reach Ollama"));
+
+    const got = await gate(control.broker, BIG);
+
+    assertEquals(got.admitted, false);
+    assertEquals(
+        got.reason,
+        `waited 10 s; ${OVER_AT_LEAST}the backend could not say what is ` +
+            `loaded: Could not reach Ollama`,
+    );
+});
+
+Deno.test("load — unread runners hold an over-budget pin too", async () => {
+    const control = await overBudget({
+        onSleep: (count, held) => {
+            if (count === 3) {
+                held.setRunners(new Error("HTTP 500 for /api/tags"));
+            }
+
+            if (count === 4) {
+                held.setRunners(new Map());
+            }
+        },
+    });
+
+    const got = await gate(control.broker, BIG);
+
+    assertEquals(got.admitted, false);
+    assertEquals(got.waitedMs, 10_000);
+});
+
+Deno.test("load — an unsized model beside it does not free a pin", async () => {
+    //  A model loaded on the MLX runner with no size_gib makes free
+    //  unknown. It holds memory all the same, and cannot make room.
+    const control = await overBudget();
+
+    control.setLoaded([{
+        name: "fixture-stray:7b",
+        bytes: gibToBytes(7),
+        partial: false,
+        runner: "mlx",
+    }]);
+
+    const got = await gate(control.broker, BIG);
+
+    assertEquals(got.admitted, false);
+    assertStringIncludes(got.reason, OVER_AT_LEAST);
+    assertStringIncludes(got.reason, "'fixture-stray:7b' is loaded on");
+});
+
 Deno.test("load — a pinned model passes with free at zero", async () => {
     const { broker } = bigHarness({
         config: { catalog: { [BIG]: { pinned: true, size_gib: 50 } } },
