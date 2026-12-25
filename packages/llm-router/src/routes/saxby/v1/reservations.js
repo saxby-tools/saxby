@@ -7,7 +7,9 @@
 //                                               it waits
 //    POST   /saxby/v1/reservations/:id/heartbeat check in
 //    DELETE /saxby/v1/reservations/:id           release
-//    GET    /saxby/v1/reservations              the budget and ledger
+//    GET    /saxby/v1/reservations              the budget and ledger,
+//                                               and the models that
+//                                               need a size_gib
 //
 //  Behind the security guard like every route, so only local,
 //  non-browser clients reach it. Numbers are whole bytes; messages use
@@ -20,6 +22,7 @@ import {
     CODE_MEMORY,
     CODE_PID,
 } from "../../../memory/broker.js";
+import { describeMlxGap } from "../../../memory/budget.js";
 import { isPid } from "../../../memory/liveness.js";
 
 const BASE_PATH = "/saxby/v1/reservations";
@@ -86,6 +89,19 @@ function budgetView(budget) {
         unknowns: budget.unknowns,
         used_bytes: budget.usedBytes,
         used_source: budget.usedSource,
+    };
+}
+
+//  A model the config names that the broker cannot size, loaded or
+//  not, with the sentence a refused job would get. `pinned` and
+//  `loaded` say whether it is refusing jobs now.
+function unsizedView(entry) {
+    return {
+        model: entry.model,
+        runner: entry.runner,
+        pinned: entry.pinned,
+        loaded: entry.loaded,
+        reason: describeMlxGap(entry.model),
     };
 }
 
@@ -304,6 +320,10 @@ async function list(c) {
         budget: budgetView(snapshot.budget),
         reservations: snapshot.jobs.map(jobView),
         holds: snapshot.holds.map(holdView),
+        //  Shown before a job is refused for it, not only after: a
+        //  model in this list makes free memory unknown once it is
+        //  pinned or loaded.
+        needs_size_gib: snapshot.unsized.map(unsizedView),
     });
 }
 
