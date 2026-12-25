@@ -17,15 +17,23 @@
 //  Built:
 //
 //    PyTorch on Apple's GPU     environment. Caps GPU memory.
-//    systemd-run on Linux       wrap. Caps the job's SYSTEM RAM with a
-//                               cgroup's MemoryMax. It does NOT cap
-//                               memory on a GPU card; see the header of
-//                               systemd-run.js before counting on it.
+//    systemd-run on Linux       wrap. On a shared-memory chip only,
+//                               where GPU memory is system RAM: caps
+//                               the job's SYSTEM RAM with a cgroup's
+//                               MemoryMax, and gives it no swap. On a
+//                               machine with a GPU card it sets no cap
+//                               and says so; see the header of
+//                               systemd-run.js for why.
 //
-//  Not built: a cap on what a job holds on a GPU card. MLX gets no
-//  limiter either, because it reads no environment variable for its
-//  limit: an MLX job caps itself from SAXBY_RESERVED_BYTES, which
-//  reserve/run.js sets on every platform.
+//  Each limiter is told where the ceiling came from, and caps only
+//  when that is the number or the machine its cap is for. No cap,
+//  said plainly, beats a cap that is wrong.
+//
+//  Not built: a cap on what a job holds on a GPU card. On Linux
+//  nothing caps that. MLX gets no limiter either, because it reads no
+//  environment variable for its limit: an MLX job caps itself from
+//  SAXBY_RESERVED_BYTES, which reserve/run.js sets on every platform,
+//  and so can any job on a card that knows how to cap itself.
 
 import { MpsWatermarkLimiter } from "./mps.js";
 import { SystemdRunLimiter } from "./systemd-run.js";
