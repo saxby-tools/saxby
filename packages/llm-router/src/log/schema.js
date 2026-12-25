@@ -354,10 +354,14 @@ export const MIGRATIONS = [
     //  "0.9.10" with no "v": the one `saxbyd --version` prints and
     //  /saxby/v1/status reports. The writer stamps it (db.js), never a
     //  route, so no row a build writes can go without it. NULL is a
-    //  row from before this column.
+    //  row written by a build older than this column: before the
+    //  migration, or after it by an older build run on the same file,
+    //  which writes its rows and leaves the column empty.
     //
     //  It tells releases apart, not builds. A build made from a
-    //  checkout between two releases carries the earlier one's number.
+    //  checkout between two releases carries the earlier one's number,
+    //  so "0.9.10" here is such a build and never the 0.9.10 release,
+    //  which has no stamp.
     //
     //  memory_events gets the column for the same reason: a change to
     //  how the budget is worked out changes what its rows mean.
