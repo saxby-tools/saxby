@@ -14,13 +14,15 @@
 //
 //    the time note      before the tiers run, so the fit check and
 //                       the row both hold it
-//    the system_prefix  once a model is picked, so the row holds it
+//    the system_prefix  model by model. The fit check charges each
+//                       candidate its own (resolve.js, neededFor),
+//                       and once a model is picked the routes add
+//                       that model's to the estimate the row holds
 //
-//  That leaves one thing uncounted. The fit check weighs each
-//  candidate without that candidate's own system_prefix, since the
-//  check runs inside resolve.js, before there is a picked model to
-//  read a prefix from. Charging each candidate its own prefix is that
-//  file's to do.
+//  Both of those use estimatePrefixTokens, so for the picked model
+//  the size the check weighed and the size on the row are one number.
+//  The estimate a route hands the pipeline must carry no prefix: one
+//  that did would be charged it a second time there.
 //
 //  Everything here is synchronous and reads no log. The exact notes
 //  are not known until the decision log has been asked when each
@@ -99,7 +101,8 @@ export function estimateNoteTokens(body, config, receivedAt) {
  * for no model at all, which is a refused request.
  *
  * @param {Object} config - the running config
- * @param {string | null} model - the picked model's catalog key
+ * @param {string | null} model - a catalog key: a candidate the fit
+ *     check is weighing, or the model that was picked
  * @returns {number} whole tokens
  */
 export function estimatePrefixTokens(config, model) {
