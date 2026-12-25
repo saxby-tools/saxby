@@ -209,16 +209,33 @@ either.
 
 On Linux a ceiling can also be unknown for one reading, when
 `nvidia-smi` fails or gives no answer. saxbyd runs it a second time
-before it gives up. If that fails too, the job is refused at once all
-the same, but the reason is a different one:
+before it gives up. If that fails too, and `memory.ceiling_gib` is
+not set, the job is refused at once all the same, but the reason is a
+different one:
 
 ```
-the memory ceiling could not be read this time, so try again: /usr/bin/nvidia-smi gave no answer in 5 s, tried twice
+the memory ceiling could not be read this time (try again; if it keeps failing, set memory.ceiling_gib): /usr/bin/nvidia-smi gave no answer in 5 s, tried twice
 ```
 
-"Try again" means run the job again; the next job reads the card
-again. A ceiling nobody set says "the memory ceiling is unknown", and
-that one needs the config.
+"Try again" means run the job again: the next job reads the card
+again. Some failures do not pass by themselves, such as a driver
+updated with no reboot since. For those the reason names the setting
+that gets jobs running in the meantime.
+
+A third reason is for an `nvidia-smi` that hung and could not be
+stopped. saxbyd starts no other beside it, so the next job would not
+read the card either, and the reason does not say to try again:
+
+```
+the memory ceiling cannot be read until a stuck program is gone or saxbyd restarts: /usr/bin/nvidia-smi was not started: the one before it gave no answer and is still running after SIGKILL
+```
+
+A ceiling nobody set says "the memory ceiling is unknown", and that
+one needs the config.
+
+With `memory.ceiling_gib` set, a reading that failed is not refused
+for its ceiling: the config stands in for it, held to the last total
+that was measured ([Config](#config)).
 
 The rest may clear in time, so a job waits for them. The backend may
 answer on the next poll, a loaded model goes when the backend unloads
@@ -606,9 +623,32 @@ The second line is what a machine sees if it set `ceiling_gib` before
 Saxby could read its card, and set it higher than the card. The
 card's own size counts from then on.
 
-When a reading fails, `ceiling_gib` stands in for it, at whatever you
-set, with no measurement to hold it down. That is one more reason not
-to set it above what the GPU holds.
+**When a reading gives no ceiling, `ceiling_gib` stands in for it.**
+That was always so, and it is the one case where the config's number
+counts with no measurement taken beside it. On Linux Saxby holds it
+down with the last total it measured. Once a card has been read, a
+later reading that fails counts the smaller of that total and
+`ceiling_gib`:
+
+```
+nvidia-smi memory.total as last read, 4.0 GiB, because /usr/bin/nvidia-smi gave no answer in 5 s, tried twice; memory.ceiling_gib is 24.0 GiB, and the config can only lower a measured ceiling
+```
+
+That kept total is never the ceiling by itself. With no
+`ceiling_gib`, a reading that fails is refused, whatever was read
+before. It is forgotten when saxbyd stops. Because it only ever
+lowers what the config would give, one that has gone out of date
+cannot let in more.
+
+Two cases are left for a `ceiling_gib` set above what the GPU holds:
+
+- **No reading has worked since saxbyd started.** There is no total
+  to hold the config down, so it counts as set. This is why
+  `ceiling_gib` should never be above what the GPU holds.
+- **An `nvidia-smi` is stuck, and no reading has worked.** The config
+  does not stand in at all, and jobs are refused until that program
+  is gone or saxbyd restarts. Saxby did not look at the card, and a
+  look might have found less than the config says.
 
 **On macOS a measured ceiling still wins**, and `ceiling_gib` only
 fills a gap. PyTorch's cap is a ratio of the measured number
@@ -760,12 +800,15 @@ had neither says the same.
 
 **An unknown ceiling means every job is refused until you set
 `memory.ceiling_gib`.** The boot line and every refusal say why it is
-unknown. The one exception is a reading that failed this once: the
-next job reads again, and the message says "try again" and asks for
-no setting.
+unknown. Two kinds can end without it. A reading that failed this
+once is read again at the next job, and its message says to try
+again, and to set `memory.ceiling_gib` if it keeps failing. A reading
+blocked by a stuck `nvidia-smi` is read again once that program is
+gone ([The budget](#the-budget)).
 
 **`memory.ceiling_gib` can lower a measured ceiling on Linux, and
-never raise one** ([Config](#config)).
+never raises one.** When a reading gives no ceiling, it stands in,
+held to the last total that was measured ([Config](#config)).
 
 **NVIDIA** is checked first, and only when `/proc/driver/nvidia`
 exists, so a machine without the driver never starts `nvidia-smi`.
@@ -779,18 +822,22 @@ than 1 TiB, or a number too long to be held exactly, which is what a
 driver's mistake looks like. The total includes what the driver keeps
 for itself, so the margin has to cover that.
 
-**A slow or failed `nvidia-smi` is run a second time, and never left
-running.** A card woken from sleep can take longer than five seconds
-and then answers at once, so one failure is not the end of a reading.
-Two in a row are, and the reason then says "tried twice". Saxby keeps
-no total from an earlier reading to use in its place. An `nvidia-smi`
-out of time is sent `SIGTERM`, then `SIGKILL` a second later. saxbyd
-runs one at a time: readings that overlap share it. A program stuck
-inside the driver can outlive `SIGKILL`, and while it does, saxbyd
-starts no other and says so in the reason. So a card that has dropped
-off the bus costs one stuck process, not one per job. At worst a
-reading takes about 14 seconds to give up, and saxbyd's start waits
-for the first one.
+**A slow or failed `nvidia-smi` is run a second time, and is
+stopped, not left to pile up.** A card woken from sleep may need
+longer than five seconds once, so one failure is not the end of a
+reading. Whether the second run then answers has not been measured
+yet. Two failures in a row are the end, and the reason then says
+"tried twice". Saxby never takes a total from an earlier reading for
+the ceiling; it keeps the last one only to hold `memory.ceiling_gib`
+down ([Config](#config)).
+
+An `nvidia-smi` out of time is sent `SIGTERM`, then `SIGKILL` a
+second later. saxbyd runs one at a time: readings that overlap share
+it. A program stuck inside the driver can outlive `SIGKILL`. While it
+does, saxbyd starts no other and says so in the reason, and the card
+is not read. So a card that has dropped off the bus costs one stuck
+process, not one per job. At worst a reading takes about 14 seconds
+to give up, and saxbyd's start waits for the first one.
 
 **AMD** is read when there is no NVIDIA driver and a device under
 `/sys/class/drm` has AMD's vendor id. Saxby reads the `amdgpu`
