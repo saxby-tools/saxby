@@ -91,10 +91,36 @@ On Linux, the unit file does not always hold a path letter for
 letter. systemd reads `%` as the start of a placeholder, so `%h` is
 your home folder, and a plain percent sign is written `%%`. Install
 writes a folder named `100%local` as `100%%local`, and systemd reads
-back the folder you meant. A quote and a backslash get a backslash in
-front, and a line break is written `\n` or `\r`. Through v0.9.10 a
-`%` and a line break were written as they came. The unit then named
-another path, failed to load, or lost its `XDG_CONFIG_HOME` line.
+back the folder you meant. In `XDG_CONFIG_HOME`, a double quote and a
+backslash get a backslash in front, and a line break is written `\n`
+or `\r`. Through v0.9.10 a `%` and a line break were written as they
+came. The unit then named another path, failed to load, or lost its
+`XDG_CONFIG_HOME` line.
+
+The path to `saxbyd` itself meets a stricter rule, and the rule is
+systemd's. systemd will not start a program whose path holds a double
+quote, an apostrophe, a backslash or a control character, such as a
+tab or a line break, however the unit file is written. So install
+stops before it writes anything:
+
+```
+❌ "/home/you/it's here/saxbyd" cannot run as a systemd service: its path holds an apostrophe.
+   systemd does not start a program whose path holds a quote, an apostrophe, a backslash or a control character, such as a tab or a line break.
+   Link or move the program to a path with none of them, and pass that path with --bin.
+```
+
+A link is enough, since the service runs the path it is given and
+install keeps a link as a link:
+
+```bash
+ln -s "/home/you/it's here/saxbyd" ~/.local/bin/saxbyd
+saxby service install --bin ~/.local/bin/saxbyd
+```
+
+The rule is not in systemd's man pages. It was read in systemd's
+source at version 257. Through v0.9.10 install wrote the unit for
+such a path and systemd refused it. `XDG_CONFIG_HOME` may hold any of
+these characters.
 
 On macOS, the service file and the logs live under your home folder,
 so the `saxby service` commands need `HOME` and stop with a message
