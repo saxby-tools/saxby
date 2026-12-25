@@ -91,8 +91,19 @@ function fakeSysfs(cards, meminfo = MEMINFO) {
     return [listDir, readText];
 }
 
-function read(cards, meminfo) {
-    return AmdMemoryProbe.read(...fakeSysfs(cards, meminfo));
+//  What a look for the NVIDIA driver can see. The look is passed in
+//  to every read here, so these tests give the same answer on a
+//  machine that has an NVIDIA card.
+const NO_NVIDIA = { found: false, problem: null };
+const NVIDIA_HERE = { found: true, problem: null };
+
+const NVIDIA_UNSEEN = {
+    found: false,
+    problem: "/proc/driver/nvidia could not be read (PermissionDenied)",
+};
+
+function read(cards, meminfo, nvidia = NO_NVIDIA) {
+    return AmdMemoryProbe.read(...fakeSysfs(cards, meminfo), () => nvidia);
 }
 
 //  =====================================================================
@@ -211,6 +222,57 @@ Deno.test("amd — one unread device leaves the sum unknown", async () => {
 });
 
 //  =====================================================================
+//  read(): an NVIDIA driver that loaded after the pick
+//  =====================================================================
+
+Deno.test("amd — an NVIDIA driver loaded later voids the chip", async () => {
+    //  A hybrid laptop that started in integrated mode. The chip's
+    //  120 GiB GTT would stand as the ceiling while the backend loads
+    //  on a far smaller NVIDIA card, and the config could not lower it.
+    const reading = await read({ card0: CHIP }, MEMINFO, NVIDIA_HERE);
+
+    assertEquals(reading.ceilingBytes, null);
+    assertEquals(reading.usedBytes, null);
+    assertStringIncludes(reading.ceilingSource, "NVIDIA driver is loaded now");
+    assertStringIncludes(reading.ceilingSource, "restart saxbyd");
+    assertEquals(reading.usedSource, reading.ceilingSource);
+});
+
+Deno.test("amd — it voids an AMD card's reading as well", async () => {
+    const reading = await read({ card0: CARD }, MEMINFO, NVIDIA_HERE);
+
+    assertEquals(reading.ceilingBytes, null);
+});
+
+Deno.test("amd — the NVIDIA driver is looked for at every read", async () => {
+    let seen = NO_NVIDIA;
+
+    const [listDir, readText] = fakeSysfs({ card0: CHIP });
+    const readNow = () => AmdMemoryProbe.read(listDir, readText, () => seen);
+
+    const before = await readNow();
+
+    //  The driver loads while saxbyd runs.
+    seen = NVIDIA_HERE;
+
+    const after = await readNow();
+
+    assertEquals(before.ceilingBytes, 120 * GIB);
+    assertEquals(after.ceilingBytes, null);
+});
+
+Deno.test("amd — a look that could not be made is unknown too", async () => {
+    const reading = await read({ card0: CHIP }, MEMINFO, NVIDIA_UNSEEN);
+
+    assertEquals(reading.ceilingBytes, null);
+    assertStringIncludes(
+        reading.ceilingSource,
+        "could not tell whether the NVIDIA driver is loaded",
+    );
+    assertStringIncludes(reading.ceilingSource, "/proc/driver/nvidia");
+});
+
+//  =====================================================================
 //  read(): failures
 //  =====================================================================
 
@@ -227,6 +289,7 @@ Deno.test("amd — a /sys/class/drm that can't be listed says so", async () => {
     const reading = await AmdMemoryProbe.read(
         () => Promise.reject(new Deno.errors.NotFound("no drm")),
         () => Promise.reject(new Error("unreachable")),
+        () => NO_NVIDIA,
     );
 
     assertEquals(reading.ceilingBytes, null);

@@ -83,6 +83,17 @@
 //  card1, are skipped by the PCI vendor id. The probe is picked only
 //  where some device has AMD's id (probes/detect.js), checked once,
 //  when it is picked.
+//
+//  AN NVIDIA DRIVER THAT LOADS LATER. The registry tries the NVIDIA
+//  probe first, but only once. Take a machine with an AMD chip and an
+//  NVIDIA card whose driver was not loaded when saxbyd started: a
+//  hybrid laptop in integrated mode, an external card, a modprobe by
+//  hand. This probe is the one picked, and it would go on reporting
+//  the chip's GTT while the backend loads on the smaller card. That
+//  ceiling is too high, and the config cannot lower it. So every
+//  reading first checks for the NVIDIA driver's folder, a file check
+//  that starts nothing, and is unknown with "restart saxbyd" when the
+//  driver is there. It is unknown too when the check cannot be made.
 
 import { BYTES_PER_GIB, formatGib } from "../units.js";
 import { MAX_CARD_BYTES, parseCount, quote } from "./count.js";
@@ -92,6 +103,7 @@ import {
     isAmdVendor,
     listCards,
     lookForAmdDevice,
+    lookForNvidiaDriver,
     vendorPath,
 } from "./detect.js";
 import { parseMeminfo } from "./linux.js";
@@ -112,6 +124,10 @@ const CARD_BOUND = `the ${formatGib(MAX_CARD_BYTES)} one card is taken ` +
     `to hold`;
 
 const NO_DEVICE = `no AMD device under ${DRM_PATH}`;
+
+const NVIDIA_LOADED_LATE = "the NVIDIA driver is loaded now and was not " +
+    "when saxbyd started, so this AMD device may not be where models " +
+    "load; restart saxbyd to read the NVIDIA card";
 
 async function listDrmNames(path) {
     const names = [];
@@ -429,6 +445,21 @@ function combine(devices, ram) {
     };
 }
 
+//  Why an AMD reading cannot stand, from a look for the NVIDIA driver
+//  as it is now, or null when it can.
+function describeNvidia(seen) {
+    if (seen.found) {
+        return NVIDIA_LOADED_LATE;
+    }
+
+    if (seen.problem !== null) {
+        return `Saxby could not tell whether the NVIDIA driver is ` +
+            `loaded: ${seen.problem}`;
+    }
+
+    return null;
+}
+
 /**
  * The AMD probe: one device's memory from the amdgpu driver's sysfs
  * files. Its VRAM is the ceiling for a card, its GTT for a
@@ -463,14 +494,28 @@ export class AmdMemoryProbe {
      * One reading of the AMD device's ceiling and usage. Never
      * throws: a file that is missing, unreadable or not a number
      * leaves its half of the reading null, with the reason, and the
-     * file's path, in that half's source field.
+     * file's path, in that half's source field. With the NVIDIA
+     * driver loaded, both halves are null and the reason says to
+     * restart saxbyd.
      * @param {(path: string) => Promise<string[]>} [listDir] - The
      *     names in a folder. Injected by tests.
      * @param {(path: string) => Promise<string>} [readText] - Injected
      *     by tests.
+     * @param {typeof lookForNvidiaDriver} [lookForNvidia] - Injected
+     *     by tests.
      * @returns {Promise<import("./index.js").MemoryReading>}
      */
-    static async read(listDir = listDrmNames, readText = Deno.readTextFile) {
+    static async read(
+        listDir = listDrmNames,
+        readText = Deno.readTextFile,
+        lookForNvidia = lookForNvidiaDriver,
+    ) {
+        const nvidiaProblem = describeNvidia(lookForNvidia());
+
+        if (nvidiaProblem !== null) {
+            return unknown(nvidiaProblem);
+        }
+
         let names;
 
         try {
