@@ -1450,6 +1450,199 @@ Deno.test("unsent — the row keeps the id the gate was asked with", async () =>
     }
 });
 
+//  A load can wait at the gate for minutes. The row is written at
+//  the decision, before the wait, so a request that is still waiting
+//  when saxbyd stops has left one. It says nothing was added, which
+//  is true: the body is not rewritten until the gate lets it through.
+//
+//  The gate here answers only when the test tells it to.
+function heldGate() {
+    let reach;
+    let answer;
+
+    const reached = new Promise((resolve) => {
+        reach = resolve;
+    });
+
+    const verdict = new Promise((resolve) => {
+        answer = resolve;
+    });
+
+    const broker = {
+        hasJobs: () => true,
+        gateLoad: () => {
+            reach();
+
+            return verdict;
+        },
+        trackLoad: () => ({ release: () => {} }),
+    };
+
+    return { broker, reached, answer };
+}
+
+Deno.test("unsent — a request waiting at the gate has its row", async () => {
+    const refusal = {
+        admitted: false,
+        code: "memory_unavailable",
+        reason: "'voxtral:32k' needs 10.0 GiB; 2.0 GiB free",
+    };
+
+    const admission = { admitted: true, hold: { release: () => {} } };
+
+    const cases = [
+        [refusal, 503, "memory_refused", NOTHING_ADDED, []],
+        [admission, 200, "completed", EVERYTHING_ADDED, ["log-1"]],
+    ];
+
+    for (const [verdict, status, outcome, row, told] of cases) {
+        const upstream = stubUpstream();
+        const { log, entries, completed, sentTo, remembered } =
+            rememberingLog();
+
+        const { broker, reached, answer } = heldGate();
+
+        try {
+            const pending = quietly(() =>
+                appWithRoutes(CAN_HEAR, log, broker)
+                    .request("/v1/chat/completions", {
+                        method: "POST",
+                        headers: {
+                            "Content-Type": "application/json",
+                            "User-Agent": "curl/8.7.1",
+                        },
+                        body: JSON.stringify({
+                            model: "saxby",
+                            messages: TEXT_THEN_CLIP,
+                        }),
+                    })
+            );
+
+            await reached;
+
+            //  Waiting: one open row, nothing added, nothing rewritten.
+            assertEquals(entries.length, 1, outcome);
+            assertEquals(entries[0].decision.model, "voxtral:32k", outcome);
+            assertEquals(added(entries[0]), NOTHING_ADDED, outcome);
+            assertEquals(completed, [], outcome);
+            assertEquals(sentTo, [], outcome);
+            assertEquals(remembered, [], outcome);
+            assertEquals(upstream.requests, [], outcome);
+
+            answer(verdict);
+
+            const res = await pending;
+
+            await res.text();
+
+            //  The same row, closed, and told what was added only if
+            //  the request went upstream.
+            assertEquals(res.status, status, outcome);
+            assertEquals(entries.length, 1, outcome);
+            assertEquals(added(entries[0]), row, outcome);
+            assertEquals(sentTo, told, outcome);
+            assertEquals(completed, [{ logId: "log-1", outcome }], outcome);
+        } finally {
+            upstream.restore();
+        }
+    }
+});
+
+//  =====================================================================
+//  The job check and the load note share one turn
+//  =====================================================================
+//  With no job held, the route asks `broker.hasJobs()` and then notes
+//  the load with `broker.trackLoad()`. Nothing may be awaited between
+//  the two. A job is then either held before the check, and the
+//  request is gated, or judged after the load is noted, and counts
+//  it. With an await between them, a job admitted in that turn sees
+//  no load, and the request, already past the check, is never gated:
+//  a 28 GiB job and a 10 GiB model both let into 32 GiB.
+//
+//  The broker here queues a microtask when it is asked. Anything
+//  awaited before the load is noted lets that microtask run first.
+
+function turnBroker() {
+    const seen = { asked: 0, notedInTheSameTurn: [] };
+
+    let sameTurn = false;
+
+    const broker = {
+        hasJobs: () => {
+            seen.asked++;
+            sameTurn = true;
+
+            queueMicrotask(() => {
+                sameTurn = false;
+            });
+
+            return false;
+        },
+        trackLoad: () => {
+            seen.notedInTheSameTurn.push(sameTurn);
+
+            return { release: () => {} };
+        },
+    };
+
+    return { broker, seen };
+}
+
+Deno.test("turn — the load is noted in the job check's own turn", async () => {
+    //  Everything Saxby can add is on, and the log is there to be
+    //  hashed against, so every await the rewrite can make is made.
+    for (const model of EVERY_MODE) {
+        const upstream = stubUpstream();
+        const { log, sentTo } = rememberingLog();
+        const { broker, seen } = turnBroker();
+
+        try {
+            const res = await quietly(() =>
+                appWithRoutes(CAN_HEAR, log, broker)
+                    .request("/v1/chat/completions", {
+                        method: "POST",
+                        headers: {
+                            "Content-Type": "application/json",
+                            "User-Agent": "curl/8.7.1",
+                        },
+                        body: JSON.stringify({
+                            model,
+                            messages: TEXT_THEN_CLIP,
+                        }),
+                    })
+            );
+
+            await res.text();
+
+            assertEquals(res.status, 200, model);
+            assertEquals(seen.asked, 1, model);
+            assertEquals(seen.notedInTheSameTurn, [true], model);
+
+            //  The request was rewritten all the same, after the note.
+            assertEquals(sentTo, ["log-1"], model);
+            assertEquals(upstream.requests.length, 1, model);
+        } finally {
+            upstream.restore();
+        }
+    }
+});
+
+//  The test above is only as good as its broker. This holds it to
+//  what it claims: one awaited nothing between the two calls, and it
+//  says so.
+Deno.test("turn — the turn broker sees an await between the two", async () => {
+    const { broker, seen } = turnBroker();
+
+    broker.hasJobs();
+    broker.trackLoad();
+
+    broker.hasJobs();
+    await null;
+    broker.trackLoad();
+
+    assertEquals(seen.notedInTheSameTurn, [true, false]);
+});
+
 //  =====================================================================
 //  The estimate covers what Saxby adds
 //  =====================================================================
