@@ -19,7 +19,10 @@
 //    sizes   a model counts at the larger of what the backend reports
 //            and its size_gib. A model on Ollama's MLX runner counts
 //            only once it has a size_gib: the backend's number for it
-//            may be only what the runner holds so far (isUnsized).
+//            may be only what the runner holds so far (isUnsized). A
+//            size_gib floors its model whatever case the name is in,
+//            and a name in another case is matched for nothing else
+//            (foldSizes).
 //
 //  The gate is load-bearing: when the budget cannot be known, nothing
 //  is admitted. The log is not: every wait, admission, refusal,
@@ -1355,9 +1358,10 @@ export function createBroker(options) {
      * yet. Synchronous, with no call to the backend: it is the chat
      * route's fast path, run for every request that took no hold from
      * gateLoad. The model is counted at its known size, the largest
-     * measured with the catalog's size_gib as its floor, until the
-     * backend lists it or the hold is released; with neither size it
-     * is counted as unknown, which makes a job wait. No runner is
+     * measured with the catalog's size_gib as its floor, in whatever
+     * case the catalog spells the name, until the backend lists it or
+     * the hold is released; with neither size under its own spelling
+     * it is counted as unknown, which makes a job wait. No runner is
      * known on this path, so the hold's bytes say nothing about the
      * MLX runner: every decision judges the hold again with the
      * runners it reads, and counts a model on that runner with no
