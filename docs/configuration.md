@@ -181,6 +181,17 @@ The API token is not in this file; see [The API token](#the-api-token).
 Unknown fields are an error, not a warning. A misspelled key such as
 `listen_prot` stops the boot instead of being ignored.
 
+Three names cannot be a key anywhere in this file: `constructor`,
+`prototype` and `__proto__`. The validator leaves them out of every
+map, so a persona, a model or a client entry under one of them would
+be dropped with nothing said. Saxby stops the boot and names the line
+instead:
+
+```
+❌ Invalid config in ~/.config/saxby/config.jsonc:
+- personas.prototype: 'prototype' cannot be a name here. The config validator leaves that name out, so the entry would be dropped with nothing said. Use another name.
+```
+
 ## The catalog
 
 Each key is a model id exactly as the backend knows it. The key is
@@ -212,6 +223,28 @@ invisible.
 catalog can be picked as a chat target, and an embedder cannot answer
 a chat request. Embedders belong only in `semantic.profiles`.
 `config generate` keeps them out of the chat pickers.
+
+saxbyd warns when a catalog model is also the `model` of a semantic
+profile, active or not. It says so at every boot and after every
+reload:
+
+```
+⚠️  Catalog model 'bge-m3' is also the embedding model of semantic.profiles.bge-m3. An embedding model cannot answer a chat request, and any catalog model can be sent one, by name or by routing. If 'bge-m3' is an embedding model, take it out of the catalog. If it is a chat model, point the profile at an embedding model.
+```
+
+It is a warning, not an error. The config still loads, so this check
+never stops a config that ran before it existed. A profile is the
+only place this file says a model is an embedder, so an embedder that
+no profile names is not caught, and the two names are compared as
+written.
+
+**To keep a model out of routing, leave it unclaimed.** Give it no
+`capabilities`, and do not name it as `global_default_model` or as a
+persona's `default_model`. It stays in the catalog and takes a
+request that asks for it by name, as `saxby/<model>` or through a
+[client route](#client-routes). Routing never picks it. That holds
+even when every model routing can reach is too small for a request:
+the request is refused, and the 400 names the model that had room.
 
 `pinned` and `size_gib` belong to the memory broker. A pinned model's
 space counts as taken whether it is loaded or not, so a job started
@@ -630,6 +663,20 @@ signature `client_names` uses:
 }
 ```
 
+A key here, or in `client_routes`, must be a signature a client could
+have. That is lowercase letters, digits, `_`, `.` and `-`. It never
+starts with a hyphen, and it ends with one only if it starts with a
+letter. A signature read from an `X-Title` header may start with a
+digit, as `3d-studio` does. Any other key could never match a
+client, so the config is refused, and the message says which rule
+the key broke:
+
+```
+- client_defaults.LeanType: a client signature holds only lowercase letters, digits, '_', '.' and '-', such as 'leantype'
+```
+
+`client_names` keys are not checked this way.
+
 `reasoning_effort` is the only field, and `"none"` is its only value.
 It turns off a model's reasoning for that client. `saxby config
 generate` writes the key empty, with a comment, since it knows no
@@ -660,7 +707,9 @@ restrict what a client may do.
 `saxby`. It is for a client whose text says nothing about the job. A
 grammar checker is handed prose about code, routing by content reads
 that as code, and the check lands on the coder. The key is the same
-signature `client_names` uses, and the value is a catalog key:
+signature `client_names` uses, checked as a
+[client default's](#client-defaults) key is, and the value is a
+catalog key:
 
 ```jsonc
 "client_routes": {
