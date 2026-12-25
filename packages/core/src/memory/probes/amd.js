@@ -56,7 +56,8 @@
 //
 //  Every failure is an unknown with a reason that names the file: a
 //  missing file, one that cannot be read, one that is not a whole
-//  number, a total of 0. Never a zero ceiling, never free memory.
+//  number, a chip's GTT total of 0. Never a zero ceiling, never free
+//  memory. A VRAM total of 0 is under the line, so it reads as a chip.
 //
 //  Devices of other vendors, such as an Intel card0 beside an AMD
 //  card1, are skipped by the PCI vendor id. The probe is picked only
