@@ -61,17 +61,18 @@
 //
 //  Devices of other vendors, such as an Intel card0 beside an AMD
 //  card1, are skipped by the PCI vendor id. The probe is picked only
-//  where some device has AMD's id, checked once, when it is picked.
+//  where some device has AMD's id (probes/detect.js), checked once,
+//  when it is picked.
 
 import { BYTES_PER_GIB, formatGib } from "../units.js";
-
-const DRM_PATH = "/sys/class/drm";
-
-//  AMD's PCI vendor id, as the `vendor` file spells it.
-const AMD_VENDOR_ID = "0x1002";
-
-//  "card0", not its connectors ("card0-DP-1") or "renderD128".
-const CARD_PATTERN = /^card(\d+)$/;
+import {
+    devicePath,
+    DRM_PATH,
+    isAmdVendor,
+    listCards,
+    lookForAmdDevice,
+    vendorPath,
+} from "./detect.js";
 
 const VRAM_TOTAL_FILE = "mem_info_vram_total";
 const VRAM_USED_FILE = "mem_info_vram_used";
@@ -86,54 +87,6 @@ const WHOLE_NUMBER_PATTERN = /^\d+$/;
 
 const NO_DEVICE = `no AMD device under ${DRM_PATH}`;
 
-function cardNumber(name) {
-    return Number(name.match(CARD_PATTERN)[1]);
-}
-
-/**
- * The card folders among the names in /sys/class/drm, lowest number
- * first, so readings and messages do not depend on listing order.
- * @param {string[]} names
- * @returns {string[]}
- */
-export function listCards(names) {
-    return names
-        .filter((name) => CARD_PATTERN.test(name))
-        .sort((a, b) => cardNumber(a) - cardNumber(b));
-}
-
-function devicePath(card, file) {
-    return `${DRM_PATH}/${card}/device/${file}`;
-}
-
-function isAmdVendor(text) {
-    return text.trim().toLowerCase() === AMD_VENDOR_ID;
-}
-
-function listDrmNamesSync() {
-    return [...Deno.readDirSync(DRM_PATH)].map((entry) => entry.name);
-}
-
-function isAmdCardSync(card) {
-    try {
-        return isAmdVendor(Deno.readTextFileSync(devicePath(card, "vendor")));
-    } catch {
-        return false;
-    }
-}
-
-function hasAmdDevice() {
-    let names;
-
-    try {
-        names = listDrmNamesSync();
-    } catch {
-        return false;
-    }
-
-    return listCards(names).some(isAmdCardSync);
-}
-
 async function listDrmNames(path) {
     const names = [];
 
@@ -146,7 +99,7 @@ async function listDrmNames(path) {
 
 async function isAmdCard(card, readText) {
     try {
-        return isAmdVendor(await readText(devicePath(card, "vendor")));
+        return isAmdVendor(await readText(vendorPath(card)));
     } catch {
         //  No vendor file, so not a PCI device and not an AMD one.
         return false;
@@ -348,17 +301,18 @@ export class AmdMemoryProbe {
     /**
      * Whether this is the probe for this machine: Linux, with a
      * device under /sys/class/drm that has AMD's vendor id. File
-     * reads only.
+     * reads only. A look that could not be made is a no here; the
+     * fallback probe says why (probes/linux.js).
      * @param {string} [os] - Injected by tests.
-     * @param {() => boolean} [deviceFound] - Injected by tests.
+     * @param {typeof lookForAmdDevice} [look] - Injected by tests.
      * @returns {boolean}
      */
-    static isSupported(os = Deno.build.os, deviceFound = hasAmdDevice) {
+    static isSupported(os = Deno.build.os, look = lookForAmdDevice) {
         if (os !== "linux") {
             return false;
         }
 
-        return deviceFound();
+        return look().found;
     }
 
     /**

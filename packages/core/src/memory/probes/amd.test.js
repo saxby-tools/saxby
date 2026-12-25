@@ -1,5 +1,5 @@
 import { assertEquals, assertStringIncludes } from "@std/assert";
-import { AmdMemoryProbe, listCards } from "./amd.js";
+import { AmdMemoryProbe } from "./amd.js";
 
 //  =====================================================================
 //  Fixtures
@@ -78,16 +78,6 @@ function fakeSysfs(cards) {
 function read(cards) {
     return AmdMemoryProbe.read(...fakeSysfs(cards));
 }
-
-//  =====================================================================
-//  listCards()
-//  =====================================================================
-
-Deno.test("amd — cards are picked out and put in number order", () => {
-    const names = ["renderD128", "card10", "card1-HDMI-A-1", "card2", "card0"];
-
-    assertEquals(listCards(names), ["card0", "card2", "card10"]);
-});
 
 //  =====================================================================
 //  read(): one device
@@ -281,23 +271,40 @@ Deno.test("amd — a chip missing one usage file has no usage", async () => {
 //  isSupported()
 //  =====================================================================
 
+const DEVICE_FOUND = { found: true, problem: null };
+const DEVICE_NOT_FOUND = { found: false, problem: null };
+
+const DEVICE_UNSEEN = {
+    found: false,
+    problem: "/sys/class/drm could not be read (PermissionDenied)",
+};
+
+function supported(os, sighting) {
+    return AmdMemoryProbe.isSupported(os, () => sighting);
+}
+
 Deno.test("amd — picked on Linux with an AMD device", () => {
-    assertEquals(AmdMemoryProbe.isSupported("linux", () => true), true);
+    assertEquals(supported("linux", DEVICE_FOUND), true);
 });
 
 Deno.test("amd — not picked on Linux without one", () => {
-    assertEquals(AmdMemoryProbe.isSupported("linux", () => false), false);
+    assertEquals(supported("linux", DEVICE_NOT_FOUND), false);
+});
+
+Deno.test("amd — not picked when it could not look", () => {
+    //  The fallback probe carries the reason; see linux.test.js.
+    assertEquals(supported("linux", DEVICE_UNSEEN), false);
 });
 
 Deno.test("amd — never picked off Linux, sysfs unread", () => {
     let asked = false;
 
-    const supported = AmdMemoryProbe.isSupported("darwin", () => {
+    const picked = AmdMemoryProbe.isSupported("darwin", () => {
         asked = true;
 
-        return true;
+        return DEVICE_FOUND;
     });
 
-    assertEquals(supported, false);
+    assertEquals(picked, false);
     assertEquals(asked, false);
 });
