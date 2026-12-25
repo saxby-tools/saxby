@@ -179,13 +179,17 @@ live, like any other saxbyd.
 The API token is not in this file; see [The API token](#the-api-token).
 
 Unknown fields are an error, not a warning. A misspelled key such as
-`listen_prot` stops the boot instead of being ignored.
+`listen_prot` stops the boot instead of being ignored. That holds at
+the top of the file and inside every entry, and for a field with a
+name JavaScript's own objects answer to, such as `constructor` or
+`toString`.
 
-Three names cannot be a key anywhere in this file: `constructor`,
-`prototype` and `__proto__`. The validator leaves them out of every
-map, so a persona, a model or a client entry under one of them would
-be dropped with nothing said. Saxby stops the boot and names the line
-instead:
+Three names cannot name an entry either: `constructor`, `prototype`
+and `__proto__`. The validator leaves them out of every map keyed by
+a name you choose, which is `personas`, `catalog`, `client_names`,
+`client_defaults`, `client_routes` and `semantic.profiles`. A
+persona, a model or a client entry under one of them would be dropped
+with nothing said. Saxby stops the boot and names the line instead:
 
 ```
 ❌ Invalid config in ~/.config/saxby/config.jsonc:
@@ -225,8 +229,8 @@ a chat request. Embedders belong only in `semantic.profiles`.
 `config generate` keeps them out of the chat pickers.
 
 saxbyd warns when a catalog model is also the `model` of a semantic
-profile, active or not. It says so at every boot and after every
-reload:
+profile, active or not. It says so at every boot and each time a
+saved config is applied:
 
 ```
 ⚠️  Catalog model 'bge-m3' is also the embedding model of semantic.profiles.bge-m3. An embedding model cannot answer a chat request, and any catalog model can be sent one, by name or by routing. If 'bge-m3' is an embedding model, take it out of the catalog. If it is a chat model, point the profile at an embedding model.
