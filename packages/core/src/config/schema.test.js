@@ -308,6 +308,114 @@ Deno.test("config — a signature that could never match is refused", () => {
 });
 
 //  =====================================================================
+//  Client routes
+//  =====================================================================
+//  A route names a client by signature and a model by catalog key. A
+//  model the catalog does not hold is refused at load, with both names
+//  in the message, since that is the line to fix.
+
+const EMBEDDER = "embed-model";
+
+function withEmbedder(overrides = {}) {
+    return config({
+        semantic: {
+            active: "embed",
+            profiles: {
+                embed: { model: EMBEDDER, dim: 3, threshold: 0.6 },
+            },
+        },
+        ...overrides,
+    });
+}
+
+Deno.test("config — no client is routed unless one is set", () => {
+    const parsed = validateConfig(config());
+
+    assertEquals(parsed.client_routes, {});
+});
+
+Deno.test("config — a client may be sent to one catalog model", () => {
+    const parsed = validateConfig(config({
+        client_routes: { "grammar-check": "model-a" },
+    }));
+
+    assertEquals(parsed.client_routes, { "grammar-check": "model-a" });
+});
+
+Deno.test("config — a route to a missing model names both", () => {
+    const message = messageFor(config({
+        client_routes: { "grammar-check": "ghost" },
+    }));
+
+    assert(message.includes("client_routes.grammar-check 'ghost'"));
+    assert(message.includes("is not in the catalog"));
+});
+
+Deno.test("config — a route cannot name an embedder", () => {
+    //  Outside the catalog, where an embedder belongs.
+    const outside = messageFor(withEmbedder({
+        client_routes: { "grammar-check": EMBEDDER },
+    }));
+
+    assert(outside.includes(`client_routes.grammar-check '${EMBEDDER}'`));
+    assert(outside.includes("is not in the catalog"));
+
+    //  Listed in the catalog by hand. Nothing else refuses that, so
+    //  the route is checked against the profiles too.
+    const inside = messageFor(withEmbedder({
+        catalog: {
+            "model-a": { name: "model-a", max_context: 4096 },
+            [EMBEDDER]: { name: EMBEDDER, max_context: 8192 },
+        },
+        client_routes: { "grammar-check": EMBEDDER },
+    }));
+
+    assert(inside.includes(`client_routes.grammar-check '${EMBEDDER}'`));
+    assert(inside.includes("semantic.profiles.embed"));
+    assert(inside.includes("an embedder cannot answer a chat request"));
+});
+
+Deno.test("config — a route's signature must be one a client sends", () => {
+    for (const key of ["GrammarCheck", "Grammar/1.0", "grammar check"]) {
+        const message = messageFor(config({
+            client_routes: { [key]: "model-a" },
+        }));
+
+        assert(message.includes("a client signature is lowercase"), key);
+    }
+});
+
+Deno.test("config — a route names a model, and nothing else", () => {
+    const values = [
+        { model: "model-a" },
+        ["model-a"],
+        "http://127.0.0.1:11434",
+        null,
+    ];
+
+    for (const value of values) {
+        const message = messageFor(config({
+            client_routes: { "grammar-check": value },
+        }));
+
+        assert(
+            message.includes("client_routes.grammar-check"),
+            JSON.stringify(value),
+        );
+    }
+});
+
+Deno.test("config — an extension may have a client route", () => {
+    const parsed = validateConfig(config({
+        client_routes: {
+            "ext-abcdefghijklmnopabcdefghijklmnop": "model-a",
+        },
+    }));
+
+    assertEquals(Object.keys(parsed.client_routes).length, 1);
+});
+
+//  =====================================================================
 //  Allowed origins
 //  =====================================================================
 
