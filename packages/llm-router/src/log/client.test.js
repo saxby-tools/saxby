@@ -96,6 +96,47 @@ Deno.test("client — client_names renames a signature", () => {
     assertEquals(found.signature, "openai");
 });
 
+//  ---------------------------------------------------------------------
+//  Names every object answers to
+//  ---------------------------------------------------------------------
+//  A signature comes from a header, and `client_names` is a plain
+//  object. Read as a plain property, `constructor` finds the function
+//  every object inherits, the client id becomes that function, and
+//  the decision log cannot bind it: the whole batch holding the row
+//  was dropped, other clients' rows with it.
+
+Deno.test("client — a User-Agent named for a built-in keeps its name", () => {
+    const found = identify(
+        { "User-Agent": "constructor/1.0" },
+        { client_names: {} },
+    );
+
+    assertEquals(found.signature, "constructor");
+    assertEquals(found.id, "constructor");
+});
+
+Deno.test("client — an X-Title named for a built-in keeps its name", () => {
+    const found = identify(
+        { "User-Agent": "OpenAI/JS 7.20.0", "X-Title": "Constructor" },
+        { client_names: {} },
+    );
+
+    assertEquals(found.signature, "constructor");
+    assertEquals(found.id, "constructor");
+});
+
+Deno.test("client — every id is text, whatever the headers say", () => {
+    const names = ["constructor", "__proto__", "prototype", "valueof"];
+
+    for (const name of names) {
+        const byAgent = identify({ "User-Agent": `${name}/1.0` }, {});
+        const byTitle = identify({ "X-Title": name }, { client_names: {} });
+
+        assertEquals(typeof byAgent.id, "string", name);
+        assertEquals(typeof byTitle.id, "string", name);
+    }
+});
+
 //  RFC 4231, test case 2: HMAC-SHA-256 with a short key.
 const CHROME =
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/142.0";
