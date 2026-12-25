@@ -151,8 +151,11 @@ export const ModelSchema = v.strictObject({
     pinned: v.optional(v.boolean(), false),
     //  The least the memory broker counts the model at, loaded or
     //  not. A larger size the backend reports wins; a smaller one
-    //  does not, since Ollama books a model on its MLX runner at its
-    //  size at load time, before the KV cache grows.
+    //  does not. For a model on Ollama's MLX runner it is the only
+    //  size there is: the backend reports what that runner holds
+    //  when it is asked, which grows after a load, so with no
+    //  size_gib the model's size is unknown and no job is admitted
+    //  beside it.
     size_gib: v.optional(SizeGibSchema),
 });
 
@@ -190,7 +193,8 @@ export const SemanticProfileSchema = v.strictObject({
     ),
     //  The active embedder is pinned without asking, since Tier 3
     //  loads it for routed requests, and embedders never sit in the
-    //  catalog where `pinned` lives. A floor, as in the catalog.
+    //  catalog where `pinned` lives. A floor, as in the catalog, and
+    //  the only size there is for an embedder on the MLX runner.
     size_gib: v.optional(SizeGibSchema),
 });
 
