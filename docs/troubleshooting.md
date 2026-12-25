@@ -436,8 +436,15 @@ entry's key must be that signature exactly.
 
 ## The decision log
 
-Routing never waits on the log. Both messages below mean rows are
-missing from it, and every request was still served.
+A failed log write never fails a request. The messages below mean
+rows are missing from the log, and every request was still answered.
+
+A log that cannot be written can slow requests down, though. Writes
+are batched off the request path, but each flush runs on the same
+event loop that serves requests. While another program holds the
+file, a flush waits for it, and every request waits with the flush,
+for up to five seconds. "A whole batch was dropped", below, is that
+case.
 
 ### A row was dropped
 
@@ -448,15 +455,28 @@ missing from it, and every request was still served.
 
 SQLite refused one row, and that row is the only one lost. The rows
 queued with it were stored one at a time, and the second line counts
-them. The first line says what was lost, names the request when the
-row has an id, and gives the reason: a column and a type, or SQLite's
-own message. Neither line holds anything from the request, so both
-are safe to paste into an issue. Please open one: a row Saxby builds
-and cannot store is a bug in Saxby.
+them. The first line says what was lost and gives the reason: a
+column and a type, or SQLite's own message. It names the request
+when the write carries its id, as a `decision_log row` does, and a
+`memory_events row` about a request's model load. Neither line holds
+anything from the request, so both are safe to paste into an issue.
+Please open one: a row Saxby builds and cannot store is a bug in
+Saxby.
 
 When the first line says `decision_log outcome`, the request's row
 was stored and only its ending was refused. That row reads as a
-request that never finished.
+request that never finished, and the line has no request id.
+
+If the file itself stops taking writes partway through that pass, the
+last line is this one instead:
+
+```
+⚠️  decision log flush failed partway (5 of 20 rows written, last 14 dropped): database or disk is full
+```
+
+The rows already stored are kept, and the rest of the batch is
+dropped. The words after the colon are SQLite's, and the next entry
+says what they mean.
 
 ### A whole batch was dropped
 
@@ -465,12 +485,23 @@ request that never finished.
 ```
 
 The file could not be written at all, so nothing in the batch was
-stored. The words after the colon are SQLite's. `database is locked`
-means another program held the file for writing for more than five
-seconds, as a `VACUUM` or a write left open in `sqlite3` does. Let it
-finish, or close it. `database or disk is full` and `disk I/O error`
-are about the disk the instance's folder is on. Later batches are
-tried as usual, so the log picks up again once the cause is gone.
+stored. The words after the colon are SQLite's.
+
+`database is locked` means another program held the file for writing
+for more than five seconds, as a `VACUUM` or a write left open in
+`sqlite3` does. saxbyd waited those five seconds before it gave up,
+and while it waited it did nothing else: no request was routed and
+no response moved. Every flush waits again for as long as the file
+is held, and a flush starts half a second after a row is queued, or
+at once when 50 are waiting. So let the other program finish, or
+close it, before anything else.
+
+`database or disk is full` and `disk I/O error` are about the disk
+the instance's folder is on. The five-second wait is for a lock
+only, so a full disk is refused at once.
+
+Later batches are tried as usual, so the log picks up again once the
+cause is gone.
 
 ## The service
 
