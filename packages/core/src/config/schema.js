@@ -457,9 +457,13 @@ function validateReferentialIntegrity(config) {
         }
     }
 
-    // 3. Check semantic active profile
+    // 3. Check semantic active profile. An own key only: `constructor`
+    //    is a key every plain object answers to, and read as a plain
+    //    property it passed for a profile.
     if (config.semantic && config.semantic.active) {
-        if (!config.semantic.profiles[config.semantic.active]) {
+        const profiles = config.semantic.profiles;
+
+        if (!Object.hasOwn(profiles, config.semantic.active)) {
             throw new Error(
                 `semantic.active '${config.semantic.active}' is not ` +
                     `one of semantic.profiles`,
