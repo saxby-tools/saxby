@@ -182,7 +182,7 @@ On `SIGINT` or `SIGTERM` the queue is flushed before exit.
 The flush itself runs on the event loop, from a timer or from the
 request that queued the 50th row. It is fast when the file can be
 written. When another program holds the file, the flush waits for it
-for up to five seconds (`busy_timeout`), and nothing else is served
+for about five seconds (`busy_timeout`), and nothing else is served
 in that time. One flush against a locked file held the loop for
 about 5.4 seconds when it was measured on Dec. 25, 2026. That wait
 is a known gap.
