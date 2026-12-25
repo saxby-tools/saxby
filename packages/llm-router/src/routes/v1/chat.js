@@ -31,6 +31,18 @@ const ROUTE_INVALID = "invalid:";
 const PART_JSON = "json";
 const PROBLEM_NOT_JSON = "Body must be valid JSON.";
 
+//  What a row says Saxby added to a request that was never sent:
+//  nothing. A request Saxby stops, at the body check, at routing or
+//  at the memory gate, is never rewritten, so there is nothing to
+//  record. 0 for the audio count, never NULL: NULL is a row older
+//  than the column.
+const NOTHING_ADDED = Object.freeze({
+    systemPrefix: null,
+    clientDefaults: null,
+    messagePrefix: null,
+    audioMoved: 0,
+});
+
 //  ---------------------------------------------------------------------
 //  Header construction
 //  ---------------------------------------------------------------------
@@ -185,6 +197,94 @@ function applySystemPrefix(body, targetModel, config) {
 }
 
 //  ---------------------------------------------------------------------
+//  The body that goes upstream
+//  ---------------------------------------------------------------------
+
+/**
+ * Makes the body what goes upstream, and returns what Saxby added to
+ * it, for the row.
+ *
+ * Called only for a request that is going to be sent: after routing
+ * has picked a model and the memory gate has let its load through. A
+ * request stopped before that is never rewritten, so its row has
+ * nothing to say was added, and the time note keeps no first-seen
+ * time for a message no model received.
+ *
+ * One order for every mode. The client's defaults, the model's name,
+ * the /command strip, the model's system_prefix, then the time note,
+ * so the note sits on what the model receives. The audio move is
+ * LAST, so no rewrite above can leave text ahead of a clip: on a
+ * message that is audio alone, the note is a new text part in front
+ * of it. A model asked for by name needs its clip ahead of the text
+ * as much as a routed one does.
+ *
+ * @param {Object} body - the request body; rewritten in place
+ * @param {Object} context
+ * @param {Object} context.config - the running config
+ * @param {Object | null} context.log - the decision log, or none
+ * @param {Object} context.tracer - the request's tracer
+ * @param {Object} context.client - from identifyClient
+ * @param {string} context.targetModel - where the request is going
+ * @param {boolean} context.rename - whether the body takes that name
+ * @param {{ index: number, text: string } | null} context.strip - the
+ *     message a /command was read from, and its text without it
+ * @param {string[]} context.conversation - from readConversation
+ * @param {string} context.receivedAt - the request's arrival, ISO
+ * @returns {Promise<{ systemPrefix: string | null,
+ *     clientDefaults: Object | null,
+ *     messagePrefix: { gapHours: number | null } | null,
+ *     audioMoved: number }>}
+ */
+async function rewriteForUpstream(body, context) {
+    const { config, client, tracer, targetModel } = context;
+
+    //  For every mode. A default belongs to the client, whichever
+    //  way its request names a model.
+    const clientDefaults = applyClientDefaults(body, client, config);
+
+    if (clientDefaults) {
+        tracer.defaults(client.signature, clientDefaults);
+    }
+
+    //  A routed or bypass request goes out under the model it was
+    //  sent to. A raw one keeps the name it came with.
+    if (context.rename) {
+        body.model = targetModel;
+    }
+
+    //  Strip the /command so the model never sees it. The message
+    //  may be parts, text beside images or audio, so only its text
+    //  is rewritten and the rest stays.
+    if (context.strip) {
+        const target = body.messages[context.strip.index];
+
+        target.content = replaceMessageText(
+            target.content,
+            context.strip.text,
+        );
+    }
+
+    const systemPrefix = applySystemPrefix(body, targetModel, config);
+
+    const messagePrefix = await applyMessagePrefix(
+        body,
+        context.conversation,
+        {
+            config,
+            log: context.log,
+            receivedAt: context.receivedAt,
+            tracer,
+        },
+    );
+
+    const audioMoved = moveAudioFirst(body, tracer);
+
+    requestUsageReporting(body);
+
+    return { systemPrefix, clientDefaults, messagePrefix, audioMoved };
+}
+
+//  ---------------------------------------------------------------------
 //  A body Saxby cannot read
 //  ---------------------------------------------------------------------
 
@@ -252,6 +352,25 @@ function unreadIntent() {
 }
 
 /**
+ * The decision a row holds for a bypass or raw request. Not a routing
+ * decision, but it IS traffic: leaving these rows out made client mix
+ * and latency stats silently wrong while looking complete.
+ */
+function passthroughDecision(mode, targetModel) {
+    return {
+        tier: mode,
+        route: mode,
+        model: targetModel,
+        candidates: [targetModel],
+        scores: [],
+        skipped: [],
+        abstentions: [],
+        exhausted: false,
+        semantic: null,
+    };
+}
+
+/**
  * Answers a body Saxby cannot read: a 400 that says what was wrong,
  * and a row closed at once, so a client that sends such bodies is
  * counted like any other. The row holds nothing from the body but
@@ -288,10 +407,7 @@ async function refuseBody(c, read, request) {
         prompt: null,
         promptHash: await log?.hashPrompt(""),
         semantic: null,
-        systemPrefix: null,
-        clientDefaults: null,
-        messagePrefix: null,
-        audioMoved: 0,
+        ...NOTHING_ADDED,
         proxyCaller: request.proxyCaller,
     });
 
@@ -374,27 +490,50 @@ export function registerChatRoutes(app) {
         //  a message: its hash must match what the client sends back.
         const conversation = readConversation(body);
 
-        //  For every mode. A default belongs to the client, whichever
-        //  way its request names a model.
-        const clientDefaults = applyClientDefaults(body, client, config);
-
-        if (clientDefaults) {
-            tracer.defaults(client.signature, clientDefaults);
-        }
-
-        let targetModel = rawModel;
         let logId = null;
         let ttfbMs = null;
         let usage = { promptTokens: null, completionTokens: null };
-        let systemPrefix = null;
-        let messagePrefix = null;
-        let audioMoved = 0;
+
+        //  The memory broker's note of this request's model load. Freed
+        //  at the first byte, when the backend lists the model and its
+        //  size counts as loaded instead, or when the request ends.
+        const loadHold = createLoadHold();
+
+        function closeRow(outcome) {
+            loadHold.release();
+
+            if (!logId) {
+                return;
+            }
+
+            log?.complete(logId, {
+                outcome,
+                ttfbMs,
+                durationMs: Math.round(performance.now() - startedAt),
+                promptTokens: usage.promptTokens,
+                completionTokens: usage.completionTokens,
+            });
+
+            logId = null;
+        }
+
+        //  ---- The decision ------------------------------------------
+        //  What the row will say about routing. A bypass or raw
+        //  request starts with its answer; a routed one earns it below.
+        let targetModel = requested.target;
+        let decision = passthroughDecision(requested.mode, targetModel);
+        let intent = unreadIntent();
+        let prompt = null;
+        let strip = null;
 
         //  ---- Direct hardware bypass: saxby/<model> -----------------
         if (requested.mode === "bypass") {
-            targetModel = requested.target;
-            body.model = targetModel;
             tracer.proxy(`bypass ${targetModel}`);
+        }
+
+        //  ---- Raw passthrough: any other name -----------------------
+        if (requested.mode === "raw") {
+            tracer.proxy(`raw ${targetModel}`);
         }
 
         //  ---- Smart routing: model === "saxby" ----------------------
@@ -405,7 +544,7 @@ export function registerChatRoutes(app) {
             //  Async now: Tier 3 makes one embedding call, but only
             //  when tiers 1 and 2 both abstained. The client goes in
             //  for `client_routes`, which may name this client's model.
-            const decision = await resolvePipeline(
+            decision = await resolvePipeline(
                 extracted,
                 config,
                 semantic,
@@ -432,38 +571,34 @@ export function registerChatRoutes(app) {
             }
 
             targetModel = decision.model;
-            body.model = targetModel;
+            intent = extracted;
+            prompt = extracted.cleanPrompt;
 
-            //  Strip the /command so the model never sees it. The message
-            //  may be parts, text beside images or audio, so only its text
-            //  is rewritten and the rest stays.
             if (extracted.override) {
                 if (extracted.promptIndex >= 0) {
-                    const target = body.messages[extracted.promptIndex];
-
-                    target.content = replaceMessageText(
-                        target.content,
-                        decision.prompt,
-                    );
+                    strip = {
+                        index: extracted.promptIndex,
+                        text: decision.prompt,
+                    };
                 }
             }
+        }
 
-            systemPrefix = applySystemPrefix(body, targetModel, config);
+        //  Hashed here, ahead of the memory gate, so the row of a
+        //  request the gate stops is written the moment it answers. A
+        //  request that was not routed read no prompt, and hashes as
+        //  an empty one.
+        const promptHash = await log?.hashPrompt(prompt ?? "");
 
-            //  After the strip and the prefix, so the note sits on
-            //  what the model receives.
-            messagePrefix = await applyMessagePrefix(body, conversation, {
-                config,
-                log,
-                receivedAt,
-                tracer,
-            });
-
-            //  Last of all, so no rewrite above can leave text ahead of
-            //  a clip: on a message that is audio alone, the note is a
-            //  new text part in front of it.
-            audioMoved = moveAudioFirst(body, tracer);
-
+        //  ---- The row -----------------------------------------------
+        //  Written once, when the request's fate is known: as it goes
+        //  upstream, or as Saxby stops it. `added` is what Saxby put
+        //  into the body, and a request that was never sent was never
+        //  rewritten, so its row says nothing was added. Through
+        //  v0.9.10 the row was written before routing could refuse and
+        //  before the memory gate, and carried a system_prefix, a time
+        //  note and an audio count for a body that went nowhere.
+        function recordRow(added) {
             logId = log?.record({
                 requestId: tracer.id,
                 receivedAt,
@@ -471,9 +606,9 @@ export function registerChatRoutes(app) {
                 requestedModel: rawModel,
                 stream: body.stream ?? null,
                 decision,
-                intent: extracted,
-                prompt: extracted.cleanPrompt,
-                promptHash: await log?.hashPrompt(extracted.cleanPrompt),
+                intent,
+                prompt,
+                promptHash,
 
                 //  Written whether or not Tier 3 won. A rejected score
                 //  is what the threshold gets tuned against.
@@ -484,122 +619,30 @@ export function registerChatRoutes(app) {
                         dim: decision.semantic.dim,
                     }
                     : null,
-                systemPrefix,
-                clientDefaults,
-                messagePrefix,
-                audioMoved,
+                systemPrefix: added.systemPrefix,
+                clientDefaults: added.clientDefaults,
+                messagePrefix: added.messagePrefix,
+                audioMoved: added.audioMoved,
                 proxyCaller,
             });
-
-            //  Nothing in the catalog can serve a requirement. The row
-            //  is closed at once so refusals stay countable, and the
-            //  client gets the reason instead of a model that would
-            //  fail on its input.
-            if (decision.tier === "refused") {
-                tracer.warn(decision.refusal);
-
-                if (logId) {
-                    log.complete(logId, {
-                        outcome: "refused",
-                        ttfbMs: null,
-                        durationMs: Math.round(performance.now() - startedAt),
-                        promptTokens: null,
-                        completionTokens: null,
-                    });
-                }
-
-                return c.json({
-                    error: {
-                        message: decision.refusal,
-                        type: "invalid_request_error",
-                        code: "unmet_requirement",
-                    },
-                }, 400);
-            }
         }
 
-        //  ---- Bypass and raw passthrough ----------------------------
-        //  Not routing decisions, but they ARE traffic. Excluding them
-        //  makes client mix and latency stats silently wrong.
-        //
-        //  Gated on the request's mode, never on logId. With no
-        //  decision log, logId stays empty for a routed request too,
-        //  and this block once ran a second time: the system_prefix
-        //  went in twice and the trace called the request raw.
-        if (requested.mode !== "route") {
-            systemPrefix = applySystemPrefix(body, targetModel, config);
+        //  Nothing in the catalog can serve the request. The row is
+        //  closed at once so refusals stay countable, and the client
+        //  gets the reason instead of a model that would fail on its
+        //  input. Only a routed request can be refused here.
+        if (decision.tier === "refused") {
+            tracer.warn(decision.refusal);
+            recordRow(NOTHING_ADDED);
+            closeRow("refused");
 
-            messagePrefix = await applyMessagePrefix(body, conversation, {
-                config,
-                log,
-                receivedAt,
-                tracer,
-            });
-
-            //  For every mode, last, as in the routed branch. A model
-            //  asked for by name needs its clip ahead of the text as
-            //  much as a routed one does.
-            audioMoved = moveAudioFirst(body, tracer);
-
-            const passthroughTier = requested.mode;
-
-            if (passthroughTier === "raw") {
-                tracer.proxy(`raw ${targetModel}`);
-            }
-
-            logId = log?.record({
-                requestId: tracer.id,
-                receivedAt,
-                client,
-                requestedModel: rawModel,
-                stream: body.stream ?? null,
-                decision: {
-                    tier: passthroughTier,
-                    route: passthroughTier,
-                    model: targetModel,
-                    candidates: [targetModel],
-                    scores: [],
-                    skipped: [],
-                    abstentions: [],
-                    exhausted: false,
+            return c.json({
+                error: {
+                    message: decision.refusal,
+                    type: "invalid_request_error",
+                    code: "unmet_requirement",
                 },
-                intent: unreadIntent(),
-                prompt: null,
-                promptHash: await log?.hashPrompt(""),
-                semantic: null,
-                systemPrefix,
-                clientDefaults,
-                messagePrefix,
-                audioMoved,
-                proxyCaller,
-            });
-        }
-
-        requestUsageReporting(body);
-
-        //  ---- Closing the row ---------------------------------------
-
-        //  The memory broker's note of this request's model load. Freed
-        //  at the first byte, when the backend lists the model and its
-        //  size counts as loaded instead, or when the request ends.
-        const loadHold = createLoadHold();
-
-        function closeRow(outcome) {
-            loadHold.release();
-
-            if (!logId) {
-                return;
-            }
-
-            log?.complete(logId, {
-                outcome,
-                ttfbMs,
-                durationMs: Math.round(performance.now() - startedAt),
-                promptTokens: usage.promptTokens,
-                completionTokens: usage.completionTokens,
-            });
-
-            logId = null;
+            }, 400);
         }
 
         //  ---- Memory gate -------------------------------------------
@@ -609,6 +652,11 @@ export function registerChatRoutes(app) {
         //  are gated too: they load models just the same. With no job
         //  held, the check is one synchronous call and no await. The
         //  catch-all takes the same gate (routes/catch-all.js).
+        //
+        //  The gate needs the model's name and nothing from the body,
+        //  so it is asked before the body is rewritten. A load that
+        //  waits here has no row until the gate answers; its wait is
+        //  in memory_events meanwhile, under the same request id.
         if (broker.hasJobs()) {
             const gate = await admitLoad(broker, targetModel, {
                 requestId: tracer.id,
@@ -617,6 +665,7 @@ export function registerChatRoutes(app) {
 
             if (gate.outcome === OUTCOME_ABANDONED) {
                 tracer.aborted();
+                recordRow(NOTHING_ADDED);
                 closeRow("aborted");
 
                 return c.body(null, STATUS_CLIENT_LEFT);
@@ -627,6 +676,7 @@ export function registerChatRoutes(app) {
             //  memory_events row with this request_id says why.
             if (gate.outcome === OUTCOME_REFUSED) {
                 tracer.warn(gate.reason);
+                recordRow(NOTHING_ADDED);
                 closeRow("memory_refused");
 
                 return c.json(gate.body, STATUS_MEMORY_REFUSED);
@@ -634,6 +684,32 @@ export function registerChatRoutes(app) {
 
             loadHold.take(gate.hold);
         }
+
+        //  ---- What goes upstream ------------------------------------
+        let added;
+
+        try {
+            added = await rewriteForUpstream(body, {
+                config,
+                log,
+                tracer,
+                client,
+                targetModel,
+                rename: requested.mode !== "raw",
+                strip,
+                conversation,
+                receivedAt,
+            });
+        } catch (err) {
+            //  Nothing below runs, so nothing else would free a hold
+            //  the gate handed out before its TTL. The error goes on
+            //  to the same 500 as before.
+            loadHold.release();
+
+            throw err;
+        }
+
+        recordRow(added);
 
         //  Every forwarded load is counted, gate or no gate: until the
         //  backend lists the model, a job that arrives now would read

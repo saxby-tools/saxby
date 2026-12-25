@@ -1241,90 +1241,253 @@ Deno.test("audio — nothing moved is logged as none", async () => {
     }
 });
 
-//  The move runs before routing can refuse and before the memory gate,
-//  as the time note does, so the row of a request that never left
-//  Saxby still carries a count. Kept on purpose, and pinned here so it
-//  stays a choice: the count describes the body Saxby built, and the
-//  row's outcome says whether that body was sent.
+//  =====================================================================
+//  A request that is never sent
+//  =====================================================================
+//  A request Saxby stops, at routing or at the memory gate, is never
+//  rewritten: nothing is added to a body that goes nowhere, so its row
+//  says nothing was added. Through v0.9.10 the body was rewritten and
+//  the row written before either could stop it, and a refused row
+//  carried an audio count, a time note and a system_prefix.
+//
+//  The fixture turns on everything Saxby can add, and the request is
+//  one every rewrite would touch: its client has a default, its model
+//  a system_prefix, the time note is on, and its clip is behind its
+//  text.
+
+const NOTHING_ADDED = {
+    systemPrefix: null,
+    clientDefaults: null,
+    messagePrefix: null,
+    audioMoved: 0,
+};
+
+const EVERYTHING_ADDED = {
+    systemPrefix: "Be brief.",
+    clientDefaults: { reasoning_effort: "none" },
+    messagePrefix: { gapHours: null },
+    audioMoved: 1,
+};
 
 const TEXT_THEN_CLIP = [{
     role: "user",
     content: [words("transcribe this"), CLIP_A],
 }];
 
-async function stoppedAtSaxby(config, broker, body) {
+function everyAdditionConfig(capabilities) {
+    return {
+        ...PERSONA_CONFIG,
+        catalog: {
+            "voxtral:32k": {
+                name: "voxtral:32k",
+                max_context: 32768,
+                capabilities,
+                system_prefix: "Be brief.",
+            },
+        },
+        client_defaults: { curl: { reasoning_effort: "none" } },
+        message_prefix: { enabled: true, timezone: "UTC", gap_sentence: true },
+    };
+}
+
+const CAN_HEAR = everyAdditionConfig(["TAG_AUDIO"]);
+
+//  No model in this catalog claims TAG_AUDIO, so routing refuses.
+const CANNOT_HEAR = everyAdditionConfig([]);
+
+function added(entry) {
+    return {
+        systemPrefix: entry.systemPrefix,
+        clientDefaults: entry.clientDefaults,
+        messagePrefix: entry.messagePrefix,
+        audioMoved: entry.audioMoved,
+    };
+}
+
+//  A log that also keeps the time note's memory, so a test can see
+//  whether a first-seen time was written.
+function rememberingLog() {
+    const { log, entries, completed } = recordingLog();
+    const remembered = [];
+
+    log.findFirstSeen = () => new Map();
+    log.rememberFirstSeen = (_key, hashes) => remembered.push(...hashes);
+
+    return { log, entries, completed, remembered };
+}
+
+async function askWithGate(config, verdict, model) {
     const upstream = stubUpstream();
-    const { log, entries } = fakeLog();
-    const server = new Hono();
-
-    server.use("*", async (c, next) => {
-        c.set("config", config);
-        c.set("log", log);
-        c.set("semantic", null);
-        c.set("broker", broker);
-        await next();
-    });
-
-    registerChatRoutes(server);
+    const { log, entries, completed, remembered } = rememberingLog();
+    const { broker, calls } = fakeBroker(verdict);
 
     try {
         const res = await quietly(() =>
-            server.request("/v1/chat/completions", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify(body),
-            })
+            appWithRoutes(config, log, broker)
+                .request("/v1/chat/completions", {
+                    method: "POST",
+                    headers: {
+                        "Content-Type": "application/json",
+                        "User-Agent": "curl/8.7.1",
+                    },
+                    body: JSON.stringify({ model, messages: TEXT_THEN_CLIP }),
+                })
         );
 
-        const answer = await res.json();
+        await res.text();
 
         return {
             status: res.status,
-            code: answer.error.code,
-            sent: upstream.requests,
-            entry: entries[0],
+            sent: upstream.requests.map((request) => request.body),
+            entries,
+            completed,
+            remembered,
+            calls,
         };
     } finally {
         upstream.restore();
     }
 }
 
-Deno.test("audio — a request routing refuses keeps its count", async () => {
-    const { broker } = fakeBroker({ hasJobs: false });
+function assertNeverRewritten(got, outcome, label) {
+    assertEquals(got.sent, [], label);
+    assertEquals(got.entries.length, 1, label);
+    assertEquals(added(got.entries[0]), NOTHING_ADDED, label);
+    assertEquals(got.completed, [{ logId: "log-1", outcome }], label);
 
-    //  No model in this catalog claims TAG_AUDIO.
-    const stopped = await stoppedAtSaxby(PERSONA_CONFIG, broker, {
-        model: "saxby",
-        messages: TEXT_THEN_CLIP,
-    });
+    //  Not only the row: the work was not done. No first-seen time is
+    //  kept for a message no model received.
+    assertEquals(got.remembered, [], label);
+}
 
-    assertEquals(stopped.status, 400);
-    assertEquals(stopped.code, "unmet_requirement");
-    assertEquals(stopped.sent, []);
-    assertEquals(stopped.entry.decision.tier, "refused");
-    assertEquals(stopped.entry.audioMoved, 1);
+Deno.test("unsent — a request that is sent records all it added", async () => {
+    for (const model of EVERY_MODE) {
+        for (const hasJobs of [false, true]) {
+            const got = await askWithGate(CAN_HEAR, { hasJobs }, model);
+            const label = `${model}, job held: ${hasJobs}`;
+
+            assertEquals(got.status, 200, label);
+            assertEquals(got.sent.length, 1, label);
+            assertEquals(got.entries.length, 1, label);
+            assertEquals(added(got.entries[0]), EVERYTHING_ADDED, label);
+            assertEquals(got.remembered.length, 1, label);
+        }
+    }
 });
 
-Deno.test("audio — a request memory refuses keeps its count", async () => {
-    const { broker } = fakeBroker({
+Deno.test("unsent — a request routing refuses adds nothing", async () => {
+    const got = await askWithGate(CANNOT_HEAR, { hasJobs: false }, "saxby");
+
+    assertEquals(got.status, 400);
+    assertEquals(got.entries[0].decision.tier, "refused");
+    assertNeverRewritten(got, "refused", "routing");
+
+    //  The gate is never reached, so the broker hears of no load.
+    assertEquals(got.calls.gate, []);
+    assertEquals(got.calls.tracked, []);
+});
+
+Deno.test("unsent — a request memory refuses adds nothing", async () => {
+    const verdict = {
         hasJobs: true,
         verdict: {
             admitted: false,
             code: "memory_unavailable",
             reason: "'voxtral:32k' needs 10.0 GiB; 2.0 GiB free",
         },
-    });
+    };
 
     for (const model of EVERY_MODE) {
-        const stopped = await stoppedAtSaxby(AUDIO_CONFIG, broker, {
-            model,
-            messages: TEXT_THEN_CLIP,
-        });
+        const got = await askWithGate(CAN_HEAR, verdict, model);
 
-        assertEquals(stopped.status, 503, model);
-        assertEquals(stopped.code, "memory_unavailable", model);
-        assertEquals(stopped.sent, [], model);
-        assertEquals(stopped.entry.audioMoved, 1, model);
+        assertEquals(got.status, 503, model);
+        assertEquals(got.calls.gate.length, 1, model);
+        assertNeverRewritten(got, "memory_refused", model);
+
+        //  The routing half of the row is whole: memory stopped the
+        //  request, not routing.
+        assertEquals(got.entries[0].decision.model, "voxtral:32k", model);
+    }
+});
+
+Deno.test("unsent — a client that left at the gate adds nothing", async () => {
+    const verdict = {
+        hasJobs: true,
+        verdict: { admitted: false, code: "abandoned" },
+    };
+
+    for (const model of EVERY_MODE) {
+        const got = await askWithGate(CAN_HEAR, verdict, model);
+
+        assertEquals(got.status, 499, model);
+        assertNeverRewritten(got, "aborted", model);
+    }
+});
+
+//  The row and the memory_events rows of one request are joined on
+//  its request id, so the row written after the gate must carry the
+//  id the gate was asked under.
+Deno.test("unsent — the row keeps the id the gate was asked with", async () => {
+    const refused = {
+        hasJobs: true,
+        verdict: { admitted: false, code: "memory_unavailable", reason: "x" },
+    };
+
+    for (const verdict of [{ hasJobs: true }, refused]) {
+        const got = await askWithGate(CAN_HEAR, verdict, "saxby");
+
+        assertEquals(got.calls.gate.length, 1);
+        assertEquals(got.entries[0].requestId, got.calls.gate[0].requestId);
+    }
+});
+
+//  The gate hands out a hold before the body is rewritten. If the
+//  rewrite fails, nothing after it runs, so the hold has to be freed
+//  there or it is counted against every job until its TTL. The time
+//  note's hashing is made to fail here, after the prompt hash that
+//  comes before the gate has worked.
+Deno.test("unsent — a rewrite that fails frees the gate's hold", async () => {
+    const { log } = rememberingLog();
+    const { broker, calls } = fakeBroker({ hasJobs: true });
+    const upstream = stubUpstream();
+    const complain = console.error;
+
+    let hashed = 0;
+
+    log.hashPrompt = () => {
+        hashed++;
+
+        if (hashed > 1) {
+            return Promise.reject(new Error("no key"));
+        }
+
+        return Promise.resolve("hash");
+    };
+
+    console.error = () => {};
+
+    try {
+        const res = await quietly(() =>
+            appWithRoutes(CAN_HEAR, log, broker)
+                .request("/v1/chat/completions", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        model: "saxby",
+                        messages: TEXT_THEN_CLIP,
+                    }),
+                })
+        );
+
+        await res.text();
+
+        assertEquals(res.status, 500);
+        assertEquals(calls.gate.length, 1);
+        assertEquals(calls.released, 1);
+        assertEquals(upstream.requests, []);
+    } finally {
+        console.error = complain;
+        upstream.restore();
     }
 });
 
