@@ -680,10 +680,6 @@ message names the client and the model:
 - client_routes.leantype 'gemma4:13b' is not in the catalog
 ```
 
-A route cannot name an embedder either. A route whose value is the
-`model` of a `semantic` profile is refused, even if the catalog
-lists that model.
-
 Edits apply on save. `saxby config generate` writes the key empty,
 with a comment, since it knows no client to name; add the entry by
 hand. To check a route, ask `explain` as that client; see
