@@ -543,6 +543,36 @@ that states the user's zone itself (Open WebUI puts the browser's
 zone in its prompt variables) is not read yet. That is a separate
 issue once a client sends it in a header.
 
+"Any model but Gemma 4" has a number for one more model. On Dec. 25,
+2026, an audio model, Voxtral Mini 3B, was sent 20 short spoken
+sentences, each as one message holding the text "Transcribe this
+audio." and the clip. The backend was a patched Ollama 0.40.26 build,
+and requests were non-streaming at temperature 0. A reply passed when
+it held at least 90% of the sentence's words.
+
+| The message held | Time note | Passed                       |
+| ---------------- | --------- | ---------------------------- |
+| text and a clip  | off       | 18 of 20, and 17 on a repeat |
+| text and a clip  | on        | 12 of 20                     |
+| a clip alone     | off       | 19 of 20                     |
+| a clip alone     | on        | 19 of 20                     |
+
+The clip-alone rows are 20 spoken questions, passed when the reply
+held the answer. In this run a spoken-only message was not hurt, and
+a message that held text and a clip was. The note's two parts were
+then sent apart, straight to the backend with the clip first. The
+note in front of the text, with no line in the system prompt, passed
+12 of 20. The line in the system prompt, with no note, passed 10 of
+20. On that backend the line also takes the place of the model's own
+default system prompt, which is added only to a request that has
+none.
+
+It was synthetic speech, one model and one run for each case, and the
+one repeat moved a count by one. The note is one setting for every
+model, the audio model included.
+[Issue #101](https://github.com/saxby-tools/saxby/issues/101) holds
+the numbers and the choices.
+
 ## Listening
 
 Saxby listens on `127.0.0.1` by default, so only programs on this
