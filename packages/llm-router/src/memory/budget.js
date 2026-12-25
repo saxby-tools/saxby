@@ -5,8 +5,8 @@
 //
 //    free = ceiling - margin - pinned - loaded - reserved
 //
-//    ceiling   the most the GPU may hold (the platform's memory probe,
-//              else memory.ceiling_gib)
+//    ceiling   the most the GPU may hold: the platform's memory probe
+//              and memory.ceiling_gib, as ceiling.js resolves them
 //    margin    kept free beyond everything else (memory.margin_gib)
 //    pinned    every pinned model at full size, LOADED OR NOT, so a
 //              job can never take its space
@@ -27,6 +27,7 @@
 //  terms and decides what to do with the answer.
 
 import { formatGib, RUNNER_MLX } from "@saxby/core";
+import { describeCeilingGap } from "./ceiling.js";
 
 //  Why the backend's number is not taken for the size of a model on
 //  the MLX runner, and the one fix. Every sentence about such a model
@@ -56,6 +57,9 @@ const MLX_GAP = `what Ollama reports for that runner may be only ` +
  * @typedef {Object} BudgetTerms
  * @property {number | null} ceilingBytes
  * @property {string} ceilingSource
+ * @property {boolean} [ceilingTransient] - True when the ceiling is
+ *     unknown because one reading failed, so the refusal says to try
+ *     again (ceiling.js).
  * @property {number} marginBytes
  * @property {ModelTerm[]} pinned
  * @property {ModelTerm[]} loaded - Not pinned.
@@ -158,11 +162,16 @@ function describeTargetGap(target) {
 //  on the next poll, a load of unknown size ends with its request,
 //  and a loaded model the budget cannot count goes when the backend
 //  unloads it, so those are waited on.
+//
+//  A ceiling reading that failed this once is refused at once too,
+//  with the first kind: the probe has already tried twice, and the
+//  refusal says to try again where the other says the ceiling is
+//  unknown (ceiling.js).
 function findConfigGaps(terms) {
     const gaps = [];
 
     if (terms.ceilingBytes === null) {
-        gaps.push(`the memory ceiling is unknown: ${terms.ceilingSource}`);
+        gaps.push(describeCeilingGap(terms));
     }
 
     for (const term of terms.pinned) {
