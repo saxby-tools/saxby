@@ -147,9 +147,47 @@ ollama pull bge-m3
 The profile's `dim` does not match the model. Set it to the number
 the message reports.
 
+```
+⚠️  No persona exemplars configured; Tier 3 has nothing to match against.
+```
+
+No persona in the config has an `exemplars` entry. Add some; see
+[Configuration](configuration.md).
+
+```
+⚠️  Tier 3 needs the decision log for its vector cache; semantic routing disabled.
+```
+
+The decision log could not be opened, and Tier 3 keeps its vectors in
+it. When saxbyd started it printed `Decision log unavailable,
+continuing without it`, with the cause.
+
 Routing keeps working on Tiers 1 and 2 either way. A fix in the
 config applies when you save it. After a fix outside the config, such
 as pulling the model, restart.
+
+A request that falls to the global default while Tier 3 is off says
+so in `abstentions`, on `/saxby/v1/explain` and in the decision log.
+It gives one of two reasons:
+
+| Reason                                                                                  | Means                                          |
+| --------------------------------------------------------------------------------------- | ---------------------------------------------- |
+| `semantic not configured`                                                               | The config has no `semantic` block             |
+| `semantic configured but not running; see saxbyd's output from boot or the last reload` | The config asks for Tier 3 and none is running |
+
+The second reason does not say why. One of the warnings above was
+printed when saxbyd started, or when it last reloaded the config, and
+that output is the only place that says which. Under a service it is
+in the log; see [Services](services.md).
+
+`saxby probe` prints the same reason on each such row:
+
+```
+hello there                               tier fallback  (no score — Tier 3 is off: semantic not configured)
+```
+
+Through v0.9.10 both cases recorded `semantic not configured`, so an
+older row with that reason may be either one.
 
 ### A warning about request.signal
 
