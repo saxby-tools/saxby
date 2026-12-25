@@ -18,7 +18,11 @@
 //    Linux     the fallback, with no ceiling: neither was found.
 //
 //  The first that says yes is the probe for as long as the program
-//  runs, so a driver loaded later is seen at the next start.
+//  runs, so a driver that loads later gets its own probe only at the
+//  next start. Until then nothing is read from the wrong device: the
+//  AMD probe and the fallback look for the NVIDIA driver again at
+//  every reading (probes/detect.js, file checks only), and report an
+//  unknown that says to restart saxbyd once it is there.
 
 import { AmdMemoryProbe } from "./amd.js";
 import { DarwinMemoryProbe, WIRED_LIMIT_KEY } from "./darwin.js";
