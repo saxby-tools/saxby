@@ -342,7 +342,7 @@ The fields worth reading first:
 | `intent.tags`                     | What Tier 2 found                                        |
 | `abstentions`                     | Why each tier that declined, declined                    |
 | `semantic`                        | Tier 3's best match, score and margin, even when it lost |
-| `skipped`                         | Candidates that did not fit, and why                     |
+| `skipped`                         | Models considered and turned down, and why               |
 
 For many prompts at once, `saxby probe` prints Tier 3 scores and
 margins for a list of prompts. Running the daemon with `--trace`
