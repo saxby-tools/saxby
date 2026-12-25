@@ -944,6 +944,11 @@ measured ceiling. saxbyd names both numbers when it starts, if they
 differ. On macOS a measured ceiling wins, and `ceiling_gib` only
 fills a gap.
 
+When a reading gives no ceiling, `ceiling_gib` stands in for it, on
+every platform. On Linux it is then held to the last total saxbyd
+measured, if a reading has worked since it started. If none has, it
+counts as set, so do not set it above what the GPU holds.
+
 Lower `margin_gib` for a card: the default leaves a card of 8 GiB or
 less no room at all. saxbyd warns about that when it starts, and
 each refused job is told to set `memory.margin_gib`.
