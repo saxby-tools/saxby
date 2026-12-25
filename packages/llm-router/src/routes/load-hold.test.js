@@ -19,6 +19,10 @@ import { registerChatRoutes } from "./v1/chat.js";
 //      the response then runs.
 //    - the hold is freed when the client leaves before the backend
 //      has answered.
+//    - showing the hold the request's end costs no await. With no job
+//      held, the job check and the load note still share one turn of
+//      the event loop, so no job can be admitted between them
+//      (routes/v1/chat.js says why).
 //
 //  The broker is faked. Its own rules are in memory/broker.test.js.
 
@@ -115,6 +119,37 @@ async function quietly(fn) {
     }
 }
 
+//  A broker that queues a microtask when it is asked whether a job is
+//  held. Anything awaited before the load is noted, or before the
+//  hold is shown the request's end, lets that microtask run first.
+function turnBroker() {
+    const seen = { noted: [], shown: [] };
+
+    let sameTurn = false;
+
+    const broker = {
+        hasJobs: () => {
+            sameTurn = true;
+
+            queueMicrotask(() => {
+                sameTurn = false;
+            });
+
+            return false;
+        },
+        trackLoad: () => {
+            seen.noted.push(sameTurn);
+
+            return {
+                release: () => {},
+                watch: () => seen.shown.push(sameTurn),
+            };
+        },
+    };
+
+    return { broker, seen };
+}
+
 //  A backend whose answer the test writes a piece at a time.
 function slowAnswer() {
     let feed = null;
@@ -160,6 +195,31 @@ for (const route of ROUTES) {
             }
         });
     }
+
+    const turn = `${route.name} — the job check and the note share a turn`;
+
+    Deno.test(turn, async () => {
+        const restore = stubFetch(() =>
+            Promise.resolve(Response.json({ choices: [] }))
+        );
+
+        const { broker, seen } = turnBroker();
+        const completed = new Promise(() => {});
+
+        try {
+            const res = await quietly(() =>
+                post(app(broker), route, { completed })
+            );
+
+            await res.text();
+
+            assertEquals(res.status, 200);
+            assertEquals(seen.noted, [true]);
+            assertEquals(seen.shown, [true]);
+        } finally {
+            restore();
+        }
+    });
 
     //  A response that streams for an hour must not keep the hold: once
     //  the first byte is back the backend lists the model, and its size
