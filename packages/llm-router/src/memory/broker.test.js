@@ -1585,6 +1585,7 @@ function spareHarness(profile, rows, options = {}) {
         },
         loaded: rows,
         runners: options.runners ?? new Map([[SPARE, "mlx"]]),
+        sizes: options.sizes,
     });
 }
 
@@ -1646,6 +1647,60 @@ Deno.test("profile — two profiles of one model keep the larger", async () => {
         const { budget } = await broker.snapshot();
 
         assertEquals(budget.loadedBytes, gibToBytes(5));
+    }
+});
+
+//  The rule stops at a loaded model. Before its model loads, a profile
+//  that is not active sizes nothing: a load of it is judged by the
+//  catalog alone, where an embedder has no entry. The two tests below
+//  hold that line on the MLX runner, with a 1 GiB reading remembered
+//  from it, so the load has a number that could be counted by mistake.
+
+Deno.test("profile — its noted MLX load is still unknown", async () => {
+    const { broker } = spareHarness({ size_gib: 2 }, [], {
+        sizes: remembered(SPARE, 1),
+    });
+
+    track(broker, SPARE);
+
+    const { budget, holds } = await broker.snapshot();
+
+    //  The hold carries the remembered reading, and the decision does
+    //  not count it: its profile's size_gib does not make the model
+    //  sized before it loads.
+    assertEquals(holds[0].bytes, gibToBytes(1));
+    assertEquals(budget.reservedBytes, 0);
+    assertEquals(budget.freeBytes, null);
+    assertStringIncludes(budget.unknowns[0], `'${SPARE}' is loading on`);
+
+    const got = await reserve(broker, 1, { timeoutMs: 0 });
+
+    assertEquals(got.admitted, false);
+});
+
+Deno.test("profile — its MLX model still waits at the gate", async () => {
+    //  With a reading remembered from the MLX runner, and with none.
+    for (const sizes of [remembered(SPARE, 1), undefined]) {
+        const { broker, events } = spareHarness({ size_gib: 2 }, [], {
+            sizes,
+        });
+
+        //  A job holds memory, and 86 GiB is free.
+        assert((await reserve(broker, 1)).admitted);
+
+        //  The 2 GiB its profile gives would fit many times over, and
+        //  is not read: the load waits out the job like any model the
+        //  catalog gives no size.
+        const got = await gate(broker, SPARE);
+
+        assertEquals(got.admitted, false);
+        assertEquals(kinds(events), [
+            "job:admit",
+            "load:wait",
+            "load:refuse",
+        ]);
+        assertEquals(events.at(-1).bytes, null);
+        assertStringIncludes(got.reason, "waited 10 s");
     }
 });
 
