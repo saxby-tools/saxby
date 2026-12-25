@@ -141,7 +141,20 @@ function requestUsageReporting(body) {
  * added field shapes the response as surely as an injected prompt.
  */
 function applyClientDefaults(body, client, config) {
-    const defaults = config.client_defaults?.[client.signature];
+    const byClient = config.client_defaults;
+
+    if (!byClient) {
+        return null;
+    }
+
+    //  An own key only. The signature comes from a header, and a
+    //  plain read of `byClient[signature]` answers for `constructor`
+    //  and `toString` too, from Object.prototype.
+    if (!Object.hasOwn(byClient, client.signature)) {
+        return null;
+    }
+
+    const defaults = byClient[client.signature];
 
     if (!defaults) {
         return null;
@@ -179,7 +192,14 @@ function applyClientDefaults(body, client, config) {
  * invisible.
  */
 function applySystemPrefix(body, targetModel, config) {
-    const prefix = config.catalog[targetModel]?.system_prefix;
+    //  An own key only. A bypass or raw request names its own model,
+    //  and a plain read of `catalog[name]` answers for `constructor`
+    //  and `toString` too, from Object.prototype.
+    if (!Object.hasOwn(config.catalog, targetModel)) {
+        return null;
+    }
+
+    const prefix = config.catalog[targetModel].system_prefix;
 
     if (!prefix) {
         return null;
