@@ -419,6 +419,35 @@ Deno.test("resolve — a later relative entry is absolute too", async () => {
     });
 });
 
+Deno.test("resolve — a relative --bin comes back absolute", async () => {
+    await withDirs(async ({ first }) => {
+        const path = join(first, "saxbyd");
+        const flag = relativeToHere(path);
+
+        await writeFile(path, MACH_O);
+
+        assertEquals(isAbsolute(flag), false);
+
+        assertEquals(await resolveBinary(flag, ""), {
+            path,
+            unchecked: null,
+        });
+    });
+});
+
+Deno.test("resolve — a missing relative --bin is named in full", async () => {
+    //  The refusal is how a person finds out which folder a relative
+    //  --bin was counted from.
+    await withDirs(async ({ first }) => {
+        const path = join(first, "saxbyd");
+
+        assertEquals(
+            await refusal(relativeToHere(path), ""),
+            `${path} is not an executable file.`,
+        );
+    });
+});
+
 Deno.test("service file — a relative entry is written absolute", async () => {
     //  Both kinds of service file, from the one place the path is
     //  worked out. The whole line is compared: a relative path that
