@@ -7,6 +7,7 @@ import {
     describeMlxCatalog,
     describeMlxEmbedder,
     listMlxModels,
+    readRunners,
     renderJsoncConfig,
 } from "./generate.js";
 
@@ -270,4 +271,62 @@ Deno.test("mlx — every comment line fits in 80 columns", () => {
         .filter((line) => line.length > 80);
 
     assertEquals(long, []);
+});
+
+//  =====================================================================
+//  Reading the runners never stops a config from being written
+//  =====================================================================
+
+//  Runs fn with console.warn captured, and returns what it warned.
+async function warnings(fn) {
+    const warn = console.warn;
+    const lines = [];
+
+    console.warn = (line) => lines.push(line);
+
+    try {
+        await fn();
+    } finally {
+        console.warn = warn;
+    }
+
+    return lines;
+}
+
+Deno.test("runners — an adapter's answer is passed through", async () => {
+    const adapter = {
+        fetchRunners: (url) => Promise.resolve(new Map([[url, "mlx"]])),
+    };
+
+    const got = await readRunners(adapter, "http://ollama.test");
+
+    assertEquals([...got], [["http://ollama.test", "mlx"]]);
+});
+
+Deno.test("runners — a failed read warns and names no model", async () => {
+    const adapter = {
+        fetchRunners: () => Promise.reject(new Error("HTTP 500 for /api/tags")),
+    };
+
+    let got = null;
+
+    const warned = await warnings(async () => {
+        got = await readRunners(adapter, "http://ollama.test");
+    });
+
+    assertEquals(got.size, 0);
+    assertEquals(warned.length, 1);
+    assert(warned[0].includes("HTTP 500 for /api/tags"));
+});
+
+Deno.test("runners — an adapter with no such method is silent", async () => {
+    let got = null;
+
+    const warned = await warnings(async () => {
+        got = await readRunners({}, "http://ollama.test");
+    });
+
+    //  No runners to tell apart is an empty answer, not a failure.
+    assertEquals(got.size, 0);
+    assertEquals(warned, []);
 });
