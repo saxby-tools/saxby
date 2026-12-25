@@ -1360,3 +1360,72 @@ Deno.test({
         log.close();
     },
 });
+
+//  =====================================================================
+//  A file that cannot take the batch
+//  =====================================================================
+//  A full disk without filling one: SQLite's own page limit, set a few
+//  pages past what the new file holds. Past it, a write fails with
+//  "database or disk is full", the same error a real full disk gives.
+
+const UNLIMITED_PAGES = 1000000;
+
+async function openCramped(sparePages) {
+    const dir = await Deno.makeTempDir();
+    const path = join(dir, "decision-log.db");
+    const log = await openDecisionLog(path, { log_prompts: true });
+    const pages = log.db.prepare("PRAGMA page_count").get().page_count;
+
+    log.db.exec(`PRAGMA max_page_count = ${pages + sparePages}`);
+
+    return { dir, log };
+}
+
+function requestIdOf(n) {
+    return `req_${n.toString(16).padStart(16, "0")}`;
+}
+
+//  An entry whose stored prompt takes a few pages by itself.
+async function bulkyEntry(log, clientId, n, chars) {
+    const entry = await entryFrom(log, clientId, requestIdOf(n));
+
+    entry.prompt = "p".repeat(chars);
+
+    return entry;
+}
+
+Deno.test({
+    name: "log — a full file costs the batch, and the flush does not throw",
+    sanitizeResources: false,
+    fn: async () => {
+        const { dir, log } = await openCramped(3);
+
+        for (let n = 0; n < 20; n++) {
+            log.record(await bulkyEntry(log, "agent", n, 20000));
+        }
+
+        //  When the file fills, SQLite rolls the transaction back
+        //  itself. The writer's own ROLLBACK then finds none open and
+        //  throws, and that throw must not leave the flush.
+        const printed = errorsPrintedBy(() => log.flush());
+
+        assertEquals(printed.length, 1);
+        assertMatch(printed[0], /flush failed \(20 rows dropped\)/);
+        assertMatch(printed[0], /full/);
+        assertEquals(log.stats().written, 0);
+        assertEquals(log.stats().dropped, 20);
+        assertEquals(log.db.prepare(SELECT_CLIENTS).all(), []);
+
+        //  With room again, the next batch is stored.
+        log.db.exec(`PRAGMA max_page_count = ${UNLIMITED_PAGES}`);
+        log.record(await entryFrom(log, "after", requestIdOf(99)));
+        log.flush();
+
+        assertEquals(log.db.prepare(SELECT_CLIENTS).all(), [
+            { c: "after", o: null },
+        ]);
+
+        log.close();
+        await Deno.remove(dir, { recursive: true });
+    },
+});
