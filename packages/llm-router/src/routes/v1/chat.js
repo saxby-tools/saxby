@@ -36,17 +36,11 @@ const ROUTE_INVALID = "invalid:";
 const PART_JSON = "json";
 const PROBLEM_NOT_JSON = "Body must be valid JSON.";
 
-//  What a row says Saxby added to a request that was never sent:
-//  nothing. A request Saxby stops, at the body check, at routing or
-//  at the memory gate, is never rewritten, so there is nothing to
-//  record. 0 for the audio count, never NULL: NULL is a row older
-//  than the column.
-const NOTHING_ADDED = Object.freeze({
-    systemPrefix: null,
-    clientDefaults: null,
-    messagePrefix: null,
-    audioMoved: 0,
-});
+//  The outcome of a request whose body Saxby failed to rewrite. The
+//  row is written before the rewrite, so it has to be closed with a
+//  reason of its own: left open, it would read as a request that was
+//  in flight when saxbyd stopped.
+const OUTCOME_ROUTER_ERROR = "router_error";
 
 //  ---------------------------------------------------------------------
 //  Header construction
@@ -231,9 +225,9 @@ function applySystemPrefix(body, targetModel, config) {
  *
  * Called only for a request that is going to be sent: after routing
  * has picked a model and the memory gate has let its load through. A
- * request stopped before that is never rewritten, so its row has
- * nothing to say was added, and the time note keeps no first-seen
- * time for a message no model received.
+ * request stopped before that is never rewritten, so its row, written
+ * at the decision with nothing added, stays true, and the time note
+ * keeps no first-seen time for a message no model received.
  *
  * One order for every mode. The client's defaults, the model's name,
  * the /command strip, the model's system_prefix, then the time note,
@@ -399,8 +393,9 @@ function passthroughDecision(mode, targetModel) {
  * Answers a body Saxby cannot read: a 400 that says what was wrong,
  * and a row closed at once, so a client that sends such bodies is
  * counted like any other. The row holds nothing from the body but
- * its model name and whether it asked to stream. The sentence names
- * a field by path and never quotes it, so it is safe on the trace.
+ * its model name and whether it asked to stream, and says nothing
+ * was added, since nothing was. The sentence names a field by path
+ * and never quotes it, so it is safe on the trace.
  *
  * @param {Object} read - from readBody, with its problem set
  * @param {Object} request - what the handler knows of the request
@@ -432,7 +427,6 @@ async function refuseBody(c, read, request) {
         prompt: null,
         promptHash: await log?.hashPrompt(""),
         semantic: null,
-        ...NOTHING_ADDED,
         proxyCaller: request.proxyCaller,
     });
 
@@ -624,48 +618,44 @@ export function registerChatRoutes(app) {
             }
         }
 
-        //  Hashed here, ahead of the memory gate, so the row of a
-        //  request the gate stops is written the moment it answers. A
-        //  request that was not routed read no prompt, and hashes as
-        //  an empty one.
         const promptHash = await log?.hashPrompt(prompt ?? "");
 
         //  ---- The row -----------------------------------------------
-        //  Written once, when the request's fate is known: as it goes
-        //  upstream, or as Saxby stops it. `added` is what Saxby put
-        //  into the body, and a request that was never sent was never
-        //  rewritten, so its row says nothing was added. Through
-        //  v0.9.10 the row was written before routing could refuse and
-        //  before the memory gate, and carried a system_prefix, a time
-        //  note and an audio count for a body that went nowhere.
-        function recordRow(added) {
-            logId = log?.record({
-                requestId: tracer.id,
-                receivedAt,
-                client,
-                requestedModel: rawModel,
-                stream: body.stream ?? null,
-                decision,
-                intent,
-                prompt,
-                promptHash,
+        //  Written at the decision, before any wait at the memory gate.
+        //  A request that is refused, or that is still waiting when
+        //  saxbyd stops, has left a row. A request that was not routed
+        //  read no prompt, and hashes as an empty one.
+        //
+        //  The row says nothing here about what Saxby adds to the
+        //  body. The body is rewritten only once the request is going
+        //  upstream, and the row is told then (log.sent, below). So a
+        //  row never told is a request that was never rewritten, and
+        //  it says nothing was added. Through v0.9.10 the body was
+        //  rewritten first and the additions went into this write: a
+        //  refused row carried a system_prefix, a time note and an
+        //  audio count for a body that went nowhere.
+        logId = log?.record({
+            requestId: tracer.id,
+            receivedAt,
+            client,
+            requestedModel: rawModel,
+            stream: body.stream ?? null,
+            decision,
+            intent,
+            prompt,
+            promptHash,
 
-                //  Written whether or not Tier 3 won. A rejected score
-                //  is what the threshold gets tuned against.
-                semantic: decision.semantic
-                    ? {
-                        confidence: decision.semantic.score,
-                        model: decision.semantic.model,
-                        dim: decision.semantic.dim,
-                    }
-                    : null,
-                systemPrefix: added.systemPrefix,
-                clientDefaults: added.clientDefaults,
-                messagePrefix: added.messagePrefix,
-                audioMoved: added.audioMoved,
-                proxyCaller,
-            });
-        }
+            //  Written whether or not Tier 3 won. A rejected score
+            //  is what the threshold gets tuned against.
+            semantic: decision.semantic
+                ? {
+                    confidence: decision.semantic.score,
+                    model: decision.semantic.model,
+                    dim: decision.semantic.dim,
+                }
+                : null,
+            proxyCaller,
+        });
 
         //  Nothing in the catalog can serve the request. The row is
         //  closed at once so refusals stay countable, and the client
@@ -673,7 +663,6 @@ export function registerChatRoutes(app) {
         //  input. Only a routed request can be refused here.
         if (decision.tier === "refused") {
             tracer.warn(decision.refusal);
-            recordRow(NOTHING_ADDED);
             closeRow("refused");
 
             return c.json({
@@ -694,9 +683,7 @@ export function registerChatRoutes(app) {
         //  catch-all takes the same gate (routes/catch-all.js).
         //
         //  The gate needs the model's name and nothing from the body,
-        //  so it is asked before the body is rewritten. A load that
-        //  waits here has no row until the gate answers; its wait is
-        //  in memory_events meanwhile, under the same request id.
+        //  so it is asked before the body is rewritten.
         if (broker.hasJobs()) {
             const gate = await admitLoad(broker, targetModel, {
                 requestId: tracer.id,
@@ -705,7 +692,6 @@ export function registerChatRoutes(app) {
 
             if (gate.outcome === OUTCOME_ABANDONED) {
                 tracer.aborted();
-                recordRow(NOTHING_ADDED);
                 closeRow("aborted");
 
                 return c.body(null, STATUS_CLIENT_LEFT);
@@ -716,13 +702,30 @@ export function registerChatRoutes(app) {
             //  memory_events row with this request_id says why.
             if (gate.outcome === OUTCOME_REFUSED) {
                 tracer.warn(gate.reason);
-                recordRow(NOTHING_ADDED);
                 closeRow("memory_refused");
 
                 return c.json(gate.body, STATUS_MEMORY_REFUSED);
             }
 
             loadHold.take(gate.hold);
+        }
+
+        //  Every forwarded load is counted, gate or no gate: until the
+        //  backend lists the model, a job that arrives now would read
+        //  its space as free. Synchronous, with no call to the backend.
+        //
+        //  NOTHING may be awaited between `broker.hasJobs()` above and
+        //  this line. With no job held the two run in one turn, so a
+        //  job is either held before the check, and this request is
+        //  gated, or it is judged after the load is noted, and counts
+        //  it. An await between them is a turn in which a job can be
+        //  admitted into the space this model is about to take, with
+        //  the request already past the gate. The body is rewritten
+        //  below for that reason, and not above.
+        if (!loadHold.taken()) {
+            loadHold.take(broker.trackLoad(targetModel, {
+                requestId: tracer.id,
+            }));
         }
 
         //  ---- What goes upstream ------------------------------------
@@ -741,25 +744,17 @@ export function registerChatRoutes(app) {
                 receivedAt,
             });
         } catch (err) {
-            //  Nothing below runs, so nothing else would free a hold
-            //  the gate handed out before its TTL. The error goes on
-            //  to the same 500 as before.
-            loadHold.release();
+            //  Nothing below runs, so nothing else would free the hold
+            //  before its TTL or close the row. The error goes on to
+            //  the same 500 as before.
+            closeRow(OUTCOME_ROUTER_ERROR);
 
             throw err;
         }
 
-        recordRow(added);
-
-        //  Every forwarded load is counted, gate or no gate: until the
-        //  backend lists the model, a job that arrives now would read
-        //  its space as free. Synchronous, with no call to the backend,
-        //  so the no-job path still never awaits.
-        if (!loadHold.taken()) {
-            loadHold.take(broker.trackLoad(targetModel, {
-                requestId: tracer.id,
-            }));
-        }
+        //  The body is what goes upstream now, so the row can say what
+        //  was added to it.
+        log?.sent(logId, added);
 
         const upstreamUrl = `${config.upstream_url}/v1/chat/completions`;
 

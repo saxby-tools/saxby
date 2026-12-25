@@ -201,18 +201,47 @@ const DEFAULTS_CONFIG = {
     client_defaults: { leantype: { reasoning_effort: "none" } },
 };
 
-function fakeLog() {
+//  What a row says of a request nothing was added to, and what every
+//  row says when it is first written.
+const NOTHING_ADDED = {
+    systemPrefix: null,
+    clientDefaults: null,
+    messagePrefix: null,
+    audioMoved: 0,
+};
+
+//  A stand-in for the decision log that keeps a row the way the real
+//  writer does (log/db.js): record() writes it with nothing added,
+//  sent() fills in what was, and complete() closes it. `entries` are
+//  the rows as they stand, `sentTo` the rows sent() was called for.
+function recordingLog() {
     const entries = [];
+    const completed = [];
+    const sentTo = [];
 
     const log = {
         record: (entry) => {
-            entries.push(entry);
+            entries.push({ ...entry, ...NOTHING_ADDED });
 
-            return "log-1";
+            return `log-${entries.length}`;
         },
-        complete: () => {},
+        sent: (logId, added) => {
+            const row = entries[Number(logId.slice("log-".length)) - 1];
+
+            Object.assign(row, added);
+            sentTo.push(logId);
+        },
+        complete: (logId, result) => {
+            completed.push({ logId, outcome: result.outcome });
+        },
         hashPrompt: () => Promise.resolve("hash"),
     };
+
+    return { log, entries, completed, sentTo };
+}
+
+function fakeLog() {
+    const { log, entries } = recordingLog();
 
     return { log, entries };
 }
@@ -354,25 +383,6 @@ function routesConfig(routedModel) {
         client_names: {},
         client_routes: { grammarcheck: routedModel },
     };
-}
-
-function recordingLog() {
-    const entries = [];
-    const completed = [];
-
-    const log = {
-        record: (entry) => {
-            entries.push(entry);
-
-            return `log-${entries.length}`;
-        },
-        complete: (logId, result) => {
-            completed.push({ logId, outcome: result.outcome });
-        },
-        hashPrompt: () => Promise.resolve("hash"),
-    };
-
-    return { log, entries, completed };
 }
 
 function quietBroker() {
@@ -1257,13 +1267,6 @@ Deno.test("audio — nothing moved is logged as none", async () => {
 //  a system_prefix, the time note is on, and its clip is behind its
 //  text.
 
-const NOTHING_ADDED = {
-    systemPrefix: null,
-    clientDefaults: null,
-    messagePrefix: null,
-    audioMoved: 0,
-};
-
 const EVERYTHING_ADDED = {
     systemPrefix: "Be brief.",
     clientDefaults: { reasoning_effort: "none" },
@@ -1309,18 +1312,19 @@ function added(entry) {
 //  A log that also keeps the time note's memory, so a test can see
 //  whether a first-seen time was written.
 function rememberingLog() {
-    const { log, entries, completed } = recordingLog();
+    const { log, entries, completed, sentTo } = recordingLog();
     const remembered = [];
 
     log.findFirstSeen = () => new Map();
     log.rememberFirstSeen = (_key, hashes) => remembered.push(...hashes);
 
-    return { log, entries, completed, remembered };
+    return { log, entries, completed, sentTo, remembered };
 }
 
 async function askWithGate(config, verdict, model) {
     const upstream = stubUpstream();
-    const { log, entries, completed, remembered } = rememberingLog();
+    const { log, entries, completed, sentTo, remembered } = rememberingLog();
+
     const { broker, calls } = fakeBroker(verdict);
 
     try {
@@ -1343,6 +1347,7 @@ async function askWithGate(config, verdict, model) {
             sent: upstream.requests.map((request) => request.body),
             entries,
             completed,
+            sentTo,
             remembered,
             calls,
         };
@@ -1355,6 +1360,7 @@ function assertNeverRewritten(got, outcome, label) {
     assertEquals(got.sent, [], label);
     assertEquals(got.entries.length, 1, label);
     assertEquals(added(got.entries[0]), NOTHING_ADDED, label);
+    assertEquals(got.sentTo, [], label);
     assertEquals(got.completed, [{ logId: "log-1", outcome }], label);
 
     //  Not only the row: the work was not done. No first-seen time is
@@ -1372,6 +1378,7 @@ Deno.test("unsent — a request that is sent records all it added", async () => 
             assertEquals(got.sent.length, 1, label);
             assertEquals(got.entries.length, 1, label);
             assertEquals(added(got.entries[0]), EVERYTHING_ADDED, label);
+            assertEquals(got.sentTo, ["log-1"], label);
             assertEquals(got.remembered.length, 1, label);
         }
     }
@@ -1659,13 +1666,15 @@ Deno.test("weight — a bypass or raw request stays unmeasured", async () => {
     }
 });
 
-//  The gate hands out a hold before the body is rewritten. If the
-//  rewrite fails, nothing after it runs, so the hold has to be freed
-//  there or it is counted against every job until its TTL. The time
-//  note's hashing is made to fail here, after the prompt hash that
-//  comes before the gate has worked.
-Deno.test("unsent — a rewrite that fails frees the gate's hold", async () => {
-    const { log } = rememberingLog();
+//  The row is written and the gate hands out a hold before the body
+//  is rewritten. If the rewrite fails, nothing after it runs. So the
+//  hold has to be freed there, or it is counted against every job
+//  until its TTL, and the row has to be closed there, or it reads as
+//  a request that was in flight when saxbyd stopped. The time note's
+//  hashing is made to fail here, after the prompt hash that comes
+//  before the gate has worked.
+Deno.test("unsent — a failed rewrite frees the hold and the row", async () => {
+    const { log, entries, completed, sentTo } = rememberingLog();
     const { broker, calls } = fakeBroker({ hasJobs: true });
     const upstream = stubUpstream();
     const complain = console.error;
@@ -1703,6 +1712,12 @@ Deno.test("unsent — a rewrite that fails frees the gate's hold", async () => {
         assertEquals(calls.gate.length, 1);
         assertEquals(calls.released, 1);
         assertEquals(upstream.requests, []);
+
+        assertEquals(added(entries[0]), NOTHING_ADDED);
+        assertEquals(sentTo, []);
+        assertEquals(completed, [
+            { logId: "log-1", outcome: "router_error" },
+        ]);
     } finally {
         console.error = complain;
         upstream.restore();
