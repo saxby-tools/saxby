@@ -631,7 +631,9 @@ Every wait, admission, refusal, release and reap is a row in the
 `memory_events` table of the instance's decision log. Each row holds
 the budget it was judged by, term by term, plus the wired memory the
 system observed at that moment. Only a command's name is stored,
-never its arguments.
+never its arguments. Each row also names the release that wrote it,
+in `saxby_version`, as `decision_log` rows do
+([Routing](routing.md#which-release-wrote-a-row)).
 
 Logging is best-effort, like the rest of the decision log. A failed
 write changes no decision.
@@ -659,6 +661,17 @@ sqlite3 -header -column ~/.config/saxby/decision-log.db \
     "SELECT d.received_at, d.requested_model, m.reason
      FROM decision_log d JOIN memory_events m USING (request_id)
      WHERE d.outcome = 'memory_refused' AND m.event = 'refuse';"
+```
+
+A request id is `req_` and 16 hex characters, and it names one
+request. Through v0.9.10 it had 4 characters, and ids repeated within
+a log, so the join above can pair an old refusal with another
+request's reason. Rows that old have no `saxby_version`. For them,
+keep only an event from the time the request was open by adding one
+line to the `WHERE`:
+
+```sql
+AND m.at BETWEEN d.received_at AND d.completed_at
 ```
 
 ## Platforms
