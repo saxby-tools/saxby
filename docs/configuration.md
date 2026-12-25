@@ -222,7 +222,7 @@ larger of what the backend reports and this number.
 `saxby reserve`.** For such a model stock Ollama reports the runner's
 last reading of what it holds, which is the weights after a load and
 grows with every conversation. Some builds report the larger of that
-and a prediction instead, and nothing in the API says which. Saxby
+and a prediction instead, and `/api/ps` does not say which. Saxby
 takes neither for a size, so with no `size_gib` the model's size is
 unknown, and jobs are refused while it is pinned or loaded. Set it to
 the most the model holds at the context length it is loaded with.
