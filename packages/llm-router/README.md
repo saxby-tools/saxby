@@ -25,6 +25,11 @@ instead. Release binaries, a Homebrew tap, an AUR package and a
 Docker image are listed in
 [Getting started](https://github.com/saxby-tools/saxby/blob/main/docs/getting-started.md).
 
+Installed this way, `saxbyd` runs in a terminal. It cannot run as a
+service: `deno install` writes a script that runs `deno`, not a
+compiled program, and `saxby service install` refuses it. For a
+service, install a binary from a release, Homebrew or the AUR.
+
 ## Example
 
 Run the daemon, then ask it how it would route a request. The explain

@@ -15,6 +15,11 @@
 //  EVEN WHEN IT LOSES. A rejected 0.58 is the single most useful
 //  number for tuning the threshold later; throwing it away would
 //  leave the threshold a permanent guess.
+//
+//  A client route (`client_routes` in the config) sits between tiers
+//  1 and 2. It names one model for one client, so tiers 2 and 3 never
+//  run for that request and selectModel's last resort is never asked:
+//  the model takes the request, or the request is refused.
 
 import { bestMatch, normalize } from "../semantic/vector.js";
 import { embedOne } from "../semantic/embed.js";
@@ -28,6 +33,13 @@ const REQUIREMENT_NOUNS = {
     TAG_VISION: "images",
     TAG_AUDIO: "audio",
 };
+
+//  A client route's tier, and the start of its route, as the decision
+//  log stores them: tier `client`, route `client:<signature>`. Values
+//  of their own, so these rows are a GROUP BY apart from tiers 1 to 3
+//  and from `bypass` and `raw`.
+const TIER_CLIENT = "client";
+const ROUTE_CLIENT_PREFIX = "client:";
 
 /**
  * Every model named as a persona's default. Used to break scoring
@@ -209,11 +221,53 @@ function describeTier2Miss(tags) {
 }
 
 /**
- * Phase 1 — tiers 1 and 2 only. Synchronous by design.
+ * The catalog model the config routes this client to, or null.
  *
+ * Read as an own key only. The signature comes from a header, and
+ * `constructor` is a key every plain object answers to.
+ */
+function findClientRoute(client, config) {
+    if (!client) {
+        return null;
+    }
+
+    const routes = config.client_routes || {};
+
+    if (!Object.hasOwn(routes, client.signature)) {
+        return null;
+    }
+
+    return routes[client.signature];
+}
+
+/**
+ * Why no client route applied. The signature is named, so a route
+ * keyed on the wrong one shows in explain instead of passing for
+ * routing as usual.
+ */
+function describeClientRouteMiss(client) {
+    if (!client) {
+        return { tier: TIER_CLIENT, reason: "no client was identified" };
+    }
+
+    return {
+        tier: TIER_CLIENT,
+        reason: `no client route for '${client.signature}'`,
+    };
+}
+
+/**
+ * Phase 1 — tiers 1 and 2, with the client route between them.
+ * Synchronous by design.
+ *
+ * @param {Object} extracted - What extractIntent read from the body.
+ * @param {Object} config
+ * @param {{signature: string} | null} client - The caller, as
+ *     identifyClient names it. Null when the caller is not known, and
+ *     then no client route applies.
  * @returns {{tier, route, candidates, scores, abstentions}}
  */
-export function resolveIntent(extracted, config) {
+export function resolveIntent(extracted, config, client = null) {
     const abstentions = [];
 
     //  ---- TIER 1: explicit override ---------------------------------
@@ -230,6 +284,25 @@ export function resolveIntent(extracted, config) {
     }
 
     abstentions.push({ tier: 1, reason: "no /command or explicit model" });
+
+    //  ---- CLIENT ROUTE: the config names this client's model --------
+    //  After Tier 1, so what the request itself says still wins.
+    //  Before Tier 2, so the text is never read for intent: from a
+    //  client such as a grammar checker, the text says nothing about
+    //  the job.
+    const routedModel = findClientRoute(client, config);
+
+    if (routedModel !== null) {
+        return {
+            tier: TIER_CLIENT,
+            route: `${ROUTE_CLIENT_PREFIX}${client.signature}`,
+            candidates: [routedModel],
+            scores: [],
+            abstentions,
+        };
+    }
+
+    abstentions.push(describeClientRouteMiss(client));
 
     //  ---- TIER 2: structural tags -----------------------------------
     if (extracted.tags.length === 0) {
@@ -490,9 +563,120 @@ function refuse(intent, extracted, route, refusal, skipped = []) {
 }
 
 /**
+ * What stops a client route's model from taking a request: the two
+ * checks every routed request gets, the payload's size and the
+ * required capabilities. `reasons` are the short lines the decision
+ * records, `sentences` the same facts for the client to read, and
+ * both are empty when the model can take it.
+ *
+ * validateConfig refuses a route to a model outside the catalog. The
+ * first guard is for a config built some other way, so it is refused
+ * here instead of crashing the request.
+ */
+function describeClientRouteProblems(modelId, model, tokens, required) {
+    if (!model) {
+        return {
+            reasons: ["not in catalog"],
+            sentences: [`'${modelId}' is not in the catalog.`],
+            tooSmall: false,
+        };
+    }
+
+    const reasons = [];
+    const sentences = [];
+
+    const tooSmall = model.max_context < tokens;
+
+    if (tooSmall) {
+        reasons.push(`context ${model.max_context} < needed ${tokens}`);
+
+        sentences.push(
+            `This request is about ${tokens} tokens, and that model's ` +
+                `context window is ${model.max_context}.`,
+        );
+    }
+
+    const capabilities = model.capabilities || [];
+    const missing = required.filter((tag) => !capabilities.includes(tag));
+
+    if (missing.length > 0) {
+        const nouns = missing.map((tag) => REQUIREMENT_NOUNS[tag]);
+
+        reasons.push(`does not claim ${missing.join(",")}`);
+
+        sentences.push(
+            `That model does not claim ${missing.join(" or ")}, so it ` +
+                `cannot handle ${nouns.join(" or ")}.`,
+        );
+    }
+
+    return { reasons, sentences, tooSmall };
+}
+
+/**
+ * Decides a request a client route claimed.
+ *
+ * The route names one model, so there is no next candidate and no
+ * last resort: the model takes the request, or the request is refused
+ * with the config line named. selectModel is not used, because on a
+ * miss it moves the request to another model, and a quiet move is the
+ * misroute a client route exists to stop.
+ */
+function resolveClientRoute(intent, extracted, config, client) {
+    const modelId = intent.candidates[0];
+
+    const problems = describeClientRouteProblems(
+        modelId,
+        config.catalog[modelId],
+        extracted.metrics.estimatedTokens,
+        requiredTags(extracted.tags),
+    );
+
+    if (problems.reasons.length === 0) {
+        return {
+            tier: intent.tier,
+            route: intent.route,
+            model: modelId,
+            candidates: intent.candidates,
+            scores: intent.scores,
+            abstentions: intent.abstentions,
+            skipped: [],
+            exhausted: false,
+            prompt: extracted.cleanPrompt,
+            semantic: null,
+            refusal: null,
+        };
+    }
+
+    //  The config line to change, named twice: whoever reads this 400
+    //  did not choose the model, the route did.
+    const line = `client_routes.${client.signature}`;
+
+    const refusal = `The client route ${line} sends this client to ` +
+        `'${modelId}' and nowhere else. ${problems.sentences.join(" ")} ` +
+        `Point ${line} at a model that can take the request, or ` +
+        `remove it.`;
+
+    const refused = refuse(intent, extracted, intent.route, refusal, [
+        { modelId, reason: problems.reasons.join("; ") },
+    ]);
+
+    //  `exhausted` says the context check ran out of candidates, and
+    //  the chat route warns "too small" on it. A model refused only
+    //  for a capability it lacks was not too small.
+    refused.exhausted = problems.tooSmall;
+
+    return refused;
+}
+
+/**
  * The full pipeline: tiers 1 and 2 synchronously, then Tier 3 only
  * when both abstained, then the context-fit check that picks the
  * model.
+ *
+ * A client route, when the config has one for this client, answers
+ * after Tier 1 and ends the pipeline there: no Tier 2, no Tier 3, no
+ * embedding, and a refusal instead of a fallback.
  *
  * A required capability no catalog model claims is refused before
  * Tier 3 runs. Tier 3 and the global default are skipped on purpose:
@@ -502,14 +686,28 @@ function refuse(intent, extracted, route, refusal, skipped = []) {
  * @param {Object} config
  * @param {Object | null} semantic - {profile, candidates, upstreamUrl},
  *     or null when Tier 3 is unconfigured or failed to warm.
+ * @param {{signature: string} | null} client - The caller, as
+ *     identifyClient names it. Null when the caller is not known, and
+ *     then no client route applies.
  * @returns {Promise<{tier, route, model, candidates, scores,
  *     abstentions, skipped, exhausted, prompt, semantic, refusal}>}
  *     `model` is null and `refusal` says why when nothing can serve
  *     the request.
  */
-export async function resolvePipeline(extracted, config, semantic = null) {
-    let intent = resolveIntent(extracted, config);
+export async function resolvePipeline(
+    extracted,
+    config,
+    semantic = null,
+    client = null,
+) {
+    let intent = resolveIntent(extracted, config, client);
     let semanticResult = null;
+
+    //  A client route is the whole answer. Nothing below runs for it:
+    //  not Tier 3, and not the fallbacks to another model.
+    if (intent.tier === TIER_CLIENT) {
+        return resolveClientRoute(intent, extracted, config, client);
+    }
 
     //  Only when the cheap tiers found nothing: an explicit Tier 1
     //  choice is the user's and stands.

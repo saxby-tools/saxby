@@ -1,5 +1,6 @@
 import { assertEquals, assertMatch } from "@std/assert";
 import { openDecisionLog } from "../log/db.js";
+import { moveAudioFirst } from "../pipeline/audio-first.js";
 import { EXPLAINER } from "./note.js";
 import { applyMessagePrefix, readConversation } from "./apply.js";
 
@@ -253,6 +254,64 @@ Deno.test({
             { type: "text", text: NOTE_FIRST },
             image,
         ]);
+
+        log.close();
+    },
+});
+
+//  The time note finds an earlier message by a hash of its text. The
+//  chat route sends a message's clip upstream ahead of that text
+//  (pipeline/audio-first.js), so one message exists in two orders:
+//  the client's own, text first, and the one that went upstream.
+//  Whichever a later request carries, it has to be the same message,
+//  or an audio conversation would be stamped as new on every turn.
+//  The second turn here brings the first message back audio first,
+//  so this fails if the hash ever depends on where the clip sits.
+Deno.test({
+    name: "prefix — a message keeps its first time wherever its clip sits",
+    sanitizeResources: false,
+    fn: async () => {
+        const log = await openLog();
+        const clip = { type: "input_audio", input_audio: { data: "a" } };
+        const words = { type: "text", text: "transcribe this" };
+
+        //  Turn one, text first, as a stock client writes it.
+        await stamp({ messages: [user([words, clip])] }, {
+            log,
+            receivedAt: FIRST_AT,
+        });
+
+        log.flush();
+
+        //  Turn two carries the same message with its clip in front.
+        const moved = { messages: [user([words, clip])] };
+
+        assertEquals(moveAudioFirst(moved), 1);
+        assertEquals(moved.messages[0].content, [clip, words]);
+
+        const second = {
+            messages: [moved.messages[0], assistant("a fox"), user("thanks")],
+        };
+
+        const { result, messages } = await stamp(second, {
+            log,
+            receivedAt: NEXT_DAY_AT,
+        });
+
+        //  Found under the same hash: the first time, and a gap from it.
+        assertEquals(messages[1].content, [
+            clip,
+            { type: "text", text: `${NOTE_FIRST} transcribe this` },
+        ]);
+        assertEquals(result, { gapHours: 27 });
+
+        //  One conversation, two messages: the other order made no
+        //  second key and no third row.
+        log.flush();
+
+        const key = await log.hashPrompt("transcribe this");
+
+        assertEquals(log.findFirstSeen(key).size, 2);
 
         log.close();
     },

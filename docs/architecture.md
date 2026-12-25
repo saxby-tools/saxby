@@ -108,7 +108,9 @@ once the guard has let it through:
    ([`pipeline/resolve.js`](../packages/llm-router/src/pipeline/resolve.js)).
    Tiers 1 and 2 are synchronous and cost microseconds. Tier 3 makes one
    embedding call, so it runs only when both abstain. Every tier that
-   declines records why.
+   declines records why. A `client_routes` entry for the client from
+   step 1 answers between tiers 1 and 2 and ends routing there, with
+   one model and no fallback.
 4. **Select.** The first candidate whose context window fits wins.
    Requests nothing can serve are refused with a 400 here, without
    touching the backend.
@@ -131,12 +133,19 @@ once the guard has let it through:
 `saxby/<model>` and other model names skip steps 2 to 4 but are still
 recorded, as `bypass` and `raw`.
 
+In all three modes, the last change made to the body before step 5 is
+to move each message's audio parts ahead of its other parts
+([`pipeline/audio-first.js`](../packages/llm-router/src/pipeline/audio-first.js)).
+It runs after the `/command` strip, the catalog's `system_prefix` and
+the time note, so nothing can put text back in front of a clip.
+[Routing](routing.md#audio-goes-first) has the reason.
+
 ## The other routes
 
 | Route                    | What it does                                       |
 | ------------------------ | -------------------------------------------------- |
 | `GET /v1/models`         | Lists `saxby` and `saxby/<model>`                  |
-| `POST /saxby/v1/explain` | Runs steps 2 to 4 only; returns the decision       |
+| `POST /saxby/v1/explain` | Runs steps 1 to 4 only; returns the decision       |
 | `GET /saxby/v1/status`   | Instance, port, pid and version                    |
 | `/saxby/v1/reservations` | The memory broker's API, for `saxby reserve`       |
 | anything else            | Proxied to the backend unchanged, minus management |
@@ -176,8 +185,11 @@ numbered. The file runs in WAL mode so a reader can open it while
 Saxby writes.
 
 **Views** for the questions asked most: `v_routing_funnel`,
-`v_client_mix`, `v_unclaimed_tags`, `v_incomplete`,
-`v_exemplar_cache` and `v_memory_events`.
+`v_client_mix`, `v_token_estimate`, `v_unclaimed_tags`,
+`v_incomplete`, `v_exemplar_cache` and `v_memory_events`.
+`v_token_estimate` sets Saxby's token estimate beside the backend's
+own count; [Routing](routing.md#in-the-decision-log) says how to read
+it, and which part of a request each `decision_log` column describes.
 
 **Stores no user text by default.** Prompt text is opt-in
 (`log_prompts`), and detector evidence is counts, booleans and names

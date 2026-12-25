@@ -660,3 +660,251 @@ Deno.test("exhaustion — nothing fits, so the pipeline refuses", async () => {
     assertEquals(decision.candidates, ["small-blind"]);
     assert(decision.refusal.includes("largest context window"));
 });
+
+//  ---------------------------------------------------------------------
+//  Client routes — the config names one model for one client
+//  ---------------------------------------------------------------------
+//  A client such as a grammar checker sends text that is not about
+//  the job: prose that talks about code is still a grammar check. The
+//  route sits after Tier 1 and before Tier 2, and it never falls back:
+//  a request its model cannot take is refused.
+
+const CHECKER = { signature: "grammar-check" };
+
+function routedConfig(modelId) {
+    return makeConfig({ client_routes: { "grammar-check": modelId } });
+}
+
+//  An embedder that counts its calls, pointed at the coder exemplar so
+//  Tier 3 would match if it ran.
+function countingSemantic() {
+    const semantic = makeSemantic(CODER_VECTOR);
+
+    semantic.calls = 0;
+
+    semantic.embed = () => {
+        semantic.calls++;
+        return Promise.resolve(CODER_VECTOR);
+    };
+
+    return semantic;
+}
+
+Deno.test("client route — the named client goes to its model", () => {
+    const config = routedConfig("fallback-model");
+
+    //  Code-shaped text, a background request, and plain prose. Tier 2
+    //  would send the first two elsewhere.
+    const tagSets = [["TAG_CODER", "TAG_MULTI_FILE"], ["TAG_BACKGROUND"], []];
+
+    for (const tags of tagSets) {
+        const intent = resolveIntent(makeExtracted(tags), config, CHECKER);
+
+        assertEquals(intent.tier, "client", tags.join(","));
+        assertEquals(intent.route, "client:grammar-check");
+        assertEquals(intent.candidates, ["fallback-model"]);
+    }
+});
+
+Deno.test("client route — a /command still wins", () => {
+    const config = routedConfig("fallback-model");
+    const extracted = makeExtracted([], { override: "coder" });
+
+    const intent = resolveIntent(extracted, config, CHECKER);
+
+    assertEquals(intent.tier, 1);
+    assertEquals(intent.route, "override:coder");
+    assertEquals(intent.candidates, ["generalist-coder"]);
+});
+
+Deno.test("client route — any other client is routed as before", () => {
+    const config = routedConfig("fallback-model");
+    const extracted = makeExtracted(["TAG_CODER", "TAG_MULTI_FILE"]);
+
+    const other = resolveIntent(extracted, config, { signature: "curl" });
+    const nobody = resolveIntent(extracted, config);
+
+    assertEquals(other.tier, 2);
+    assertEquals(other.candidates[0], "specialist");
+    assertEquals(nobody.tier, 2);
+
+    //  The miss names the signature it looked up, so a route keyed on
+    //  the wrong one can be seen.
+    const missed = other.abstentions.find((a) => a.tier === "client");
+    const unnamed = nobody.abstentions.find((a) => a.tier === "client");
+
+    assertEquals(missed.reason, "no client route for 'curl'");
+    assertEquals(unnamed.reason, "no client was identified");
+});
+
+//  A signature comes from a header. `constructor` is a key every
+//  plain object answers to, and it must not read as a route.
+Deno.test("client route — only a key the config holds is a route", () => {
+    const config = routedConfig("fallback-model");
+    const client = { signature: "constructor" };
+
+    const intent = resolveIntent(makeExtracted([]), config, client);
+
+    assertEquals(intent.tier, "fallback");
+});
+
+Deno.test("client route — tiers 2 and 3 do not run", async () => {
+    const config = routedConfig("fallback-model");
+    const semantic = countingSemantic();
+
+    //  No tags: without the route this prompt reaches Tier 3.
+    const decision = await resolvePipeline(
+        makeExtracted([]),
+        config,
+        semantic,
+        CHECKER,
+    );
+
+    assertEquals(decision.tier, "client");
+    assertEquals(decision.route, "client:grammar-check");
+    assertEquals(decision.model, "fallback-model");
+    assertEquals(decision.candidates, ["fallback-model"]);
+    assertEquals(decision.semantic, null);
+    assertEquals(decision.refusal, null);
+    assertEquals(decision.exhausted, false);
+    assertEquals(semantic.calls, 0);
+
+    //  Tier 1 declined. Tiers 2 and 3 were never asked.
+    assertEquals(decision.abstentions.map((a) => a.tier), [1]);
+});
+
+Deno.test("client route — the pipeline keeps a /command first", async () => {
+    const config = routedConfig("fallback-model");
+
+    const decision = await resolvePipeline(
+        makeExtracted([], { override: "coder" }),
+        config,
+        null,
+        CHECKER,
+    );
+
+    assertEquals(decision.tier, 1);
+    assertEquals(decision.model, "generalist-coder");
+});
+
+Deno.test("client route — a model that can take it is used", async () => {
+    const config = routedConfig("seeing-model");
+
+    const decision = await resolvePipeline(
+        makeExtracted(["TAG_VISION"]),
+        config,
+        null,
+        CHECKER,
+    );
+
+    assertEquals(decision.tier, "client");
+    assertEquals(decision.model, "seeing-model");
+    assertEquals(decision.refusal, null);
+});
+
+//  `tiny-model` holds 100 tokens. Every other tier would move a
+//  5,000-token request to a bigger model; the route refuses it.
+Deno.test("client route — too small a model refuses, never moves", async () => {
+    const config = routedConfig("tiny-model");
+    const semantic = countingSemantic();
+
+    const decision = await resolvePipeline(
+        makeExtracted([], { tokens: 5000 }),
+        config,
+        semantic,
+        CHECKER,
+    );
+
+    assertEquals(decision.tier, "refused");
+    assertEquals(decision.route, "client:grammar-check");
+    assertEquals(decision.model, null);
+    assertEquals(decision.candidates, ["tiny-model"]);
+    assertEquals(decision.exhausted, true);
+    assertEquals(semantic.calls, 0);
+
+    assertEquals(decision.skipped, [
+        { modelId: "tiny-model", reason: "context 100 < needed 5000" },
+    ]);
+
+    //  The message names the line to change, the model and the sizes.
+    assert(decision.refusal.includes("client_routes.grammar-check"));
+    assert(decision.refusal.includes("'tiny-model'"));
+    assert(decision.refusal.includes("about 5000 tokens"));
+    assert(decision.refusal.includes("context window is 100"));
+});
+
+//  `fallback-model` claims neither requirement. `seeing-model` could
+//  take the image, and the route must not hand it over.
+Deno.test("client route — a missing requirement refuses", async () => {
+    const config = routedConfig("fallback-model");
+
+    const cases = [
+        ["TAG_VISION", "images"],
+        ["TAG_AUDIO", "audio"],
+    ];
+
+    for (const [tag, noun] of cases) {
+        const decision = await resolvePipeline(
+            makeExtracted([tag]),
+            config,
+            null,
+            CHECKER,
+        );
+
+        assertEquals(decision.tier, "refused", tag);
+        assertEquals(decision.route, "client:grammar-check", tag);
+        assertEquals(decision.model, null, tag);
+        assertEquals(decision.candidates, ["fallback-model"], tag);
+
+        assertEquals(decision.skipped, [
+            { modelId: "fallback-model", reason: `does not claim ${tag}` },
+        ]);
+
+        //  Not too small, so the chat route's "too small" warning,
+        //  which reads this flag, stays quiet.
+        assertEquals(decision.exhausted, false, tag);
+
+        assert(decision.refusal.includes("client_routes.grammar-check"), tag);
+        assert(decision.refusal.includes(`does not claim ${tag}`), tag);
+        assert(decision.refusal.includes(`cannot handle ${noun}`), tag);
+    }
+});
+
+Deno.test("client route — every problem is named at once", async () => {
+    const config = routedConfig("tiny-model");
+
+    const decision = await resolvePipeline(
+        makeExtracted(["TAG_VISION"], { tokens: 5000 }),
+        config,
+        null,
+        CHECKER,
+    );
+
+    assertEquals(decision.tier, "refused");
+    assertEquals(decision.exhausted, true);
+
+    assertEquals(
+        decision.skipped[0].reason,
+        "context 100 < needed 5000; does not claim TAG_VISION",
+    );
+
+    assert(decision.refusal.includes("context window is 100"));
+    assert(decision.refusal.includes("cannot handle images"));
+});
+
+//  validateConfig refuses this config. One built without it must be
+//  refused here too, not crash the request.
+Deno.test("client route — a model outside the catalog refuses", async () => {
+    const config = routedConfig("ghost-model");
+
+    const decision = await resolvePipeline(
+        makeExtracted([]),
+        config,
+        null,
+        CHECKER,
+    );
+
+    assertEquals(decision.tier, "refused");
+    assertEquals(decision.model, null);
+    assert(decision.refusal.includes("'ghost-model' is not in the catalog"));
+});

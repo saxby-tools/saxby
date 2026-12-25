@@ -195,6 +195,21 @@ No model in this Saxby catalog fits a request of about 1500000 tokens. The large
 The whole conversation is bigger than any model's `max_context`.
 Start a new conversation, or have the client trim history.
 
+### 400, a client route's model cannot take it
+
+```
+The client route client_routes.leantype sends this client to 'phi4-mini:latest' and nowhere else. This request is about 7500 tokens, and that model's context window is 4096. Point client_routes.leantype at a model that can take the request, or remove it.
+```
+
+The client has a `client_routes` entry, so one model is its only
+candidate. That model is too small for the request, or it does not
+claim `TAG_VISION` or `TAG_AUDIO` for an image or audio the request
+carries. Saxby refuses instead of moving the request to another
+model. Point the entry at a model that can take what this client
+sends, or remove it and the request is routed by its content. The
+code is `unmet_requirement`, as for the two above. See
+[Client routes](configuration.md#client-routes).
+
 ### 502, upstream unreachable
 
 ```
@@ -411,6 +426,14 @@ this. See "Background requests" in [Routing](routing.md).
 **A model is skipped.** `skipped` in the `explain` output says why,
 usually that the conversation does not fit its `max_context`.
 
+**One client always gets the same model, or a client route is
+ignored.** `explain` answers for whoever calls it, so ask as that
+client by adding `-H "X-Title: <signature>"` to the command above.
+Tier `client` means a `client_routes` entry chose the model. If the
+entry did not apply, `client` in the answer says who Saxby took the
+caller for, and `abstentions` names the signature it looked up. The
+entry's key must be that signature exactly.
+
 ## The service
 
 ### install refuses
@@ -421,6 +444,35 @@ usually that the conversation does not fit its `max_context`.
 
 The service runs a compiled binary. Build and install one first, as
 [Releasing](releasing.md) describes.
+
+```
+❌ /Users/you/bin/saxbyd is not an executable file.
+```
+
+The path given to `--bin` is missing, is a folder, or is a file that
+is not marked executable. The message shows the full path install
+looked at, which helps when you passed a relative one. Point `--bin`
+at the `saxbyd` binary itself.
+
+```
+❌ /Users/you/.deno/bin/saxbyd is a 'deno install' wrapper script, not a compiled saxbyd.
+   A service starts with a short PATH, so the wrapper may not find 'deno'.
+   Install Saxby with Homebrew, from the AUR or from a release (docs/getting-started.md), or pass --bin <path> to a compiled saxbyd.
+   Running 'saxbyd' in a terminal still works.
+```
+
+The `saxbyd` that install found came from `deno install`. That file
+is a script that runs `deno`, and a service needs a compiled binary.
+Install Saxby with Homebrew, from the AUR or from a release, as
+[Getting started](getting-started.md) describes. If you already have
+a binary and the wrapper only comes first on `PATH`, name the binary:
+
+```bash
+saxby service install --bin ~/.local/bin/saxbyd
+```
+
+Passing the wrapper itself to `--bin` gets the same refusal.
+[Services](services.md) has the reasons.
 
 ```
 ❌ :11435 is already served by the default instance (pid 80797) outside this service. Stop it first.

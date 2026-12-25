@@ -33,6 +33,7 @@ const FRESH_PAYLOAD = {
     log_proxy_users: false,
     forward_user_headers: false,
     client_defaults: {},
+    client_routes: {},
     trusted_proxies: [],
 };
 
@@ -85,6 +86,20 @@ Deno.test("fresh config — the file says both keys exist", () => {
             `${key}'s comment does not say it is off`,
         );
     }
+});
+
+Deno.test("fresh config — client routes are written empty, and why", () => {
+    const config = loadRendered(FRESH_PAYLOAD);
+    const comments = commentAbove(
+        renderJsoncConfig(FRESH_PAYLOAD),
+        "client_routes",
+    );
+
+    assertEquals(config.client_routes, {});
+    assert(
+        comments.some((line) => line.includes("Empty")),
+        "client_routes's comment does not say it is off",
+    );
 });
 
 Deno.test("fresh config — proxied callers are written off, and why", () => {

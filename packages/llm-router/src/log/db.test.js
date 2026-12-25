@@ -3,6 +3,7 @@ import { join } from "@std/path";
 import { DatabaseSync } from "node:sqlite";
 import { openDecisionLog } from "./db.js";
 import { MIGRATIONS } from "./schema.js";
+import { resolvePipeline } from "../pipeline/resolve.js";
 
 //  An in-memory database needs no file permission and leaves nothing
 //  behind. The writer adds signal listeners for a clean shutdown, so
@@ -202,6 +203,226 @@ Deno.test({
 });
 
 //  =====================================================================
+//  The estimate view
+//  =====================================================================
+//  v_token_estimate sets Saxby's est_tokens beside the backend's
+//  prompt_tokens (#46). The clients and sizes here are made up.
+
+const SELECT_ESTIMATE = "SELECT * FROM v_token_estimate";
+
+//  Records one request and closes it with the backend's count. With
+//  no `actual`, the row closes the way one does when the backend sent
+//  no usage. With no `signature`, the client's name is its signature,
+//  as it is for a client `client_names` does not rename.
+async function recordSized(log, sized) {
+    const entry = await entryFor(log, "hello");
+
+    entry.receivedAt = sized.receivedAt ?? "2026-11-20T00:00:00.000Z";
+    entry.client = {
+        id: sized.client,
+        signature: sized.signature ?? sized.client,
+        userAgent: null,
+    };
+    entry.decision.tier = sized.tier ?? 2;
+    entry.intent.metrics.estimatedTokens = sized.est;
+
+    const logId = log.record(entry);
+
+    log.complete(logId, {
+        outcome: "completed",
+        promptTokens: sized.actual,
+    });
+}
+
+Deno.test({
+    name: "log — the estimate view divides the estimate by the count",
+    sanitizeResources: false,
+    fn: async () => {
+        const log = await openLog();
+
+        await recordSized(log, { client: "agent", est: 8000, actual: 20000 });
+        await recordSized(log, { client: "agent", est: 12000, actual: 12000 });
+        await recordSized(log, { client: "agent", est: 30000, actual: 60000 });
+        await recordSized(log, { client: "chat", est: 330, actual: 300 });
+        log.flush();
+
+        assertEquals(log.db.prepare(SELECT_ESTIMATE).all(), [
+            {
+                month: "2026-11",
+                client_id: "agent",
+                client_signature: "agent",
+                prompt_size: "10k-50k",
+                requests: 2,
+                avg_ratio: 0.7,
+                min_ratio: 0.4,
+                max_ratio: 1,
+                under: 1,
+                worst_gap: 12000,
+            },
+            {
+                month: "2026-11",
+                client_id: "agent",
+                client_signature: "agent",
+                prompt_size: "50k+",
+                requests: 1,
+                avg_ratio: 0.5,
+                min_ratio: 0.5,
+                max_ratio: 0.5,
+                under: 1,
+                worst_gap: 30000,
+            },
+            //  An estimate that ran over: nothing under, and a gap
+            //  below zero.
+            {
+                month: "2026-11",
+                client_id: "chat",
+                client_signature: "chat",
+                prompt_size: "<1k",
+                requests: 1,
+                avg_ratio: 1.1,
+                min_ratio: 1.1,
+                max_ratio: 1.1,
+                under: 0,
+                worst_gap: -30,
+            },
+        ]);
+
+        log.close();
+    },
+});
+
+Deno.test({
+    name: "log — the estimate view skips rows with nothing to compare",
+    sanitizeResources: false,
+    fn: async () => {
+        const log = await openLog();
+
+        //  bypass and raw rows are never estimated: est_tokens is 0
+        //  there, whatever the backend counted.
+        await recordSized(log, {
+            client: "agent",
+            tier: "bypass",
+            est: 0,
+            actual: 20000,
+        });
+        await recordSized(log, {
+            client: "agent",
+            tier: "raw",
+            est: 0,
+            actual: 20000,
+        });
+
+        //  A routed row the backend sent no count for.
+        await recordSized(log, { client: "agent", est: 5000 });
+
+        //  A count of zero is no count either, and nothing divides
+        //  by it.
+        await recordSized(log, { client: "agent", est: 5000, actual: 0 });
+
+        await recordSized(log, { client: "agent", est: 5000, actual: 5000 });
+        log.flush();
+
+        const rows = log.db.prepare(SELECT_ESTIMATE).all();
+
+        assertEquals(rows.length, 1);
+        assertEquals(rows[0].requests, 1);
+        assertEquals(rows[0].avg_ratio, 1);
+
+        log.close();
+    },
+});
+
+Deno.test({
+    name: "log — the estimate view keeps one name's two signatures apart",
+    sanitizeResources: false,
+    fn: async () => {
+        const log = await openLog();
+
+        //  `client_names` can give two signatures one name. They are
+        //  still two programs, and what one sends says nothing about
+        //  the other, so their ratios must not be averaged.
+        await recordSized(log, {
+            client: "agent",
+            signature: "sdk-python",
+            est: 5000,
+            actual: 10000,
+        });
+        await recordSized(log, {
+            client: "agent",
+            signature: "sdk-js",
+            est: 10000,
+            actual: 10000,
+        });
+        log.flush();
+
+        const rows = log.db.prepare(
+            "SELECT client_id, client_signature, requests, avg_ratio " +
+                "FROM v_token_estimate",
+        ).all();
+
+        assertEquals(rows, [
+            {
+                client_id: "agent",
+                client_signature: "sdk-js",
+                requests: 1,
+                avg_ratio: 1,
+            },
+            {
+                client_id: "agent",
+                client_signature: "sdk-python",
+                requests: 1,
+                avg_ratio: 0.5,
+            },
+        ]);
+
+        log.close();
+    },
+});
+
+Deno.test({
+    name: "log — the estimate view lists newest month, then small to large",
+    sanitizeResources: false,
+    fn: async () => {
+        const log = await openLog();
+        const november = "2026-11-30T23:59:59.999Z";
+        const december = "2026-12-01T00:00:00.000Z";
+
+        //  One on each side of every size boundary, written largest
+        //  first so the order below is the view's and not arrival's.
+        for (const actual of [50000, 49999, 10000, 9999, 1000, 999]) {
+            await recordSized(log, {
+                client: "agent",
+                est: actual,
+                actual,
+                receivedAt: november,
+            });
+        }
+
+        await recordSized(log, {
+            client: "agent",
+            est: 100,
+            actual: 100,
+            receivedAt: december,
+        });
+        log.flush();
+
+        const rows = log.db.prepare(
+            "SELECT month, prompt_size, requests FROM v_token_estimate",
+        ).all();
+
+        assertEquals(rows, [
+            { month: "2026-12", prompt_size: "<1k", requests: 1 },
+            { month: "2026-11", prompt_size: "<1k", requests: 1 },
+            { month: "2026-11", prompt_size: "1k-10k", requests: 2 },
+            { month: "2026-11", prompt_size: "10k-50k", requests: 2 },
+            { month: "2026-11", prompt_size: "50k+", requests: 1 },
+        ]);
+
+        log.close();
+    },
+});
+
+//  =====================================================================
 //  Privacy
 //  =====================================================================
 
@@ -356,7 +577,7 @@ Deno.test({
         const log = await openDecisionLog(path, { log_prompts: false });
 
         assertEquals(log.migration.from, 4);
-        assertEquals(log.migration.to, 8);
+        assertEquals(log.migration.to, 9);
 
         const old = log.db.prepare(
             "SELECT prompt_hash, prompt_hash_scheme FROM decision_log",
@@ -402,6 +623,205 @@ Deno.test({
         assertEquals(rows[1], null);
 
         log.close();
+    },
+});
+
+//  =====================================================================
+//  Client routes
+//  =====================================================================
+//  A client route's rows carry a tier and a route of their own, so the
+//  funnel counts them apart from bypass rows and from the tiers, and
+//  one WHERE finds everything a route decided, refusals included.
+//
+//  The decisions come from resolvePipeline, not from literals here.
+//  The values under test are the ones the resolver writes, so this
+//  fails if it ever writes another tier or route. Only the bypass row
+//  is made by hand, in the shape the chat route gives it.
+
+const ROUTED_CLIENT = {
+    id: "grammar-check",
+    signature: "grammar-check",
+    userAgent: "GrammarCheck/2.1",
+};
+
+const OTHER_CLIENT = { id: "curl", signature: "curl", userAgent: "curl/8.0" };
+
+//  `model-a` holds 8,192 tokens. `code-model` claims TAG_CODER, so
+//  content routing sends code-shaped text there.
+const ROUTE_CONFIG = {
+    global_default_model: "model-a",
+    catalog: {
+        "model-a": { name: "model-a", max_context: 8192 },
+        "code-model": {
+            name: "code-model",
+            max_context: 8192,
+            capabilities: ["TAG_CODER"],
+        },
+    },
+    personas: {},
+    client_routes: { "grammar-check": "model-a" },
+};
+
+//  What extractIntent hands the resolver for code-shaped text of a
+//  given size. The log reads its row's evidence from the same object.
+function extractedOf(estimatedTokens) {
+    return {
+        override: null,
+        tags: ["TAG_CODER"],
+        cleanPrompt: "hello",
+        promptIndex: 0,
+        features: {},
+        histogram: {},
+        shape: {},
+        metrics: { estimatedTokens, chars: 5, lines: 1, codeRatio: 0 },
+    };
+}
+
+//  Resolves one request as `client` and records the decision as made.
+async function recordResolved(log, client, estimatedTokens) {
+    const extracted = extractedOf(estimatedTokens);
+
+    const decision = await resolvePipeline(
+        extracted,
+        ROUTE_CONFIG,
+        null,
+        client,
+    );
+
+    const entry = await entryFor(log, "hello");
+
+    entry.client = client;
+    entry.decision = decision;
+    entry.intent = extracted;
+
+    log.record(entry);
+}
+
+Deno.test({
+    name: "log — a client route's rows are a GROUP BY apart",
+    sanitizeResources: false,
+    fn: async () => {
+        const log = await openLog();
+
+        //  Two the route's model takes, one too large for it, and the
+        //  same text from a client with no route.
+        await recordResolved(log, ROUTED_CLIENT, 10);
+        await recordResolved(log, ROUTED_CLIENT, 10);
+        await recordResolved(log, ROUTED_CLIENT, 9000);
+        await recordResolved(log, OTHER_CLIENT, 10);
+
+        const bypass = await entryFor(log, "hello");
+
+        bypass.client = ROUTED_CLIENT;
+        bypass.decision = {
+            ...bypass.decision,
+            tier: "bypass",
+            route: "bypass",
+        };
+
+        log.record(bypass);
+        log.flush();
+
+        const funnel = log.db.prepare(
+            "SELECT tier, requests FROM v_routing_funnel ORDER BY tier",
+        ).all();
+
+        assertEquals(funnel, [
+            { tier: "2", requests: 1 },
+            { tier: "bypass", requests: 1 },
+            { tier: "client", requests: 2 },
+            { tier: "refused", requests: 1 },
+        ]);
+
+        const routed = log.db.prepare(
+            "SELECT tier, selected_model AS model, COUNT(*) AS requests " +
+                "FROM decision_log WHERE route = ? GROUP BY tier ORDER BY tier",
+        ).all("client:grammar-check");
+
+        assertEquals(routed, [
+            { tier: "client", model: "model-a", requests: 2 },
+            { tier: "refused", model: "", requests: 1 },
+        ]);
+
+        //  The other client's row went where the content pointed.
+        const other = log.db.prepare(
+            "SELECT tier, selected_model AS model FROM decision_log " +
+                "WHERE client_signature = ?",
+        ).all(OTHER_CLIENT.signature);
+
+        assertEquals(other, [{ tier: "2", model: "code-model" }]);
+
+        //  A routed row is not a fallback in the client mix.
+        const mix = log.db.prepare(
+            "SELECT requests, fell_back FROM v_client_mix " +
+                "WHERE client_signature = ?",
+        ).get(ROUTED_CLIENT.signature);
+
+        assertEquals(mix.requests, 4);
+        assertEquals(mix.fell_back, 0);
+
+        log.close();
+    },
+});
+
+//  =====================================================================
+//  Audio first
+//  =====================================================================
+//  The chat route hands over how many messages had their audio moved
+//  ahead of the rest (pipeline/audio-first.js). The row keeps that
+//  number and nothing from a message. A row written with nothing
+//  moved says 0; only a row older than the column says nothing.
+
+const SELECT_AUDIO = "SELECT audio_moved AS m FROM decision_log ORDER BY id";
+
+Deno.test({
+    name: "log — the row counts the messages whose audio was moved",
+    sanitizeResources: false,
+    fn: async () => {
+        const log = await openLog();
+        const moved = await entryFor(log, "hello");
+        const asSent = await entryFor(log, "hello");
+        const unsaid = await entryFor(log, "hello");
+
+        moved.audioMoved = 2;
+        asSent.audioMoved = 0;
+
+        log.record(moved);
+        log.record(asSent);
+        log.record(unsaid);
+        log.flush();
+
+        assertEquals(log.db.prepare(SELECT_AUDIO).all(), [
+            { m: 2 },
+            { m: 0 },
+            { m: 0 },
+        ]);
+
+        log.close();
+    },
+});
+
+Deno.test({
+    name: "log — a row from before the column says nothing about audio",
+    sanitizeResources: false,
+    fn: async () => {
+        const dir = await Deno.makeTempDir();
+        const path = join(dir, "decision-log.db");
+
+        writeV4Log(path);
+
+        const log = await openDecisionLog(path, { log_prompts: false });
+
+        log.record(await entryFor(log, "hello"));
+        log.flush();
+
+        assertEquals(log.db.prepare(SELECT_AUDIO).all(), [
+            { m: null },
+            { m: 0 },
+        ]);
+
+        log.close();
+        await Deno.remove(dir, { recursive: true });
     },
 });
 

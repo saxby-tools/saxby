@@ -14,7 +14,7 @@ all:
 | --------------- | -------------------------------------------- |
 | `saxby`         | Saxby routes the request, as described below |
 | `saxby/<model>` | Sent straight to `<model>`; no routing       |
-| anything else   | Passed through unchanged; no routing         |
+| anything else   | Forwarded under that name; no routing        |
 
 `GET /v1/models` lists `saxby` plus `saxby/<model>` for every
 catalog entry, so a client's model picker can offer both. Every
@@ -37,6 +37,31 @@ silently eaten.
 
 An explicit choice always wins, even over the checks below. It is
 yours.
+
+### The client route
+
+Next, Saxby looks for a `client_routes` entry for the client that
+sent the request. If the config has one, the model it names gets the
+request and routing ends there. Tiers 2 and 3 do not run, and no
+embedding is made. The text is never read for intent.
+
+It is for a client whose text says nothing about the job. A grammar
+checker is handed prose about code, and Tier 2 would read that as
+code.
+
+It comes after Tier 1, so a `/command` still wins. It applies only
+when the client asks for `saxby`: a `saxby/<model>` name skips
+routing as always. It has one model and no fallback. If that model
+cannot take the request, the request is refused, as
+[Requirements](#requirements) and
+[Fitting the context window](#fitting-the-context-window) say below.
+
+A client with no entry goes on to Tier 2, and the reason is recorded
+with the signature Saxby looked up.
+
+The client is named by its `User-Agent`, which any client can set.
+So a route is a preference, not a restriction. See
+[Client routes](configuration.md#client-routes) for the setting.
 
 ### Tier 2: structure
 
@@ -121,6 +146,22 @@ code `unmet_requirement`:
 Tier 3 is skipped in that case, and nothing is sent upstream. A
 Tier 1 `/command` still goes where it was told.
 
+A client route is held to the same two tags, against the one model
+it names. If that model does not claim a requirement, the request is
+refused with the same code, even when another model in the catalog
+could take it. The message names the route, since that is the line
+to change:
+
+```json
+{
+    "error": {
+        "message": "The client route client_routes.leantype sends this client to 'phi4-mini:latest' and nowhere else. That model does not claim TAG_VISION, so it cannot handle images. Point client_routes.leantype at a model that can take the request, or remove it.",
+        "type": "invalid_request_error",
+        "code": "unmet_requirement"
+    }
+}
+```
+
 ## Background requests
 
 A request that sets `stream: false` is treated as background work —
@@ -134,11 +175,15 @@ to turn it off.
 
 After a tier picks its candidates, Saxby checks that the request
 fits. It estimates the size of the **whole** request — system prompt
-and every earlier turn, not just the last message — at roughly four
-characters per token, with code charged at a denser rate. The tool
-schemas sent with the request and the tool calls on earlier assistant
-turns are JSON, so they count at the code rate too. Any candidate
-whose `max_context` is smaller is skipped, with the reason recorded.
+and every turn, not just the last user message — at roughly four
+characters per token. Code blocks in the last user message are
+charged at a denser rate, three characters per token. Every other
+message counts at four whatever it holds. That includes a tool's
+answer, which in an agent's loop comes after the last user message.
+The tool schemas sent with the request and the tool calls on any
+assistant turn are JSON, so they count at the code rate too. Any
+candidate whose `max_context` is smaller is skipped, with the reason
+recorded.
 
 If every candidate is too small, Saxby falls back to the global
 default, but only if it fits and meets any requirement. Otherwise it
@@ -146,8 +191,93 @@ uses the capable model with the largest context window. If no model
 in the catalog can take the request, it refuses with the size it
 needed and the largest window available.
 
-Images and audio are counted in the request but do not yet add to
-its size.
+A client route has one candidate and no fallback. If the request
+does not fit the route's model, Saxby refuses it with the size it
+needed, that model's window and the route's name. It does not move
+the request to a bigger model: the route says where this client's
+requests go, and a quiet move would undo it without anyone seeing.
+
+The estimate reads three things: the text of every message, the
+`tools` array, and the name and arguments of every tool call. Nothing
+else adds to it:
+
+- Images and audio are counted in the request but do not yet add to
+  its size.
+- No other field of a message is read, such as reasoning text a
+  client sends back with an assistant turn.
+- The estimate is made before Saxby adds a model's `system_prefix` or
+  the [time note](configuration.md#message-prefix), so neither is in
+  it.
+- The backend wraps the request in its own chat template, which adds
+  tokens Saxby never sees.
+
+[Checking the estimate](#checking-the-estimate) shows how close it
+runs on your own traffic.
+
+## Audio goes first
+
+A message can hold a sound clip beside its text, as an `input_audio`
+part. Before a chat request goes to the backend, Saxby moves every
+clip in a message ahead of that message's other parts. Text then
+audio goes out as audio then text.
+
+The reason is one measurement. On Dec. 24, 2026, Voxtral Mini 3B was
+sent a clip and text in each order, at temperature 0, twice each. The
+backend was Ollama build `0.40.25+saxby.7fd0400c`, a patched build;
+stock 0.40.25 was not tested.
+
+| Parts in the user message | Prompt tokens | Answer                                     |
+| ------------------------- | ------------- | ------------------------------------------ |
+| text, then audio          | 392           | "I'm sorry, but I can't transcribe audio." |
+| audio, then text          | 393           | the correct transcript                     |
+| audio only                | 387           | answered the spoken question               |
+| text only                 | 16            | asked for the audio                        |
+
+The token counts show the clip reached the model in both of the first
+two rows. Only the order decided whether the model used it. OpenAI's
+own examples put the text first, so a client written from them sends
+the order that failed. The result was the same straight to Ollama's
+`/v1/chat/completions` and through Saxby as it was that day, before
+this change, when it passed the parts on in the client's order.
+Ollama's own `/api/chat` put the clip first by itself and transcribed
+it.
+
+How it works:
+
+- It applies however the request names a model: `saxby`,
+  `saxby/<model>` or any other name. There is no setting for it and
+  no per-model switch.
+- Clips keep their order among themselves. Everything else keeps its
+  order too, so an image stays where it was among the text.
+- Every message in the conversation is moved, the same way on every
+  request, not only the latest one. A client sends its own text-first
+  copy of the earlier turns back each time. The backend can reuse its
+  cached work on a conversation only if those turns arrive exactly as
+  they did the turn before.
+- A message with no audio, or with its audio already in front, keeps
+  the order it came in.
+
+Three cautions:
+
+- Only that one audio model was tested, and the move is made for
+  every model.
+- A message that puts text between two clips on purpose loses that
+  layout: both clips go first, then the text.
+- Images are not moved. Whether their place matters was not tested.
+
+When a clip is moved, the decision log row says in how many messages,
+in `audio_moved`, and `--verbose` prints an `AUDIO` line with the
+same number. Neither holds anything from the message. With the
+[time note](configuration.md#message-prefix) on, a message that is
+audio alone counts too: its note is text, and the clip is moved ahead
+of it. `/saxby/v1/explain` does not show the move, since it reports
+the routing decision and forwards nothing.
+
+The count describes the body Saxby built, not what the backend got.
+The move is made before routing can refuse a request and before the
+memory gate, so a request that was never sent still has its count.
+The row's `outcome` says whether it was sent: `refused` and
+`memory_refused` rows never reached the backend.
 
 ## Seeing why
 
@@ -174,10 +304,29 @@ curl -s http://127.0.0.1:11435/saxby/v1/explain \
         "content": "move app/a.js into app/b.js"}]}'
 ```
 
+`explain` names its caller the way a chat request is named, and a
+client route depends on who asks. So `curl` is told what `curl`
+would get. To see what another client would get, send that client's
+signature in an `X-Title` header:
+
+```bash
+curl -s http://127.0.0.1:11435/saxby/v1/explain \
+    -H "Content-Type: application/json" \
+    -H "X-Title: leantype" \
+    -d '{"model": "saxby", "messages": [{"role": "user",
+        "content": "fix the grammar in this sentence"}]}'
+```
+
+A client route answers with tier `client` and route
+`client:<signature>`. If a route you expected did not apply,
+`client` says who Saxby took the caller for, and `abstentions` names
+the signature it looked up.
+
 The fields worth reading first:
 
 | Field                             | Tells you                                                |
 | --------------------------------- | -------------------------------------------------------- |
+| `client`                          | Who Saxby took the caller for                            |
 | `decision.tier`, `decision.route` | Which tier answered, and how                             |
 | `decision.selected_model`         | Where the request would go                               |
 | `decision.refusal`                | The message a refused client would get                   |
@@ -190,6 +339,84 @@ For many prompts at once, `saxby probe` prints Tier 3 scores and
 margins for a list of prompts. Running the daemon with `--trace`
 prints every decision and every abstention reason as requests arrive.
 Every decision is also stored in the instance's decision log.
+
+## In the decision log
+
+Every chat request is one row in the `decision_log` table. The tiers
+read the last user message and the fit check weighs the whole
+request, so some columns describe one and some the other:
+
+| Column                               | Describes                                                   |
+| ------------------------------------ | ----------------------------------------------------------- |
+| `tags`                               | The last user message, plus `stream: false` on the request  |
+| `features`, `histogram`              | The last user message                                       |
+| `lines`, `code_ratio`                | The last user message                                       |
+| `confidence`                         | The last user message: Tier 3's best score for it, or NULL  |
+| `prompt_hash`, `prompt`              | The last user message                                       |
+| `chars`                              | The text of every message, and nothing else                 |
+| `est_tokens`                         | The whole request: message text, `tools` and tool calls     |
+| `prompt_tokens`, `completion_tokens` | The backend's own count: the prompt it built, and its reply |
+
+So `chars` and `lines` do not go together. A one-line question at the
+end of a long conversation has 1 in `lines` and tens of thousands in
+`chars`. Tool JSON is not text, so it is in `est_tokens` and not in
+`chars`, and a request with many tools can show an estimate larger
+than its `chars`. What the estimate leaves out is listed under
+[Fitting the context window](#fitting-the-context-window). The last
+user message is measured and hashed after a Tier 1 `/command` is
+removed.
+
+`confidence` is NULL in three cases: Tier 3 did not run; it ran and
+could not score the prompt, as when the embedder is down or the
+prompt is empty; or the row's tier is `refused`, even if Tier 3 had
+scored the prompt first.
+
+A request for `saxby/<model>`, or for any other model by name, is not
+routed, so nothing in it is measured. Its row, tier `bypass` or
+`raw`, holds zeros and empty values in every column above, except the
+backend's two counts and `prompt_hash`, which is the hash of an empty
+prompt.
+
+### Checking the estimate
+
+`est_tokens` is Saxby's guess, made before the request is sent.
+`prompt_tokens` is what the backend counted afterward. The
+`v_token_estimate` view divides the first by the second, for every
+routed request the backend counted:
+
+```bash
+sqlite3 -header -column ~/.config/saxby/decision-log.db \
+    "SELECT * FROM v_token_estimate;"
+```
+
+Each row is one client, in one month, at one prompt size:
+
+| Column                                | Meaning                                                              |
+| ------------------------------------- | -------------------------------------------------------------------- |
+| `month`                               | From `received_at`, in UTC                                           |
+| `client_id`, `client_signature`       | The client, as the log names it                                      |
+| `prompt_size`                         | By the backend's count: `<1k`, `1k-10k`, `10k-50k` or `50k+` tokens  |
+| `requests`                            | How many requests the row adds up                                    |
+| `avg_ratio`, `min_ratio`, `max_ratio` | `est_tokens` divided by `prompt_tokens`                              |
+| `under`                               | Requests whose estimate was lower than the count                     |
+| `worst_gap`                           | The most tokens one estimate fell short by; negative if all ran over |
+
+A ratio of 1 is an exact estimate. Above 1, Saxby guessed high, which
+can send a request to a larger model than it needed. Below 1 is the
+unsafe side: the fit check passed a number smaller than the prompt.
+Read `min_ratio` and `worst_gap` before `avg_ratio`. A good average
+can hide a few requests that ran far under.
+
+Small prompts are the exception. The chat template's few fixed tokens
+are a visible share of a short prompt, so in a `<1k` row `under` can
+equal `requests` and the ratios can read low on healthy traffic. Read
+`worst_gap` there. A shortfall of tens of tokens is noise.
+
+`bypass` and `raw` rows are left out, since they are never
+estimated. The view is split by month because the log does not record
+which version of Saxby wrote a row. A fix, or a client that changed
+what it sends, shows up as a change from one month to the next. One
+average over every row would blur it.
 
 ## Examples
 

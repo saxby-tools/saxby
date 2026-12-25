@@ -19,18 +19,40 @@
 //  `saxby` runs the tiers; `saxby/<model>` and any other name are
 //  reported as `bypass` and `raw`, exactly as the decision log
 //  records them.
+//
+//  It names the caller the way the chat route does too, with the same
+//  function, because `client_routes` makes the decision depend on who
+//  asks. The answer says who that was, so a route that did not apply
+//  can be told from a signature that did not match. To ask as another
+//  client, send its signature in an `X-Title` header.
 
 import { extractIntent } from "../../../pipeline/extract.js";
 import { resolvePipeline } from "../../../pipeline/resolve.js";
 import { classifyModel } from "../../../pipeline/model-name.js";
+import { identifyClient } from "../../../log/client.js";
+
+/**
+ * The caller as the answer reports it. `id` and `signature` are what
+ * the decision log stores as client_id and client_signature. `source`
+ * says which header they were read from, and the log does not keep
+ * it. The raw User-Agent, which the log does keep, is left out here.
+ */
+function describeClient(client) {
+    return {
+        id: client.id,
+        signature: client.signature,
+        source: client.source,
+    };
+}
 
 /**
  * Explains a request that skips routing. Nothing is extracted and no
  * embedding is made, because the chat route does neither for it.
  */
-function explainPassthrough(body, requested) {
+function explainPassthrough(body, requested, client) {
     return {
         requested_model: body.model || null,
+        client: describeClient(client),
         decision: {
             tier: requested.mode,
             route: requested.mode,
@@ -88,17 +110,29 @@ export function registerExplainRoutes(app) {
 
         const requested = classifyModel(body.model);
 
+        const client = identifyClient(
+            (name) => c.req.header(name),
+            config,
+        );
+
         if (requested.mode !== "route") {
-            return c.json(explainPassthrough(body, requested));
+            return c.json(explainPassthrough(body, requested, client));
         }
 
         const semantic = c.get("semantic");
 
         const extracted = extractIntent(body, config);
-        const decision = await resolvePipeline(extracted, config, semantic);
+
+        const decision = await resolvePipeline(
+            extracted,
+            config,
+            semantic,
+            client,
+        );
 
         return c.json({
             requested_model: body.model || null,
+            client: describeClient(client),
             decision: {
                 tier: decision.tier,
                 route: decision.route,

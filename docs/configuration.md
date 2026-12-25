@@ -169,6 +169,7 @@ live, like any other saxbyd.
 | `forward_user_headers`   | `false`                  | Pass Open WebUI's user headers to the backend; see [User headers](#user-headers)        |
 | `client_names`           | `{}`                     | Friendly names for client signatures                                                    |
 | `client_defaults`        | `{}`                     | Request fields filled in for a client; see [Client defaults](#client-defaults)          |
+| `client_routes`          | `{}`                     | One model for one client; see [Client routes](#client-routes)                           |
 | `message_prefix`         | off                      | A time note on every user message; see [Message prefix](#message-prefix)                |
 | `log_path`               | instance folder          | Where the decision log lives                                                            |
 | `memory`                 | all defaults             | Memory broker settings; see [Memory](#memory)                                           |
@@ -451,6 +452,10 @@ ninety days is dropped from it. The table is observability's: with no
 decision log, every message gets the arrival time, and `--verbose`
 prints a `NOTE` line saying so.
 
+A message with a sound clip keeps the clip first. The note goes in
+front of the message's text, behind the audio; see
+[Audio goes first](routing.md#audio-goes-first).
+
 The decision log records that the note was on (`message_prefix`) and
 the gap in hours the latest note named (`message_prefix_gap_hours`),
 never the note's text: when you were at the keyboard is yours.
@@ -531,7 +536,20 @@ characters and lines, an estimated token count, how much of it was
 code, and counts of what the structural detectors saw, such as how
 many file paths or code fences it held. Never the paths, never the
 code, never a heading. A fence's language name is kept when it looks
-like one (`js`, `c++`), and dropped when it does not.
+like one (`js`, `c++`), and dropped when it does not. Some of those
+numbers describe the last user message and some the whole request;
+[Routing](routing.md#in-the-decision-log) says which.
+
+**A reordered message is counted, not kept.** Saxby moves a
+message's audio ahead of its other parts before a chat request goes
+to the backend; [Audio goes first](routing.md#audio-goes-first) says
+why. The row's `audio_moved` column holds how many messages that
+changed: a number, and nothing from any message. 0 means nothing was
+moved. A row written before Saxby did this has NULL there. No setting
+turns the move off. The count describes the body Saxby built, and the
+row's `outcome` says whether that body was sent: a request refused by
+routing or by the memory gate keeps its count and never reached the
+backend.
 
 **Who called through a proxy is off unless you turn it on.** A
 request that came in through a [trusted proxy](#trusted-proxies)
@@ -635,6 +653,57 @@ reasoning to turn down, and routing may pick such a model.
 The signature comes from the `User-Agent`, which any client can set.
 That is fine for a preference like this one. It is not a way to
 restrict what a client may do.
+
+### Client routes
+
+`client_routes` sends one client to one model whenever it asks for
+`saxby`. It is for a client whose text says nothing about the job. A
+grammar checker is handed prose about code, routing by content reads
+that as code, and the check lands on the coder. The key is the same
+signature `client_names` uses, and the value is a catalog key:
+
+```jsonc
+"client_routes": {
+    "leantype": "gemma4:31b"
+}
+```
+
+Four rules:
+
+- What the request says still wins. A `saxby/<model>` name goes to
+  that model, and a `/command` goes to its persona. A raw model name
+  is passed through, as always.
+- The text is not read for intent. Tiers 2 and 3 do not run and no
+  embedding is made. A `stream: false` request from that client goes
+  to the route's model too, not to the background model.
+- The model must be able to take the request. The context-fit check
+  and the image and audio requirements still apply, and a request the
+  model cannot take is refused with a 400 that names the route. It is
+  never moved to another model; see
+  [Routing](routing.md#the-client-route).
+- The row is logged with tier `client` and route
+  `client:<signature>`, so a `GROUP BY tier` counts these rows apart
+  from `bypass` rows and from tiers 1 to 3. A refused one has tier
+  `refused` and the same route.
+
+A route names a catalog model, never a backend or a URL. A model
+that is not in the catalog is an error, at boot and on save, and the
+message names the client and the model:
+
+```
+❌ Invalid config in ~/.config/saxby/config.jsonc:
+- client_routes.leantype 'gemma4:13b' is not in the catalog
+```
+
+Edits apply on save. `saxby config generate` writes the key empty,
+with a comment, since it knows no client to name; add the entry by
+hand. To check a route, ask `explain` as that client; see
+[Seeing why](routing.md#seeing-why).
+
+The signature comes from the `User-Agent`, which any client can set.
+So a client route is a preference, not a restriction, the same as a
+[client default](#client-defaults). It does not stop a client from
+reaching another model, and any client can send another's name.
 
 `log_path` moves the decision log. Leave it unset in a named instance:
 its log then stays in the instance's folder. See
