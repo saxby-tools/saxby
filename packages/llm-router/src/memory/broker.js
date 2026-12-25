@@ -457,25 +457,39 @@ export function createBroker(options) {
         return new Map(loaded.map((model) => [model.name, model.bytes]));
     }
 
-    //  Each model's runner, by name. The inventory says which runner a
-    //  model is set to load on; /api/ps says which one is holding it
-    //  now, and wins for a loaded model, since the two can differ.
+    //  Each model's runner, by name, for whatever is sized by name: a
+    //  pinned model, a load the backend does not list yet, a model in
+    //  the config. The inventory says which runner a model is set to
+    //  load on; /api/ps says which one is holding it now, and wins for
+    //  a loaded model, since the two can differ.
+    //
+    //  The backend can list one name twice: a tag may hold a build
+    //  per runner, and each loaded build is a row of its own. When
+    //  those rows disagree MLX is kept, since it is the runner whose
+    //  number is no size, so the name is judged by the more careful
+    //  of the two.
     function runnerMap(machine) {
-        const runners = new Map(machine.runners ?? NO_RUNNERS);
+        const held = new Map();
 
-        for (const model of machine.loaded ?? []) {
-            if (!model.runner) {
+        for (const row of machine.loaded ?? []) {
+            //  A row that names no runner says nothing. It must not
+            //  hide what the inventory or another row said.
+            if (!row.runner) {
                 continue;
             }
 
-            runners.set(model.name, model.runner);
+            if (held.get(row.name) === RUNNER_MLX) {
+                continue;
+            }
+
+            held.set(row.name, row.runner);
         }
 
-        return runners;
+        return new Map([...(machine.runners ?? NO_RUNNERS), ...held]);
     }
 
-    //  One model as the budget counts it: its runner, its size and
-    //  where the size came from.
+    //  One model as the budget counts it, looked up by name: its
+    //  runner, its size and where the size came from.
     function sizeTerm(model, sizeGib, loadedByName, runners) {
         const runner = runners.get(model) ?? null;
 
@@ -483,6 +497,37 @@ export function createBroker(options) {
             model,
             runner,
             ...sizeModel(model, sizeGib, runner, loadedByName, options.sizes),
+        };
+    }
+
+    //  The runner holding one /api/ps row: the one the row names, and
+    //  only when it names none, the one known for its name.
+    function runnerOfRow(row, runners) {
+        if (row.runner) {
+            return row.runner;
+        }
+
+        return runners.get(row.name) ?? null;
+    }
+
+    //  One /api/ps row that is not pinned, as the budget counts it:
+    //  from the row itself, its own bytes and its own runner, and
+    //  never looked up by name. When the backend lists one name twice,
+    //  a lookup by name counts both rows at the last one's bytes and
+    //  judges both by the last one's runner, which undercounts the
+    //  pair and can skip the MLX rule for one of them.
+    function sizeRow(row, runners) {
+        const runner = runnerOfRow(row, runners);
+        const sizeGib = catalogSizes.get(row.name);
+
+        if (isUnsized(runner, sizeGib)) {
+            return { model: row.name, runner, bytes: null, source: "unknown" };
+        }
+
+        return {
+            model: row.name,
+            runner,
+            ...floorSize(row.bytes, "loaded", sizeGib),
         };
     }
 
@@ -543,18 +588,14 @@ export function createBroker(options) {
         );
 
         //  A pinned model is in pinnedTerms, floored there, and is
-        //  left out here so it counts once. Every other loaded model
-        //  is floored by its own size_gib (floorSize); a model the
-        //  catalog does not know keeps the backend's number, unless
-        //  it is on the MLX runner, where that number is no size and
-        //  its bytes are null (isUnsized).
+        //  left out here so it counts once. Every other loaded row is
+        //  counted on its own (sizeRow), floored by its model's
+        //  size_gib; a model the catalog does not know keeps the
+        //  backend's number, unless it is on the MLX runner, where
+        //  that number is no size and its bytes are null (isUnsized).
         const others = loaded
-            .filter((model) => !pinnedNames.has(model.name))
-            .map((model) => {
-                const sizeGib = catalogSizes.get(model.name);
-
-                return sizeTerm(model.name, sizeGib, loadedByName, runners);
-            });
+            .filter((row) => !pinnedNames.has(row.name))
+            .map((row) => sizeRow(row, runners));
 
         return computeBudget({
             ...readCeiling(machine.reading, memory),
