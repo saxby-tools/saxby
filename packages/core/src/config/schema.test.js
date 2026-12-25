@@ -342,6 +342,82 @@ Deno.test("config — a proxy with no host is refused", () => {
 });
 
 //  =====================================================================
+//  Client signatures
+//  =====================================================================
+//  A key in client_defaults or client_routes is a signature as the
+//  router's log/client.js spells one. The check takes every shape a
+//  header can give and no other, and says which rule a key broke: a
+//  key starting with a digit was once refused as "not lowercase".
+
+const SIGNATURE_CHARACTERS = "a client signature holds only lowercase " +
+    "letters, digits, '_', '.' and '-'";
+
+const SIGNATURE_ENDS = "no client has this signature";
+
+//  What a header can give. A User-Agent's first word starts with a
+//  letter and may end with a hyphen. An X-Title may start with a
+//  digit, an underscore or a dot, and never ends with a hyphen.
+const SIGNATURES = [
+    "leantype",
+    "python-httpx",
+    "a",
+    "x-",
+    "node.js",
+    "3d-studio",
+    "7zip",
+    "_internal",
+    ".hidden",
+    "9",
+    "ext-1b2c3d4e-0000-4000-8000-123456789abc",
+];
+
+//  The right characters in a shape no header gives.
+const NEVER_SIGNATURES = ["-lead", "-", "3d-", "_x-", ".-"];
+
+Deno.test("config — every shape a signature takes may be a key", () => {
+    for (const key of SIGNATURES) {
+        const parsed = validateConfig(config({
+            client_defaults: { [key]: { reasoning_effort: "none" } },
+            client_routes: { [key]: "model-a" },
+        }));
+
+        assertEquals(Object.keys(parsed.client_defaults), [key]);
+        assertEquals(Object.keys(parsed.client_routes), [key]);
+    }
+});
+
+Deno.test("config — a shape no header gives is refused for that", () => {
+    for (const key of NEVER_SIGNATURES) {
+        const defaults = messageFor(config({
+            client_defaults: { [key]: { reasoning_effort: "none" } },
+        }));
+
+        const routes = messageFor(config({
+            client_routes: { [key]: "model-a" },
+        }));
+
+        for (const message of [defaults, routes]) {
+            assert(message.includes(SIGNATURE_ENDS), `${key}: ${message}`);
+
+            //  Its characters are fine, and the message must not say
+            //  otherwise.
+            assert(!message.includes(SIGNATURE_CHARACTERS), key);
+        }
+    }
+});
+
+Deno.test("config — a wrong character is refused for that alone", () => {
+    for (const key of ["LeanType", "lean type", "leantype/1.0", ""]) {
+        const message = messageFor(config({
+            client_routes: { [key]: "model-a" },
+        }));
+
+        assert(message.includes(SIGNATURE_CHARACTERS), key);
+        assert(!message.includes(SIGNATURE_ENDS), key);
+    }
+});
+
+//  =====================================================================
 //  Client defaults
 //  =====================================================================
 
@@ -387,12 +463,12 @@ Deno.test("config — a client default Saxby cannot add is refused", () => {
 });
 
 Deno.test("config — a signature that could never match is refused", () => {
-    for (const key of ["LeanType", "LeanType/1.0", "lean type"]) {
+    for (const key of ["LeanType", "LeanType/1.0", "lean type", ""]) {
         const message = messageFor(config({
             client_defaults: { [key]: { reasoning_effort: "none" } },
         }));
 
-        assert(message.includes("a client signature is lowercase"), key);
+        assert(message.includes(SIGNATURE_CHARACTERS), key);
     }
 });
 
@@ -451,7 +527,7 @@ Deno.test("config — a route's signature must be one a client sends", () => {
             client_routes: { [key]: "model-a" },
         }));
 
-        assert(message.includes("a client signature is lowercase"), key);
+        assert(message.includes(SIGNATURE_CHARACTERS), key);
     }
 });
 

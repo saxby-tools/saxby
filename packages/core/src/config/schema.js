@@ -60,10 +60,23 @@ export const REASONING_EFFORT_NONE = "none";
  */
 export const USER_HEADER_PREFIX = "x-openwebui-user-";
 
-//  A client signature as the router's log/client.js spells it: the
-//  User-Agent's product token, lowercased. "LeanType/1.0" is
-//  "leantype". A key in any other shape would never match a client.
-const CLIENT_SIGNATURE = /^[a-z][a-z0-9_.-]*$/;
+//  A client signature as the router's log/client.js spells it. Every
+//  one is made of lowercase letters, digits, "_", "." and "-". How it
+//  may start and end depends on the header it was read from:
+//
+//    User-Agent  the first word, which starts with a letter and may
+//                end with a hyphen: "LeanType/1.0" is "leantype"
+//    X-Title     the client's own name, which may start with a digit,
+//                "_" or ".", and never starts or ends with a hyphen:
+//                "3D Studio" is "3d-studio"
+//    Origin      a browser extension, "ext-<id>", which is the
+//                User-Agent's shape
+//
+//  A key in any other shape would never match a client, so it is
+//  refused, with the rule it broke.
+const SIGNATURE_CHARACTERS = /^[a-z0-9_.-]+$/;
+const SIGNATURE_FROM_USER_AGENT = /^[a-z]/;
+const SIGNATURE_FROM_TITLE = /^[^-](.*[^-])?$/;
 
 //  Every part of the config that is a map keyed by a name its author
 //  chooses, as a path from the top. The validator leaves three names
@@ -119,6 +132,41 @@ export function isTimeZone(name) {
 
     return name.includes("/");
 }
+
+/**
+ * Whether a key made of a signature's characters starts and ends as
+ * one read from some header would. The characters are checked apart
+ * from this, so each refusal names one rule.
+ * @param {string} key
+ * @returns {boolean}
+ */
+function hasSignatureEnds(key) {
+    //  An empty key has no ends. The character check refuses it.
+    if (key === "") {
+        return true;
+    }
+
+    if (SIGNATURE_FROM_USER_AGENT.test(key)) {
+        return true;
+    }
+
+    return SIGNATURE_FROM_TITLE.test(key);
+}
+
+//  A key of client_defaults or client_routes.
+const ClientSignatureSchema = v.pipe(
+    v.string(),
+    v.regex(
+        SIGNATURE_CHARACTERS,
+        "a client signature holds only lowercase letters, digits, " +
+            "'_', '.' and '-', such as 'leantype'",
+    ),
+    v.check(
+        hasSignatureEnds,
+        "no client has this signature: none starts with '-', and " +
+            "only one that starts with a letter ends with '-'",
+    ),
+);
 
 /**
  * A tag as the vocabulary spells it: uppercase letters, digits and
@@ -386,16 +434,7 @@ export const SaxbyConfigSchema = v.strictObject({
     //  cannot be told to send a field itself, such as a phone
     //  keyboard, gets it here. The request's own value always wins.
     client_defaults: v.optional(
-        v.record(
-            v.pipe(
-                v.string(),
-                v.regex(
-                    CLIENT_SIGNATURE,
-                    "a client signature is lowercase, such as 'leantype'",
-                ),
-            ),
-            ClientDefaultsSchema,
-        ),
+        v.record(ClientSignatureSchema, ClientDefaultsSchema),
         {},
     ),
     //  Keyed by client signature, as client_defaults is. A client
@@ -405,13 +444,7 @@ export const SaxbyConfigSchema = v.strictObject({
     //  validateConfig checks the model is one the catalog holds.
     client_routes: v.optional(
         v.record(
-            v.pipe(
-                v.string(),
-                v.regex(
-                    CLIENT_SIGNATURE,
-                    "a client signature is lowercase, such as 'leantype'",
-                ),
-            ),
+            ClientSignatureSchema,
             v.string("a client route names one catalog model"),
         ),
         {},
