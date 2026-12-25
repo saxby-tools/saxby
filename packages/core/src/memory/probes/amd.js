@@ -38,7 +38,9 @@
 //    a chip whose carve-out is 1 GiB or more is read as a card, and
 //    its ceiling is the carve-out. Too low, never too high. A
 //    measured ceiling wins over memory.ceiling_gib, so the config
-//    cannot raise it; a smaller carve-out in the firmware can.
+//    cannot raise it; a smaller carve-out in the firmware can. Its
+//    usage is read as a card's too, VRAM used alone, so whatever the
+//    chip holds in GTT is missing from the log.
 //
 //    a card with less than 1 GiB of VRAM would be read as a chip and
 //    given its GTT as the ceiling. Too high, which is the unsafe
@@ -78,6 +80,17 @@
 //                    figure is a limit somebody set, not memory the
 //                    GPU could hold. If MemTotal cannot be read, the
 //                    GTT cannot be checked, and is not trusted.
+//
+//  The GTT bound is the one a real machine is most likely to meet. A
+//  limit set with ttm.pages_limit or amdgpu.gttsize to the size on
+//  the box, 128 GiB on a machine sold as 128 GB, is more than Linux
+//  counts as RAM there. What the file then reads depends on the
+//  kernel. amdgpu_ttm.c at v6.12 takes the limit as it was set, so
+//  the file reads 128 GiB and the reading is refused. Mainline, when
+//  this was written, holds a chip's GTT to the machine's RAM, so the
+//  file equals MemTotal and the reading is used. Where they disagree
+//  the probe does not take the smaller number for the ceiling: an
+//  unknown hands that choice to memory.ceiling_gib.
 //
 //  Devices of other vendors, such as an Intel card0 beside an AMD
 //  card1, are skipped by the PCI vendor id. So is a card with no
