@@ -1189,11 +1189,16 @@ Deno.test("mlx — a model outside the config is unknown too", async () => {
     assertStringIncludes(budget.unknowns[0], "'fixture-stray:7b' is loaded");
 
     //  The list names what the config can fix; a stray is not in it.
-    assertEquals(unsized, [{ model: BARE, runner: "mlx", pinned: false }]);
+    assertEquals(unsized, [{
+        model: BARE,
+        runner: "mlx",
+        pinned: false,
+        loaded: false,
+    }]);
 });
 
 Deno.test("mlx — what needs size_gib is listed before it loads", async () => {
-    const { broker } = bareHarness({
+    const control = bareHarness({
         config: {
             catalog: {
                 [MLX]: { pinned: false, size_gib: 44 },
@@ -1209,12 +1214,25 @@ Deno.test("mlx — what needs size_gib is listed before it loads", async () => {
         ]),
     });
 
-    const { unsized } = await broker.snapshot();
+    const atRest = await control.broker.snapshot();
 
-    assertEquals(unsized, [
-        { model: BARE, runner: "mlx", pinned: false },
-        { model: "fixture-pin:9b", runner: "mlx", pinned: true },
+    assertEquals(atRest.unsized, [
+        { model: BARE, runner: "mlx", pinned: false, loaded: false },
+        {
+            model: "fixture-pin:9b",
+            runner: "mlx",
+            pinned: true,
+            loaded: false,
+        },
     ]);
+
+    //  Once one loads, the list says it is refusing jobs now.
+    control.setLoaded([onMlx(BARE, 17)]);
+
+    const held = await control.broker.snapshot();
+
+    assertEquals(held.unsized[0].loaded, true);
+    assertEquals(held.unsized[1].loaded, false);
 });
 
 Deno.test("mlx — a forwarded load with no size_gib is unknown", async () => {

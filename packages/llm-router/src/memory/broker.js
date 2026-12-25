@@ -1208,9 +1208,13 @@ export function createBroker(options) {
 
     //  Every model the config names that is on the MLX runner with no
     //  size_gib, loaded or not, so the gap can be shown before a job
-    //  meets it. A model outside the config shows only while it is
-    //  loaded, in the budget's own unknowns.
-    function listUnsized(runners) {
+    //  meets it. `pinned` and `loaded` say whether it is refusing jobs
+    //  now: a pinned one always is, any other only while it is loaded.
+    //  A model outside the config shows only while it is loaded, in
+    //  the budget's own unknowns.
+    function listUnsized(machine) {
+        const loadedByName = loadedMap(machine);
+        const runners = runnerMap(machine);
         const unsized = [];
 
         for (const entry of configured) {
@@ -1224,6 +1228,7 @@ export function createBroker(options) {
                 model: entry.model,
                 runner,
                 pinned: pinnedNames.has(entry.model),
+                loaded: loadedByName.has(entry.model),
             });
         }
 
@@ -1237,7 +1242,7 @@ export function createBroker(options) {
             budget: budgetFrom(machine),
             jobs: ledger.jobs(),
             holds: ledger.holds(),
-            unsized: listUnsized(runnerMap(machine)),
+            unsized: listUnsized(machine),
         };
     }
 
