@@ -572,9 +572,15 @@ proxies them. vram-guard-mac stays a boot-time script that reads no
 backend state. One formula judges jobs and loads: `ceiling − margin −
 pinned − loaded − reserved`, with pinned models counted at full size
 loaded or not, every other loaded model counted because a job
-cannot evict it, and every loaded model counted at no less than its
-`size_gib`, because Ollama books an MLX model at its size at load
-time and the KV cache grows after (#45). Any unknown term admits
+cannot evict it, every loaded model counted at no less than its
+`size_gib`, and a model on Ollama's MLX runner sized by `size_gib`
+alone and unknown without one: stock Ollama reports that runner's last
+reading, the weights after a load and more as its cache fills, a
+build that predicts reports the larger of the reading and its
+forecast, and `/api/ps` reads the same on both, so nothing Saxby reads
+says which number it got, and it takes neither for a size and makes
+no estimate of its own, which would be a guess the budget trusts
+(#45). Any unknown term admits
 nothing. If saxbyd can't be asked, the job does not run: no answer
 from the broker is never a yes. `--no-broker` runs anyway, loudly.
 The gate runs only while a job holds a reservation, chat and
@@ -671,6 +677,35 @@ load concurrently only if they also fit in available memory.
 
 Ollama has no API that reports the GPU's total memory; `total=` exists
 only in its log. `/api/ps` reports each loaded model's `size_vram`.
+
+Ollama names the runner that serves a model, `mlx`, `ggml` or
+`llamacpp`, since v0.40.0: `runner` on each `/api/ps` entry, and
+`details.runner` on `/api/tags` and `/api/show`. `/api/show` leaves it
+out for a manifest that records none, as older pulls do, where
+`/api/tags` fills in the default for the weight format. `/api/ps` can
+list one name twice: a tag may hold a build per runner, loaded
+runners are keyed by model path, and each row is named by the tag.
+For a model on the MLX runner, `model_info` comes from the model's
+`config.json`: architecture, parameter count, block count, context
+length and embedding length, and the head counts only when they sit
+at the file's top level, which they did on none of five models
+checked. It never holds the key length or the layer layout a KV
+estimate needs. The fields were checked on 0.40.25; the repeated name
+is read from the source at v0.40.25.
+
+For a model on the MLX runner, stock Ollama's `size_vram` is the
+runner's last reading of MLX's active plus cached memory, not a size
+booked at load: `/api/ps` pings the runner each time, with a
+one-second limit, and reports the last answer that came back. Read in
+the source at v0.40.25, not watched on a loaded model. A build that
+carries upstream pull request 19419 reports the larger of that
+reading and a prediction made at load, of the weights, the KV cache
+at the served context, recurrent state and a prefix-cache budget;
+that is a patch, unmerged as of Dec. 23, 2026, and the reference
+machine's build has it. `/api/ps` reads the same on both, so it does
+not say which kind of number a backend reports. `/api/version` on
+the patched build carries a private build stamp, which names no
+capability and which Saxby does not read.
 
 On Apple Silicon, `iogpu.wired_limit_mb`, when above 0, equals Metal's
 `recommendedMaxWorkingSetSize`: 98,304 MiB read as 103,079,215,104

@@ -6,6 +6,7 @@ import {
     getInstanceDir,
     PROXY_KIND_TAILSCALE_SERVE,
     resolveInstanceName,
+    RUNNER_MLX,
     TAGS,
     TrustedProxySchema,
 } from "@saxby/core";
@@ -122,6 +123,74 @@ const CONFIG_COMMENTS = {
 };
 
 /**
+ * The models among `models` that Ollama serves on its MLX runner.
+ * The memory broker does not take the backend's number for the size
+ * of one of those, so the generated file says which they are
+ * (describeMlxCatalog).
+ * @param {string[]} models - Names as the backend lists them.
+ * @param {Map<string, string>} runners - From the adapter's
+ *     fetchRunners, keyed by canonical name.
+ * @param {(name: string) => string} canonicalName
+ * @returns {string[]}
+ */
+export function listMlxModels(models, runners, canonicalName) {
+    return models.filter((model) =>
+        runners.get(canonicalName(model)) === RUNNER_MLX
+    );
+}
+
+/**
+ * Comment lines for the catalog when it holds models on the MLX
+ * runner. A comment and not a value: generate has no size for such a
+ * model that the broker would take, and a made-up size_gib would be
+ * trusted by it. The words hold for every Ollama build, one that
+ * reports only what the runner holds and one that predicts.
+ * @param {string[]} models - From listMlxModels.
+ * @returns {string[]} Empty when there is nothing to say.
+ */
+export function describeMlxCatalog(models) {
+    if (models.length === 0) {
+        return [];
+    }
+
+    return [
+        "These models run on Ollama's MLX runner:",
+        ...models.map((model) => `  ${model}`),
+        "The memory broker does not take the backend's number for their",
+        "size: it may be only what that runner holds so far. Give each",
+        '"size_gib", sized at the context length it is loaded with.',
+        "Until then, saxby reserve refuses jobs while one is loaded.",
+    ];
+}
+
+/**
+ * Comment lines for the semantic section when the embedder is on the
+ * MLX runner. The broker pins the active embedder, so this one
+ * refuses jobs whether it is loaded or not. Worded like the catalog's
+ * note, to hold for every Ollama build.
+ * @param {string} model - The embedder.
+ * @returns {string[]}
+ */
+export function describeMlxEmbedder(model) {
+    return [
+        `${model} runs on Ollama's MLX runner. The memory broker`,
+        "holds space for the active embedder, and does not take the",
+        "backend's number for its size: it may be only what that runner",
+        'holds so far. Give its profile "size_gib", or saxby reserve',
+        "refuses every job.",
+    ];
+}
+
+//  The comment lines above one top-level key: the fixed ones, then
+//  whatever generate found out about this backend.
+function listComments(key, notes) {
+    const fixed = CONFIG_COMMENTS[key] ?? [];
+    const found = notes[key] ?? [];
+
+    return [...fixed, ...found];
+}
+
+/**
  * Serializes a config payload to a commented JSONC string.
  *
  * The whole payload goes through JSON.stringify, so (a) every value is escaped
@@ -130,10 +199,16 @@ const CONFIG_COMMENTS = {
  * are then injected above matching top-level keys. It is a pure formatter and
  * not a second authority on config shape.
  *
+ * `notes` adds comment lines that depend on what generate found, such as
+ * which models are on the MLX runner. They go under the fixed comment of the
+ * same top-level key.
+ *
  * @param {Object} payload
+ * @param {Record<string, string[]>} [notes] - Extra comment lines by
+ *     top-level key.
  * @returns {string}
  */
-export function renderJsoncConfig(payload) {
+export function renderJsoncConfig(payload, notes = {}) {
     const json = JSON.stringify(payload, null, INDENT);
     const pad = " ".repeat(INDENT);
     // Match a top-level key only: exactly one indent, then "key":
@@ -143,11 +218,13 @@ export function renderJsoncConfig(payload) {
 
     for (const line of json.split("\n")) {
         const match = line.match(topLevelKey);
-        if (match && CONFIG_COMMENTS[match[1]]) {
+        const comments = match ? listComments(match[1], notes) : [];
+
+        if (comments.length > 0) {
             // Blank line between sections, but not right after the opening
             // brace.
             if (out[out.length - 1].trim() !== "{") out.push("");
-            for (const c of CONFIG_COMMENTS[match[1]]) {
+            for (const c of comments) {
                 out.push(`${pad}// ${c}`);
             }
         }
@@ -155,6 +232,34 @@ export function renderJsoncConfig(payload) {
     }
 
     return out.join("\n") + "\n";
+}
+
+/**
+ * Which runner serves each installed model, or no answer at all. A
+ * backend that cannot say costs only the notes about the MLX runner,
+ * so it is warned about and never stops a config from being written.
+ * An adapter with no such method has no runners to tell apart, which
+ * is an empty answer and nothing to warn about.
+ * @param {import("@saxby/core").BackendAdapter} adapter
+ * @param {string} url
+ * @returns {Promise<Map<string, string>>}
+ */
+export async function readRunners(adapter, url) {
+    if (typeof adapter.fetchRunners !== "function") {
+        return new Map();
+    }
+
+    try {
+        return await adapter.fetchRunners(url);
+    } catch (err) {
+        console.warn(
+            `⚠️  Could not read which runner serves each model ` +
+                `(${err.message}); the config will not say which models ` +
+                `need size_gib.`,
+        );
+
+        return new Map();
+    }
 }
 
 /**
@@ -330,6 +435,11 @@ export const generateCommand = new Command()
 
         // 4. Run Generator & Build Payload
         let configPayload;
+
+        //  Comment lines that depend on what the backend reports, by
+        //  top-level key (renderJsoncConfig).
+        const notes = {};
+
         try {
             // 4a. Get backend-specific data from the adapter
             const backendData = await selected.entry.generate(
@@ -427,6 +537,34 @@ export const generateCommand = new Command()
                 }
             }
 
+            //  size_gib is never written here: generate cannot work
+            //  out what a model on the MLX runner grows to, so it
+            //  says which models need one and leaves the number to
+            //  the operator.
+            const runners = await readRunners(
+                selected.entry.adapter,
+                targetUrl,
+            );
+
+            const mlxModels = listMlxModels(
+                uniqueModels,
+                runners,
+                selected.entry.adapter.canonicalName,
+            );
+
+            if (mlxModels.length > 0) {
+                console.log(
+                    `\n🧮 On Ollama's MLX runner: ${mlxModels.join(", ")}`,
+                );
+                console.log(
+                    `   The memory broker needs "size_gib" for each ` +
+                        `before saxby reserve runs a job beside it. ` +
+                        `See the catalog's comment in config.jsonc.`,
+                );
+            }
+
+            notes.catalog = describeMlxCatalog(mlxModels);
+
             // 4d. Semantic Fallback Prompts
             console.log("\n🧠 Configuring Embedded Semantic Fallback...");
 
@@ -487,6 +625,16 @@ export const generateCommand = new Command()
                         },
                     },
                 };
+
+                const embedderOnMlx = listMlxModels(
+                    [semanticModel],
+                    runners,
+                    selected.entry.adapter.canonicalName,
+                );
+
+                if (embedderOnMlx.length > 0) {
+                    notes.semantic = describeMlxEmbedder(semanticModel);
+                }
             }
 
             // 4d-ter. Prompt text in the decision log. Off unless asked:
@@ -582,7 +730,7 @@ export const generateCommand = new Command()
             Deno.exit(1);
         }
 
-        const jsoncString = renderJsoncConfig(configPayload);
+        const jsoncString = renderJsoncConfig(configPayload, notes);
 
         // 5. Output or Save
         if (options.stdout) {

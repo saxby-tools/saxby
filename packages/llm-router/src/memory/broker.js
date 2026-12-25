@@ -16,6 +16,10 @@
 //            Every forwarded load is still noted in the ledger, at
 //            its known size, until the backend lists the model: a
 //            load the backend has not listed yet is not free memory.
+//    sizes   a model counts at the larger of what the backend reports
+//            and its size_gib. A model on Ollama's MLX runner counts
+//            only once it has a size_gib: the backend's number for it
+//            may be only what the runner holds so far (isUnsized).
 //
 //  The gate is load-bearing: when the budget cannot be known, nothing
 //  is admitted. The log is not: every wait, admission, refusal,
@@ -26,7 +30,7 @@
 //  liveness, clock, sleep, log), so tests run it with no network, no
 //  processes and no real time.
 
-import { formatGib, gibToBytes } from "@saxby/core";
+import { formatGib, gibToBytes, RUNNER_MLX } from "@saxby/core";
 import { computeBudget, decideLoad, decideReservation } from "./budget.js";
 import { createLedger } from "./ledger.js";
 
@@ -37,6 +41,12 @@ const POLL_MS = 1000;
 //  of it. The probe starts two programs, so N waiters would otherwise
 //  cost 2N processes a second; the ceiling does not change that fast.
 const PROBE_REUSE_MS = POLL_MS;
+
+//  One answer about runners serves every waiter that polls within
+//  this long of it, as with the probe: the backend reads every
+//  installed model's manifest to give it. It is not kept longer,
+//  because a model can be pulled again on another runner at any time.
+const RUNNERS_REUSE_MS = POLL_MS;
 
 //  A load hold normally ends at the request's first byte. This only
 //  catches a hold some path forgot to release.
@@ -55,6 +65,13 @@ const STALE_READS = `a load finished during each of ${SETTLED_READS} ` +
 
 //  trackLoad sizes a model with no reading of the backend in hand.
 const NOTHING_LOADED = new Map();
+
+//  No runner is known for any model: for a backend that names none,
+//  and when it could not be asked.
+const NO_RUNNERS = new Map();
+
+//  trackLoad has no runner in hand either: it may not ask the backend.
+const NO_RUNNER = null;
 
 const MS_PER_S = 1000;
 
@@ -163,6 +180,28 @@ function listPinned(config, canonicalName) {
     return [...pinned].map(([model, sizeGib]) => ({ model, sizeGib }));
 }
 
+/**
+ * Every model the config names, with its size_gib where it has one:
+ * the catalog, then the active embedder. These are the models an
+ * operator can give a size, so they are the ones the broker can name
+ * as missing one before any of them loads.
+ */
+function listConfigured(config, canonicalName) {
+    const configured = new Map();
+
+    for (const [key, entry] of Object.entries(config.catalog)) {
+        configured.set(canonicalName(key), entry.size_gib);
+    }
+
+    if (config.semantic) {
+        const profile = config.semantic.profiles[config.semantic.active];
+
+        configured.set(canonicalName(profile.model), profile.size_gib);
+    }
+
+    return [...configured].map(([model, sizeGib]) => ({ model, sizeGib }));
+}
+
 function mapCatalogSizes(config, canonicalName) {
     const sizes = new Map();
 
@@ -177,16 +216,44 @@ function mapCatalogSizes(config, canonicalName) {
     return sizes;
 }
 
+/**
+ * The size_gib of every semantic profile's model, active or not. A
+ * profile that is not active is not pinned, but its model can still
+ * be loaded, by a client that asks for it or left over from before a
+ * switch, and the operator has said how big it is. Two profiles may
+ * name one model, to compare thresholds; the larger size is kept.
+ */
+function mapProfileSizes(config, canonicalName) {
+    const sizes = new Map();
+
+    if (!config.semantic) {
+        return sizes;
+    }
+
+    for (const profile of Object.values(config.semantic.profiles)) {
+        if (profile.size_gib === undefined) {
+            continue;
+        }
+
+        const model = canonicalName(profile.model);
+        const known = sizes.get(model) ?? 0;
+
+        if (known >= profile.size_gib) {
+            continue;
+        }
+
+        sizes.set(model, profile.size_gib);
+    }
+
+    return sizes;
+}
+
 //  size_gib is a floor under what the backend reports, not a stand-in
-//  that the first report replaces. Ollama books a model on its MLX
-//  runner at the runner's memory at load time, which leaves out the
-//  KV cache that grows with every conversation: the runner that
-//  panicked the reference machine on Oct. 30, 2026, was booked at
-//  16.9 GiB and held 78.8 (issue #45). The budget cannot see that
-//  growth, so the catalog's number is the one thing the operator can
-//  set that the budget will never count less than. A larger report
-//  still wins: a bigger size only makes the broker more careful. The
-//  source says which number was counted.
+//  that the first report replaces. The backend's number can be less
+//  than the model needs, and the catalog's number is the one thing
+//  the operator can set that the budget will never count less than. A
+//  larger report still wins: a bigger size only makes the broker more
+//  careful. The source says which number was counted.
 function floorSize(bytes, source, sizeGib) {
     if (sizeGib === undefined) {
         return { bytes, source };
@@ -201,11 +268,59 @@ function floorSize(bytes, source, sizeGib) {
     return { bytes: floor, source: "size_gib" };
 }
 
+//  True for a model nothing can size. For a model on Ollama's MLX
+//  runner, what the backend reports depends on its build (core,
+//  RUNNER_MLX). Stock Ollama reports the runner's last reading of
+//  what it holds: the weights right after a load, more as the KV
+//  cache grows with every conversation. The runner that panicked the
+//  reference machine on Oct. 30, 2026, was booked at 16.9 GiB when it
+//  loaded and held 78.8 (issue #45). That number is a reading, not a
+//  size: a job admitted beside a freshly loaded model is admitted
+//  into memory the model has yet to take, and a reading remembered
+//  from an earlier load is the same number, only older. A build with
+//  upstream's prediction reports the larger of the reading and a
+//  forecast made at load.
+//
+//  /api/ps reads the same on both, so nothing the broker reads says
+//  which kind of number this is, and it takes neither for a size, on
+//  either build. A patched build's /api/version carries a private
+//  build stamp, which names no capability and is not read.
+//
+//  The broker makes no estimate of its own: the backend does not
+//  report the attention layout a KV estimate needs
+//  (docs/memory-broker.md), and a rule of thumb in its place would be
+//  a guess the budget then trusts. So the only size for such a model
+//  is the one the operator sets, and with none the size is unknown,
+//  which admits nothing.
+//
+//  That is stricter than a backend which books a good prediction
+//  deserves. Whether to trust such a backend, and how to know it is
+//  one, is an open call, not something this function can settle.
+//
+//  A backend that names no runner makes this false for every model,
+//  and each is sized as before.
+function isUnsized(runner, sizeGib) {
+    if (runner !== RUNNER_MLX) {
+        return false;
+    }
+
+    return sizeGib === undefined;
+}
+
 /**
  * A model's size, best source first: loaded now, largest measured,
  * then the config's size_gib, which also floors the first two.
+ *
+ * A model on the MLX runner is sized only once it has a size_gib
+ * (isUnsized). With one, it is sized like any other: a reading above
+ * its size_gib still counts, since a bigger size only makes the
+ * broker more careful, but no reading ever stands in for it.
  */
-function sizeModel(model, sizeGib, loadedByName, sizes) {
+function sizeModel(model, sizeGib, runner, loadedByName, sizes) {
+    if (isUnsized(runner, sizeGib)) {
+        return { bytes: null, source: "unknown" };
+    }
+
     if (loadedByName.has(model)) {
         return floorSize(loadedByName.get(model), "loaded", sizeGib);
     }
@@ -270,7 +385,9 @@ export function createBroker(options) {
     //  every decision reads them fresh, so none sees half of each.
     let pinned = listPinned(config, backend.canonicalName);
     let pinnedNames = new Set(pinned.map((term) => term.model));
+    let configured = listConfigured(config, backend.canonicalName);
     let catalogSizes = mapCatalogSizes(config, backend.canonicalName);
+    let profileSizes = mapProfileSizes(config, backend.canonicalName);
     let upstreamUrl = options.upstreamUrl;
 
     let sweepTimer = null;
@@ -279,6 +396,9 @@ export function createBroker(options) {
 
     /** @type {{ atMs: number, promise: Promise<Object> } | null} */
     let probeReading = null;
+
+    /** @type {{ atMs: number, promise: Promise<Object> } | null} */
+    let runnersReading = null;
 
     //  ---- Reading the machine ---------------------------------------
 
@@ -310,13 +430,45 @@ export function createBroker(options) {
         }
     }
 
+    async function askRunners() {
+        //  A backend with no runners to tell apart leaves the method
+        //  out. That is "names no runner", not a read that failed, so
+        //  every model is sized as it was before runners were read.
+        if (typeof backend.fetchRunners !== "function") {
+            return { runners: NO_RUNNERS, runnersError: null };
+        }
+
+        try {
+            const runners = await backend.fetchRunners(upstreamUrl);
+
+            return { runners, runnersError: null };
+        } catch (err) {
+            return { runners: null, runnersError: err.message };
+        }
+    }
+
+    //  Which runner serves each installed model, loaded or not. A
+    //  pinned model counts while it is unloaded, and a load is judged
+    //  before the backend lists it, so /api/ps alone cannot say.
+    function readRunners() {
+        if (runnersReading !== null) {
+            if (now() - runnersReading.atMs < RUNNERS_REUSE_MS) {
+                return runnersReading.promise;
+            }
+        }
+
+        runnersReading = { atMs: now(), promise: askRunners() };
+
+        return runnersReading.promise;
+    }
+
     //  True when a hold ended since `mark` was taken (SETTLED_READS).
     function readWentStale(mark) {
         return ledger.holdReleases() !== mark;
     }
 
-    //  The probe starts two programs and the backend is one HTTP call;
-    //  run side by side they cost one wait instead of two. Read again
+    //  The probe starts two programs and the backend is two HTTP calls;
+    //  run side by side they cost one wait instead of three. Read again
     //  while a hold ends during the read, a bounded number of times.
     async function readMachine() {
         let staleReads = 0;
@@ -324,19 +476,25 @@ export function createBroker(options) {
         while (true) {
             const mark = ledger.holdReleases();
 
-            const [reading, residency] = await Promise.all([
+            const [reading, residency, inventory] = await Promise.all([
                 readProbe(),
                 readResidency(),
+                readRunners(),
             ]);
 
             if (!readWentStale(mark)) {
-                return { reading, ...residency };
+                return { reading, ...residency, ...inventory };
             }
 
             staleReads += 1;
 
             if (staleReads >= SETTLED_READS) {
-                return { reading, loaded: null, residencyError: STALE_READS };
+                return {
+                    reading,
+                    loaded: null,
+                    residencyError: STALE_READS,
+                    ...inventory,
+                };
             }
         }
     }
@@ -347,11 +505,120 @@ export function createBroker(options) {
         return new Map(loaded.map((model) => [model.name, model.bytes]));
     }
 
+    //  Each model's runner, by name, for whatever is sized by name: a
+    //  pinned model, a load the backend does not list yet, a model in
+    //  the config. The inventory says which runner a model is set to
+    //  load on; /api/ps says which one is holding it now, and wins for
+    //  a loaded model, since the two can differ.
+    //
+    //  The backend can list one name twice: a tag may hold a build
+    //  per runner, and each loaded build is a row of its own. When
+    //  those rows disagree MLX is kept, since it is the runner whose
+    //  number is no size, so the name is judged by the more careful
+    //  of the two.
+    function runnerMap(machine) {
+        const held = new Map();
+
+        for (const row of machine.loaded ?? []) {
+            //  A row that names no runner says nothing. It must not
+            //  hide what the inventory or another row said.
+            if (!row.runner) {
+                continue;
+            }
+
+            if (held.get(row.name) === RUNNER_MLX) {
+                continue;
+            }
+
+            held.set(row.name, row.runner);
+        }
+
+        return new Map([...(machine.runners ?? NO_RUNNERS), ...held]);
+    }
+
+    //  One model as the budget counts it, looked up by name: its
+    //  runner, its size and where the size came from.
+    function sizeTerm(model, sizeGib, loadedByName, runners) {
+        const runner = runners.get(model) ?? null;
+
+        return {
+            model,
+            runner,
+            ...sizeModel(model, sizeGib, runner, loadedByName, options.sizes),
+        };
+    }
+
+    //  The runner holding one /api/ps row: the one the row names, and
+    //  only when it names none, the one known for its name.
+    function runnerOfRow(row, runners) {
+        if (row.runner) {
+            return row.runner;
+        }
+
+        return runners.get(row.name) ?? null;
+    }
+
+    //  The size_gib the operator gave a loaded model that is not
+    //  pinned: its catalog entry's, or a semantic profile's, active
+    //  or not. Without the profiles, a loaded embedder whose profile
+    //  has a size_gib but is not the active one would be told to get
+    //  the size_gib it already has.
+    //
+    //  When both give one, the larger counts. Each is a floor, a
+    //  number the model is never to be counted below, and only the
+    //  larger keeps both promises. It is also never below the
+    //  catalog's, which is all that counted before.
+    //
+    //  Only a loaded row reads the profiles. There the number can only
+    //  raise the count, or stand where the MLX rule would have had
+    //  none. A load not yet listed is still sized by the catalog
+    //  alone, as before.
+    function sizeGibOfRow(row) {
+        const catalogGib = catalogSizes.get(row.name);
+        const profileGib = profileSizes.get(row.name);
+
+        if (catalogGib === undefined) {
+            return profileGib;
+        }
+
+        if (profileGib === undefined) {
+            return catalogGib;
+        }
+
+        return Math.max(catalogGib, profileGib);
+    }
+
+    //  One /api/ps row that is not pinned, as the budget counts it:
+    //  from the row itself, its own bytes and its own runner, and
+    //  never looked up by name. When the backend lists one name twice,
+    //  a lookup by name counts both rows at the last one's bytes and
+    //  judges both by the last one's runner, which undercounts the
+    //  pair and can skip the MLX rule for one of them.
+    function sizeRow(row, runners) {
+        const runner = runnerOfRow(row, runners);
+        const sizeGib = sizeGibOfRow(row);
+
+        if (isUnsized(runner, sizeGib)) {
+            return { model: row.name, runner, bytes: null, source: "unknown" };
+        }
+
+        return {
+            model: row.name,
+            runner,
+            ...floorSize(row.bytes, "loaded", sizeGib),
+        };
+    }
+
     //  Jobs, plus the holds for loads the backend does not list yet.
     //  A hold whose model the backend lists is counted as loaded and
     //  not again here; a pinned model's space is already held. A hold
     //  with no known size is an unknown term.
-    function reservedFrom(loadedByName) {
+    //
+    //  A hold's bytes were worked out when it was taken, on the path
+    //  that may not ask the backend, so with no runner in hand. Each
+    //  hold is judged here with the runners read for this decision:
+    //  bytes remembered from an MLX runner never count.
+    function reservedFrom(loadedByName, runners) {
         let reservedBytes = 0;
         const unknownLoads = [];
 
@@ -368,8 +635,15 @@ export function createBroker(options) {
                 continue;
             }
 
+            const runner = runners.get(hold.model) ?? null;
+
+            if (isUnsized(runner, catalogSizes.get(hold.model))) {
+                unknownLoads.push({ model: hold.model, runner });
+                continue;
+            }
+
             if (hold.bytes === null) {
-                unknownLoads.push(hold.model);
+                unknownLoads.push({ model: hold.model, runner });
                 continue;
             }
 
@@ -384,35 +658,31 @@ export function createBroker(options) {
     //  stale when a decision is made.
     function budgetFrom(machine) {
         const loadedByName = loadedMap(machine);
+        const runners = runnerMap(machine);
         const loaded = machine.loaded ?? [];
 
-        const pinnedTerms = pinned.map((term) => ({
-            model: term.model,
-            ...sizeModel(term.model, term.sizeGib, loadedByName, options.sizes),
-        }));
+        const pinnedTerms = pinned.map((term) =>
+            sizeTerm(term.model, term.sizeGib, loadedByName, runners)
+        );
 
         //  A pinned model is in pinnedTerms, floored there, and is
-        //  left out here so it counts once. Every other loaded model
-        //  is floored by its own size_gib (floorSize); a model the
-        //  catalog does not know keeps the backend's number.
+        //  left out here so it counts once. Every other loaded row is
+        //  counted on its own (sizeRow), floored by its model's
+        //  size_gib; a model the catalog does not know keeps the
+        //  backend's number, unless it is on the MLX runner, where
+        //  that number is no size and its bytes are null (isUnsized).
         const others = loaded
-            .filter((model) => !pinnedNames.has(model.name))
-            .map((model) => ({
-                model: model.name,
-                bytes: floorSize(
-                    model.bytes,
-                    "loaded",
-                    catalogSizes.get(model.name),
-                ).bytes,
-            }));
+            .filter((row) => !pinnedNames.has(row.name))
+            .map((row) => sizeRow(row, runners));
 
         return computeBudget({
             ...readCeiling(machine.reading, memory),
             marginBytes,
             pinned: pinnedTerms,
             loaded: others,
-            ...reservedFrom(loadedByName),
+            ...reservedFrom(loadedByName, runners),
             residencyError: machine.residencyError,
+            runnersError: machine.runnersError,
             usedBytes: machine.reading.usedBytes,
             usedSource: machine.reading.usedSource,
         });
@@ -653,14 +923,12 @@ export function createBroker(options) {
 
     //  ---- Model loads -----------------------------------------------
 
-    function describeTarget(name, loadedByName) {
-        const isPinned = pinnedNames.has(name);
+    function describeTarget(name, loadedByName, runners) {
         const sizeGib = catalogSizes.get(name);
 
         return {
-            model: name,
-            pinned: isPinned,
-            ...sizeModel(name, sizeGib, loadedByName, options.sizes),
+            pinned: pinnedNames.has(name),
+            ...sizeTerm(name, sizeGib, loadedByName, runners),
         };
     }
 
@@ -735,7 +1003,8 @@ export function createBroker(options) {
 
             //  Most requests while a job runs are for a model already
             //  loaded. One call to the backend settles those; the
-            //  probe runs only when there is a load to judge.
+            //  probe and the runners are read only when there is a
+            //  load to judge.
             const mark = ledger.holdReleases();
             const residency = await readResidency();
             const loadedByName = loadedMap(residency);
@@ -770,7 +1039,12 @@ export function createBroker(options) {
                 };
             }
 
-            const machine = { reading: await readProbe(), ...residency };
+            const [reading, inventory] = await Promise.all([
+                readProbe(),
+                readRunners(),
+            ]);
+
+            const machine = { reading, ...residency, ...inventory };
 
             if (!ledger.hasJobs()) {
                 continue;
@@ -791,7 +1065,8 @@ export function createBroker(options) {
             }
 
             const budget = budgetFrom(machine);
-            const target = describeTarget(name, loadedByName);
+            const runners = runnerMap(machine);
+            const target = describeTarget(name, loadedByName, runners);
             const decision = decideLoad(budget, target);
 
             if (decision.fits) {
@@ -871,8 +1146,13 @@ export function createBroker(options) {
      * gateLoad. The model is counted at its known size, the largest
      * measured with the catalog's size_gib as its floor, until the
      * backend lists it or the hold is released; with neither size it
-     * is counted as unknown, which makes a job wait. A model loading
-     * for another request shares its hold. A pinned model needs none.
+     * is counted as unknown, which makes a job wait. No runner is
+     * known on this path, so the hold's bytes say nothing about the
+     * MLX runner: every decision judges the hold again with the
+     * runners it reads, and counts a model on that runner with no
+     * size_gib as unknown whatever the hold says (reservedFrom). A
+     * model loading for another request shares its hold. A pinned
+     * model needs none.
      * @param {string} model - The model the request will be sent to.
      * @param {{ requestId: string }} context
      * @returns {{ release: () => void } | null}
@@ -899,6 +1179,7 @@ export function createBroker(options) {
         const size = sizeModel(
             name,
             catalogSizes.get(name),
+            NO_RUNNER,
             NOTHING_LOADED,
             options.sizes,
         );
@@ -1035,11 +1316,45 @@ export function createBroker(options) {
     function reconfigure(next) {
         pinned = listPinned(next, backend.canonicalName);
         pinnedNames = new Set(pinned.map((term) => term.model));
+        configured = listConfigured(next, backend.canonicalName);
         catalogSizes = mapCatalogSizes(next, backend.canonicalName);
+        profileSizes = mapProfileSizes(next, backend.canonicalName);
         upstreamUrl = next.upstream_url;
+
+        //  The runners in hand came from the old address.
+        runnersReading = null;
     }
 
     //  ---- Reading the state -----------------------------------------
+
+    //  Every model the config names that is on the MLX runner with no
+    //  size_gib, loaded or not, so the gap can be shown before a job
+    //  meets it. `pinned` and `loaded` say whether it is refusing jobs
+    //  now: a pinned one always is, any other only while it is loaded.
+    //  A model outside the config shows only while it is loaded, in
+    //  the budget's own unknowns.
+    function listUnsized(machine) {
+        const loadedByName = loadedMap(machine);
+        const runners = runnerMap(machine);
+        const unsized = [];
+
+        for (const entry of configured) {
+            const runner = runners.get(entry.model) ?? null;
+
+            if (!isUnsized(runner, entry.sizeGib)) {
+                continue;
+            }
+
+            unsized.push({
+                model: entry.model,
+                runner,
+                pinned: pinnedNames.has(entry.model),
+                loaded: loadedByName.has(entry.model),
+            });
+        }
+
+        return unsized;
+    }
 
     async function snapshot() {
         const machine = await readMachine();
@@ -1048,6 +1363,7 @@ export function createBroker(options) {
             budget: budgetFrom(machine),
             jobs: ledger.jobs(),
             holds: ledger.holds(),
+            unsized: listUnsized(machine),
         };
     }
 

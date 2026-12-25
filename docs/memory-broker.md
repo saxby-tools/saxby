@@ -104,25 +104,82 @@ unloads it. That includes models loaded straight through Ollama, by
 clients that skip Saxby.
 
 **A loaded model is counted at the larger of what the backend reports
-and its `size_gib`.** Pinned or not, in the catalog or in the
-embedder's profile. A model the config gives no size keeps the
-backend's number. A larger report always wins, since a bigger size
-only makes the broker more careful; a smaller one never lowers the
-count, because the backend's number can be wrong in the one direction
-that matters.
+and its `size_gib`.** Pinned or not. The `size_gib` is the model's
+catalog entry's or, for an embedder, a semantic profile's: the active
+profile's always, and any other profile's while its model is loaded.
+When two give a size for one loaded model that is not pinned, two
+profiles or a profile and a catalog entry, the larger counts. A model
+the config gives no size keeps the backend's number. A larger
+report always wins, since a bigger size only makes the broker more
+careful; a smaller one never lowers the count, because the backend's
+number can be less than the model needs.
 
-For a model on Ollama's MLX runner, it is. Ollama books such a model
-at the runner's memory at load time, which is the weights, and never
-asks again. The KV cache then grows with every conversation, and
+When the backend lists one name twice, which Ollama can do for a tag
+that holds a build per runner, each row is counted on its own. A
+pinned model is still counted once, from one of its rows.
+
+**A model on Ollama's MLX runner is sized by `size_gib` alone.** What
+Ollama reports for such a model depends on the build:
+
+- **Stock Ollama reports the runner's last reading of what it
+  holds.** It asks the runner each time `/api/ps` is called and keeps
+  the last answer that came back, so a runner too busy to answer
+  leaves an older number in place. Right after a load the reading is
+  the weights. The KV cache then grows with every conversation. That
+  is a reading, not a size: a job that asks beside a freshly loaded
+  model would be let into memory the model has yet to take.
+- **A build with upstream pull request
+  [19419](https://github.com/ollama/ollama/pull/19419) reports the
+  larger of that reading and a prediction** made when the model
+  loads: the weights, the KV cache at the context it serves, the
+  state of its recurrent layers and a budget for cached prefixes. It
+  leaves out the runner's compute buffers and MLX's own allocator
+  cache. The pull request is not merged. The reference machine's
+  build carries it as a patch.
+
+Both are read from the code, Ollama's source at v0.40.25 and the pull
+request's patch. Neither has been watched on a loaded model.
+
+On Oct. 30, 2026, before that prediction existed, a model booked at
+16.9 GiB when it loaded held 78.8 GiB when the reference machine
+panicked ([#45](https://github.com/saxby-tools/saxby/issues/45)).
 MLX's memory is pageable, so the Mac's wired-memory probe does not
-see it either. On Oct. 30, 2026, a model booked at 16.9 GiB held
-78.8 GiB when the reference machine panicked. The real fix is
-upstream: Ollama booking an honest size, which the broker would
-inherit with no change. Until then, a well-set `size_gib` and this
-floor are what keep a job out of memory the model is already using
-([#45](https://github.com/saxby-tools/saxby/issues/45)). Set it to
-the model's size at the context length it is loaded with, not to the
-weights alone.
+see it either.
+
+**`/api/ps` reads the same on both kinds of build, so nothing Saxby
+reads says which kind of number it got.** A patched build's
+`/api/version` does carry a private build stamp, but a stamp names no
+capability, and Saxby does not read it. So Saxby takes neither number
+for the model's size, and asks for `size_gib` on both kinds of build.
+On one that books a prediction, that is stricter than its number may
+deserve; it is the price of not being able to tell. Saxby makes no
+estimate of its own either: Ollama does not report the attention
+layout one needs for these models, and a ratio in its place would be
+a guess the budget then trusts. The broker's own rule applies
+instead:
+
+- **With no `size_gib`, the model's size is unknown**, wherever it
+  would count: pinned, loaded or loading. An unknown admits nothing,
+  so jobs are refused while such a model is pinned or loaded. The
+  refusal names the model, says why and says to give it `size_gib`. A
+  size remembered from an earlier load does not stand in for it: that
+  is the same reading, only older.
+- **With `size_gib`, it is sized like any other model.** The larger
+  of what the backend reports and `size_gib` wins.
+
+Set `size_gib` to the most the model holds at the context length it
+is loaded with, not to the weights alone. Saxby cannot tell you that
+number, and cannot check the one you set. What Ollama reports after a
+long conversation is the least to set, not the answer: on Oct. 30
+the runner's own log gave a peak of 44.5 GiB, and the process held
+78.8. Err high. A `size_gib` that is too large only makes the broker
+more careful.
+
+Which runner a model is on comes from the backend. Ollama has named
+it since v0.40.0, for loaded models on `/api/ps` and for every
+installed model on `/api/tags`. A backend that does not name it, such
+as an older Ollama, is budgeted as before: at the larger of its
+number and `size_gib`, with no check for MLX.
 
 **A request that can never fit is refused at once.** If N is more
 than the ceiling minus the margin and the pinned models, waiting
@@ -132,20 +189,31 @@ would not help, so there is no wait.
 nothing is admitted. The refusal says which term:
 
 - the ceiling cannot be measured (see [Platforms](#platforms))
-- the backend did not answer `/api/ps`
+- the backend did not answer `/api/ps`, or `/api/tags`, which says
+  which runner serves each model
 - a pinned model has no known size
+- a model on the MLX runner has no `size_gib`, and is pinned, loaded
+  or loading
 - a model Saxby is loading has no known size
 
-The first and the third are config gaps: waiting cannot fill them, so
-a job is refused at once rather than after `wait_timeout_s`. The
-second may clear on the next poll, and the fourth ends with the
-request that is loading the model, so a job waits for those.
+A ceiling that cannot be measured and a pinned model with no size,
+on any runner, are config gaps: waiting cannot fill them, so a job is
+refused at once rather than after `wait_timeout_s`. The rest may
+clear in time, so a job waits for them. The backend may answer on the
+next poll, a loaded model goes when the backend unloads it, and a
+load ends with its request.
 
 The current budget, in bytes:
 
 ```bash
 curl -s http://127.0.0.1:11435/saxby/v1/reservations
 ```
+
+The same answer lists, under `needs_size_gib`, each catalog model and
+the active embedder that is on the MLX runner with no `size_gib`,
+loaded or not. The gap can be read there before a job is refused for
+it. When the backend does not answer `/api/tags`, the list holds only
+the ones `/api/ps` shows loaded on that runner.
 
 ## Pinned models
 
@@ -177,6 +245,10 @@ A pinned model's size comes from, in order:
 it is counted at `size_gib`, as for any loaded model
 ([The budget](#the-budget)).
 
+A pinned model on Ollama's MLX runner is the exception. The first two
+are readings of that runner, not sizes, so only the third sizes it,
+and with no `size_gib` every job is refused.
+
 Only a whole load is a measurement. When memory is tight, Ollama
 spills layers to the CPU, and the GPU part it reports then is less
 than the model needs to load whole; remembering it would undercount
@@ -195,9 +267,10 @@ unusually large load inflates the number instead, which errs the safe
 way: a bigger size only makes the broker more careful.
 
 Sizes from the backend are kept in the decision log's file, in the
-table `model_sizes`, so a saxbyd restart does not forget them. They
-are read at boot, so to start over, stop saxbyd, clear the table,
-and start it again:
+table `model_sizes`, so a saxbyd restart does not forget them. A row
+from the MLX runner is kept too, and counts only above that model's
+`size_gib`, never in its place. They are read at boot, so to start
+over, stop saxbyd, clear the table, and start it again:
 
 ```bash
 sqlite3 ~/.config/saxby/decision-log.db "DELETE FROM model_sizes;"
@@ -218,6 +291,17 @@ That fixes itself the first time the model loads whole. Set
 wins, since the real size grows with the context length the backend
 loads; a smaller one does not, so `size_gib` is the least the model
 is ever counted at, loaded or not.
+
+A model on the MLX runner with no `size_gib` is named at boot too,
+and no load fixes it. Pinned or loaded, it is a warning, since jobs
+are refused now. Otherwise it is a note, since nothing is refused
+until it loads:
+
+```
+   on Ollama's MLX runner with no size_gib: qwen3.8:27b
+   jobs are refused while one of them is loaded; give each size_gib (docs/memory-broker.md)
+⚠️  Jobs will be refused until this is fixed: pinned model 'gemma4:31b' is on Ollama's MLX runner and has no size_gib: what Ollama reports for that runner may be only what it holds so far; give it size_gib in the config, sized at the context length it is loaded with
+```
 
 ## Model loads
 
@@ -247,7 +331,11 @@ A real one, from a test with a 5-second wait:
 
 A model's size is the larger of the biggest whole load the backend
 has reported for it and the catalog's `size_gib`, as for a pinned
-model. A model with neither waits until no job is held.
+model. A model with neither waits until no job is held. So does a
+model on the MLX runner with no `size_gib`, whatever the backend has
+reported for it: its load waits while a job holds memory, and the 503
+says why and what to set. A model that is already loaded always
+passes, and so does a pinned one.
 
 `saxby/<model>` bypass requests and raw model names are checked the
 same way. They load models too.
@@ -299,7 +387,8 @@ arrives while a model is still loading could be admitted into its
 space. The hold costs no call to the backend: the model is counted
 at the larger of the size the backend last reported for it and its
 `size_gib`. With neither, its size is unknown, and a job waits until
-the hold ends. A pinned model needs no hold; its space is already held.
+the hold ends. The same goes for a model on the MLX runner with no
+`size_gib`. A pinned model needs no hold; its space is already held.
 
 A second request for the same model, while it is still loading,
 joins that hold rather than adding one: the backend loads the model
@@ -516,8 +605,25 @@ means saxbyd restarted.
 
 `DELETE /saxby/v1/reservations/:id` releases.
 
-`GET /saxby/v1/reservations` returns `budget`, `reservations` and
-`holds`.
+`GET /saxby/v1/reservations` returns `budget`, `reservations`,
+`holds` and `needs_size_gib`.
+
+Each model in the budget's `pinned` and `loaded` lists carries the
+`runner` the backend names for it, and its `bytes` are `null` when
+its size is unknown; `unknowns` then says why. `needs_size_gib` names
+each catalog model and the active embedder that is on the MLX runner
+with no `size_gib`. `pinned` and `loaded` say whether one is refusing
+jobs now:
+
+```json
+{
+    "model": "qwen3.8:27b",
+    "runner": "mlx",
+    "pinned": false,
+    "loaded": false,
+    "reason": "'qwen3.8:27b' is on Ollama's MLX runner and has no size_gib: what Ollama reports for that runner may be only what it holds so far; give it size_gib in the config, sized at the context length it is loaded with"
+}
+```
 
 ## The log
 
@@ -603,14 +709,29 @@ the environment, so an MLX job sets it from `SAXBY_RESERVED_BYTES`
   mflux and mlx-lm do not make it. The call has not yet been run
   under a reservation with a small cap.
   [Issue #34](https://github.com/saxby-tools/saxby/issues/34).
-- **An MLX model's growth is not measured.** A model on Ollama's MLX
-  runner is counted at the larger of Ollama's number and its
-  `size_gib`, never less. What is still not counted is what neither
-  knows: the KV cache the runner grows after load, which Ollama does
-  not report and the wired-memory probe does not see. A model with no
-  `size_gib` is counted at Ollama's number alone. The fix is upstream,
-  an honest booked size from Ollama; Saxby inherits it with no change.
+- **An MLX model's size is yours to set, and Saxby cannot check it.**
+  A model on Ollama's MLX runner counts only once it has a
+  `size_gib`, and then at the larger of that and Ollama's number
+  ([The budget](#the-budget)). A `size_gib` that is too low, such as
+  the weights alone, still lets a job into memory the model will grow
+  into, and nothing measures what the runner grows to: stock Ollama
+  reports its last reading, and the wired-memory probe does not see
+  MLX's pageable memory. Saxby asks for `size_gib` even on a build of
+  Ollama that books a prediction, because `/api/ps` does not say
+  which kind of number it reports. The check is not made at all on a
+  backend that does not name the runner, such as Ollama before
+  v0.40.0.
   [Issue #45](https://github.com/saxby-tools/saxby/issues/45).
+- **A model outside the config has nowhere to carry a `size_gib`.**
+  Jobs are refused while one is loaded on the MLX runner, until it
+  unloads or is given a size. For a chat model that is a catalog
+  entry. For an embedder, which never goes in the catalog, it is a
+  semantic profile, and not only the active one: any profile's
+  `size_gib` counts while its model is loaded. Before the model
+  loads, a profile that is not active sizes nothing. A load of its
+  model through Saxby is then judged by the catalog alone, so on the
+  MLX runner it waits while a job holds memory, and the reason says
+  it has no `size_gib`.
 - **Waiters are not in line.** Each waiting job or load checks again
   once a second. A big job can be passed by smaller ones that fit
   sooner. [Issue #35](https://github.com/saxby-tools/saxby/issues/35).

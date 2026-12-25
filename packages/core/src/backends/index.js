@@ -9,9 +9,9 @@
 //  The interactive wizards stay in the CLI, beside the prompts they
 //  use (packages/cli/src/adapters/index.js).
 
-import { OllamaAdapter } from "./ollama.js";
+import { OllamaAdapter, RUNNER_MLX } from "./ollama.js";
 
-export { OllamaAdapter };
+export { OllamaAdapter, RUNNER_MLX };
 
 /**
  * @typedef {Object} ModelDetails
@@ -26,6 +26,8 @@ export { OllamaAdapter };
  * @property {number} bytes - GPU memory the loaded model holds
  * @property {boolean} partial - True when part of the model sits in
  *     CPU memory, so `bytes` is less than a whole load needs
+ * @property {string | null} runner - The backend's name for the
+ *     runner holding the model, or null when it does not say
  */
 
 /**
@@ -46,6 +48,12 @@ export { OllamaAdapter };
  * @property {(url?: string) => Promise<LoadedModel[]>} fetchResidency -
  *     What is loaded now and how big. Throws when the backend cannot
  *     be asked; an empty array means nothing is loaded.
+ * @property {(url?: string) => Promise<Map<string, string>>}
+ *     [fetchRunners] - Which runner serves each installed model, by
+ *     canonical name, loaded or not. Throws when the backend cannot be
+ *     asked; a model it names no runner for is left out. Optional: a
+ *     backend with no runners to tell apart leaves the method out,
+ *     and callers read that as an empty answer, never as a failure.
  */
 
 /**

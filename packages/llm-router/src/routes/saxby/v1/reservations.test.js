@@ -8,15 +8,20 @@ import { registerReservationRoutes } from "./reservations.js";
 //  A real broker over fake surroundings, served by Hono in memory: no
 //  port, no backend, no processes. 96 - 8 - 26 pinned = 62 GiB free,
 //  with nothing else loaded. Waits are zero so a refusal is instant.
+//
+//  The backend names no runner and holds nothing unless a test passes
+//  its own catalog, runners or loaded models.
 
 const WRAPPER = 4242;
 const CHILD = 4243;
 const PATH = "/saxby/v1/reservations";
 
-function app() {
+const CATALOG = { "gemma4:31b-128k": { pinned: true, size_gib: 26 } };
+
+function app(options = {}) {
     const broker = createBroker({
         config: {
-            catalog: { "gemma4:31b-128k": { pinned: true, size_gib: 26 } },
+            catalog: options.catalog ?? CATALOG,
             memory: {
                 margin_gib: 8,
                 wait_timeout_s: 0,
@@ -34,7 +39,8 @@ function app() {
         },
         backend: {
             canonicalName: (name) => name,
-            fetchResidency: () => Promise.resolve([]),
+            fetchResidency: () => Promise.resolve(options.loaded ?? []),
+            fetchRunners: () => Promise.resolve(options.runners ?? new Map()),
         },
         upstreamUrl: "http://ollama.test",
         isAlive: (pid) => Promise.resolve(pid === WRAPPER || pid === CHILD),
@@ -182,4 +188,98 @@ Deno.test("reservations — the list shows budget and ledger", async () => {
     assertEquals(body.budget.reserved_bytes, gibToBytes(2));
     assertEquals(body.budget.free_bytes, gibToBytes(60));
     assertEquals(body.holds, []);
+    assertEquals(body.needs_size_gib, []);
+});
+
+//  =====================================================================
+//  Models on the MLX runner with no size_gib
+//  =====================================================================
+//  The backend's number for such a model is not a size (issue #45), so
+//  the list names each one the config holds, with the reason a refused
+//  job would get, before any job has asked.
+
+const BARE = "fixture-bare:27b";
+const SIZED = "fixture-sized:27b";
+
+const MLX_CATALOG = {
+    [BARE]: { pinned: false },
+    [SIZED]: { pinned: false, size_gib: 44 },
+    "fixture-gguf:7b": { pinned: false },
+};
+
+const MLX_RUNNERS = new Map([
+    [BARE, "mlx"],
+    [SIZED, "mlx"],
+    ["fixture-gguf:7b", "llamacpp"],
+]);
+
+const BARE_REASON = `'${BARE}' is on Ollama's MLX runner and has no ` +
+    `size_gib: what Ollama reports for that runner may be only what ` +
+    `it holds so far; give it size_gib in the config, sized at the ` +
+    `context length it is loaded with`;
+
+Deno.test("reservations — the list names what needs size_gib", async () => {
+    const server = app({ catalog: MLX_CATALOG, runners: MLX_RUNNERS });
+
+    const res = await server.request(PATH);
+    const body = await res.json();
+
+    //  Not loaded and not pinned, so nothing is refused yet...
+    assertEquals(body.budget.unknowns, []);
+    assertEquals(body.budget.free_bytes, gibToBytes(96 - 8));
+
+    //  ...and the operator can already see what will be.
+    assertEquals(body.needs_size_gib, [{
+        model: BARE,
+        runner: "mlx",
+        pinned: false,
+        loaded: false,
+        reason: BARE_REASON,
+    }]);
+});
+
+Deno.test("reservations — a loaded one shows in the budget", async () => {
+    const server = app({
+        catalog: MLX_CATALOG,
+        runners: MLX_RUNNERS,
+        loaded: [{
+            name: BARE,
+            bytes: gibToBytes(17),
+            partial: false,
+            runner: "mlx",
+        }],
+    });
+
+    const res = await server.request(PATH);
+    const body = await res.json();
+
+    assertEquals(body.budget.free_bytes, null);
+    assertEquals(body.budget.loaded, [{
+        model: BARE,
+        runner: "mlx",
+        bytes: null,
+        source: "unknown",
+    }]);
+    assertEquals(body.budget.unknowns.length, 1);
+    assertStringIncludes(body.budget.unknowns[0], `'${BARE}' is loaded on`);
+    assertEquals(body.needs_size_gib[0].loaded, true);
+});
+
+Deno.test("reservations — a job refused for it gets the reason", async () => {
+    const server = app({
+        catalog: { [BARE]: { pinned: true } },
+        runners: MLX_RUNNERS,
+    });
+
+    const got = await reserve(server);
+
+    assertEquals(got.status, 503);
+    assertEquals(got.body.error.code, "memory_unavailable");
+    assertStringIncludes(got.body.error.message, `pinned model ${BARE_REASON}`);
+    assertEquals(got.body.budget.pinned, [{
+        model: BARE,
+        runner: "mlx",
+        bytes: null,
+        source: "unknown",
+    }]);
 });

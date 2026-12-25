@@ -9,6 +9,10 @@ import { createSizeCache } from "./sizes.js";
 //  Everything the broker touches is faked: the probe, the backend, the
 //  pids, the clock and sleep. A wait of ten seconds runs instantly.
 //
+//  The backend names no runner unless a test says so, like an Ollama
+//  older than v0.40.0, so every test above "A model on the MLX runner"
+//  also shows that such a backend is budgeted as it always was.
+//
 //  The budget, shaped like the M5 Max with round sizes:
 //
 //    ceiling 96 - margin 8 - pinned 31 - loaded 25 = 32 GiB free
@@ -54,6 +58,7 @@ function canonicalName(name) {
 function harness(options = {}) {
     let ms = 0;
     let residency = options.loaded ?? [QWEN];
+    let runners = options.runners ?? new Map();
 
     const alive = options.alive ?? new Map([[WRAPPER, true]]);
     const events = [];
@@ -61,9 +66,19 @@ function harness(options = {}) {
     const sleeps = [];
 
     let residencyReads = 0;
+    let runnerReads = 0;
 
     const backend = {
         canonicalName,
+        fetchRunners: () => {
+            runnerReads += 1;
+
+            if (runners instanceof Error) {
+                return Promise.reject(runners);
+            }
+
+            return Promise.resolve(runners);
+        },
         fetchResidency: () => {
             residencyReads += 1;
 
@@ -82,6 +97,12 @@ function harness(options = {}) {
             return Promise.resolve(answer);
         },
     };
+
+    //  An adapter for a backend with no runners to tell apart has no
+    //  such method at all.
+    if (options.noRunnerMethod) {
+        delete backend.fetchRunners;
+    }
 
     let probeReads = 0;
 
@@ -129,11 +150,15 @@ function harness(options = {}) {
         setLoaded: (models) => {
             residency = models;
         },
+        setRunners: (next) => {
+            runners = next;
+        },
         advance: (by) => {
             ms += by;
         },
         probeReads: () => probeReads,
         residencyReads: () => residencyReads,
+        runnerReads: () => runnerReads,
     };
 
     return control;
@@ -760,10 +785,8 @@ Deno.test("track — a gated load joins a forwarded hold", async () => {
 //  The size_gib floor
 //  =====================================================================
 //  A loaded model is counted at the larger of what the backend reports
-//  and its size_gib. Ollama books a model on its MLX runner at the
-//  runner's memory at load time, and the KV cache then grows past it
-//  (issue #45). Nothing pinned here but the embedder, 1 GiB, so free
-//  is 96 - 8 - 1 - loaded.
+//  and its size_gib, whatever runner it is on. Nothing pinned here but
+//  the embedder, 1 GiB, so free is 96 - 8 - 1 - loaded.
 
 const MLX = "fixture-mlx:27b";
 
@@ -826,6 +849,7 @@ Deno.test("floor — a pinned model under its floor counts once", async () => {
 
     assertEquals(budget.pinned[0], {
         model: MLX,
+        runner: null,
         bytes: gibToBytes(44),
         source: "size_gib",
     });
@@ -867,6 +891,1049 @@ Deno.test("floor — a remembered size is floored, not the row", async () => {
     assertEquals(admit.event, "admit");
     assertEquals(admit.bytes, gibToBytes(44));
     assertStringIncludes(admit.reason, "needs 44.0 GiB");
+});
+
+//  =====================================================================
+//  A model on the MLX runner
+//  =====================================================================
+//  For a model on Ollama's MLX runner, a stock backend reports the
+//  runner's last reading of what it holds: the weights right after a
+//  load, and more as its cache fills (issue #45). That is a reading,
+//  not a size, and nothing says whether a backend reports more than
+//  that. So such a model is sized by its size_gib alone, and with
+//  none its size is unknown wherever it would count.
+//
+//  Two fixture models, both on the MLX runner: MLX has a size_gib of
+//  44, BARE has none. Nothing is pinned but the embedder, 1 GiB.
+
+const BARE = "fixture-bare:27b";
+const EMBEDDER = "bge-m3:latest";
+
+const MLX_RUNNERS = new Map([[MLX, "mlx"], [BARE, "mlx"]]);
+
+const UNSIZED_WHY = "what Ollama reports for that runner may be only " +
+    "what it holds so far";
+
+const UNSIZED_FIX = "give it size_gib in the config, sized at the " +
+    "context length it is loaded with";
+
+function onMlx(name, gib) {
+    return { name, bytes: gibToBytes(gib), partial: false, runner: "mlx" };
+}
+
+function bareHarness(options = {}) {
+    const { config, ...rest } = options;
+
+    return harness({
+        config: {
+            catalog: {
+                [MLX]: { pinned: false, size_gib: 44 },
+                [BARE]: { pinned: false },
+            },
+            ...config,
+        },
+        runners: MLX_RUNNERS,
+        loaded: [],
+        ...rest,
+    });
+}
+
+function remembered(model, gib) {
+    return createSizeCache({
+        rows: [{
+            model,
+            bytes: gibToBytes(gib),
+            measuredAt: "2026-10-30T00:00:00.000Z",
+        }],
+    });
+}
+
+Deno.test("mlx — loaded with no size_gib, free is unknown", async () => {
+    const { broker } = bareHarness({ loaded: [onMlx(BARE, 17)] });
+
+    const { budget } = await broker.snapshot();
+
+    assertEquals(budget.freeBytes, null);
+    assertEquals(budget.loadedBytes, 0);
+    assertEquals(budget.loaded, [{
+        model: BARE,
+        runner: "mlx",
+        bytes: null,
+        source: "unknown",
+    }]);
+    assertEquals(budget.unknowns, [
+        `'${BARE}' is loaded on Ollama's MLX runner and has no ` +
+        `size_gib: ${UNSIZED_WHY}; ${UNSIZED_FIX}`,
+    ]);
+});
+
+Deno.test("mlx — a job beside it waits, then hears the fix", async () => {
+    const { broker, events, sleeps } = bareHarness({
+        loaded: [onMlx(BARE, 17)],
+    });
+
+    //  The 17 GiB the backend reports would have let this in.
+    const got = await reserve(broker, 1);
+
+    assertEquals(got.admitted, false);
+    assertEquals(got.budget.freeBytes, null);
+
+    //  It is waited on: the model may unload within the wait.
+    assert(sleeps.length > 0);
+    assertEquals(kinds(events), ["job:wait", "job:refuse"]);
+
+    assertStringIncludes(got.reason, "waited 10 s");
+    assertStringIncludes(got.reason, `'${BARE}' is loaded on Ollama's MLX`);
+    assertStringIncludes(got.reason, UNSIZED_WHY);
+    assertStringIncludes(got.reason, UNSIZED_FIX);
+});
+
+Deno.test("mlx — the job runs once the model unloads", async () => {
+    const control = bareHarness({
+        loaded: [onMlx(BARE, 17)],
+        onSleep: (count) => {
+            if (count === 2) {
+                control.setLoaded([]);
+            }
+        },
+    });
+
+    const got = await reserve(control.broker, 1);
+
+    assert(got.admitted);
+    assertEquals(got.waitedMs, 2000);
+});
+
+Deno.test("mlx — with size_gib it is sized as before", async () => {
+    const under = bareHarness({ loaded: [onMlx(MLX, 17)] });
+    const over = bareHarness({ loaded: [onMlx(MLX, 50)] });
+
+    const low = (await under.broker.snapshot()).budget;
+    const high = (await over.broker.snapshot()).budget;
+
+    assertEquals(low.loaded, [{
+        model: MLX,
+        runner: "mlx",
+        bytes: gibToBytes(44),
+        source: "size_gib",
+    }]);
+    assertEquals(low.freeBytes, gibToBytes(96 - 8 - 1 - 44));
+
+    assertEquals(high.loaded[0].bytes, gibToBytes(50));
+    assertEquals(high.loaded[0].source, "loaded");
+    assertEquals(high.unknowns, []);
+});
+
+Deno.test("mlx — pinned with no size_gib refuses at once", async () => {
+    const pinnedBare = { catalog: { [BARE]: { pinned: true } } };
+
+    const unloaded = bareHarness({ config: pinnedBare });
+    const loaded = bareHarness({
+        config: pinnedBare,
+        loaded: [onMlx(BARE, 17)],
+    });
+
+    for (const control of [unloaded, loaded]) {
+        const got = await reserve(control.broker, 1);
+
+        assertEquals(got.admitted, false);
+
+        //  A config gap: waiting cannot fill it.
+        assertEquals(control.sleeps.length, 0);
+        assertStringIncludes(
+            got.reason,
+            `pinned model '${BARE}' is on Ollama's MLX runner and has ` +
+                `no size_gib: ${UNSIZED_WHY}; ${UNSIZED_FIX}`,
+        );
+
+        //  Loading it once would measure nothing, so it is not offered.
+        assert(!got.reason.includes("load it once"));
+    }
+});
+
+Deno.test("mlx — a remembered reading is not its size", async () => {
+    const pinnedBare = { catalog: { [BARE]: { pinned: true } } };
+
+    //  A row an earlier saxbyd kept from the MLX runner: 17 GiB.
+    const onMlxRunner = bareHarness({
+        config: pinnedBare,
+        sizes: remembered(BARE, 17),
+    });
+
+    const told = (await onMlxRunner.broker.snapshot()).budget;
+
+    assertEquals(told.pinned[0], {
+        model: BARE,
+        runner: "mlx",
+        bytes: null,
+        source: "unknown",
+    });
+    assertEquals(told.freeBytes, null);
+
+    //  The same row, from a backend that names no runner: as before.
+    const notTold = bareHarness({
+        config: pinnedBare,
+        sizes: remembered(BARE, 17),
+        runners: new Map(),
+    });
+
+    const asBefore = (await notTold.broker.snapshot()).budget;
+
+    assertEquals(asBefore.pinned[0], {
+        model: BARE,
+        runner: null,
+        bytes: gibToBytes(17),
+        source: "measured",
+    });
+    assertEquals(asBefore.freeBytes, gibToBytes(96 - 8 - 17 - 1));
+});
+
+Deno.test("mlx — a reading above size_gib still counts", async () => {
+    const { broker } = bareHarness({
+        config: { catalog: { [MLX]: { pinned: true, size_gib: 44 } } },
+        sizes: remembered(MLX, 50),
+    });
+
+    const { budget } = await broker.snapshot();
+
+    assertEquals(budget.pinned[0], {
+        model: MLX,
+        runner: "mlx",
+        bytes: gibToBytes(50),
+        source: "measured",
+    });
+});
+
+Deno.test("mlx — the embedder's profile is sized the same way", async () => {
+    const runners = new Map([[EMBEDDER, "mlx"]]);
+
+    //  No size_gib in the profile, and a reading remembered from the
+    //  MLX runner that must not stand in for one.
+    const bare = harness({
+        config: {
+            semantic: {
+                active: "bge-m3",
+                profiles: { "bge-m3": { model: "bge-m3" } },
+            },
+        },
+        sizes: remembered(EMBEDDER, 1),
+        runners,
+    });
+
+    const got = await reserve(bare.broker, 1);
+
+    assertEquals(got.admitted, false);
+    assertEquals(bare.sleeps.length, 0);
+    assertStringIncludes(
+        got.reason,
+        `pinned model '${EMBEDDER}' is on Ollama's MLX runner`,
+    );
+
+    //  With its profile's size_gib, 1 GiB, the fixture's usual budget.
+    const sized = harness({ runners });
+
+    assert((await reserve(sized.broker, 1)).admitted);
+});
+
+Deno.test("mlx — another runner is sized as before", async () => {
+    const { broker } = bareHarness({
+        loaded: [{ name: BARE, bytes: gibToBytes(17), runner: "llamacpp" }],
+        runners: new Map([[BARE, "ggml"]]),
+    });
+
+    const { budget } = await broker.snapshot();
+
+    assertEquals(budget.loaded, [{
+        model: BARE,
+        runner: "llamacpp",
+        bytes: gibToBytes(17),
+        source: "loaded",
+    }]);
+    assertEquals(budget.freeBytes, gibToBytes(96 - 8 - 1 - 17));
+});
+
+Deno.test("mlx — a backend naming no runner is sized as before", async () => {
+    const { broker } = bareHarness({
+        loaded: [{ name: BARE, bytes: gibToBytes(17) }],
+        runners: new Map(),
+    });
+
+    const { budget, unsized } = await broker.snapshot();
+
+    assertEquals(budget.loadedBytes, gibToBytes(17));
+    assertEquals(budget.freeBytes, gibToBytes(96 - 8 - 1 - 17));
+    assertEquals(unsized, []);
+});
+
+Deno.test("mlx — an adapter with no runner method is as before", async () => {
+    //  The fixture's usual budget: 32 GiB free with Qwen loaded.
+    const { broker, sleeps } = harness({ noRunnerMethod: true });
+
+    const { budget, unsized } = await broker.snapshot();
+
+    assertEquals(budget.runnersError, null);
+    assertEquals(budget.unknowns, []);
+    assertEquals(budget.freeBytes, gibToBytes(32));
+    assertEquals(unsized, []);
+
+    //  Read as "names no runner", never as a read that failed.
+    const got = await reserve(broker, 1);
+
+    assert(got.admitted);
+    assertEquals(sleeps.length, 0);
+});
+
+Deno.test("mlx — the runner holding a model wins over its tag", async () => {
+    //  Set to load on llama.cpp, held by the MLX runner.
+    const held = bareHarness({
+        loaded: [onMlx(BARE, 17)],
+        runners: new Map([[BARE, "ggml"]]),
+    });
+
+    assertEquals((await held.broker.snapshot()).budget.freeBytes, null);
+
+    //  Set to load on the MLX runner, held by llama.cpp.
+    const served = bareHarness({
+        loaded: [{ name: BARE, bytes: gibToBytes(17), runner: "llamacpp" }],
+    });
+
+    assertEquals(
+        (await served.broker.snapshot()).budget.loadedBytes,
+        gibToBytes(17),
+    );
+});
+
+Deno.test("mlx — a row naming no runner hides nothing", async () => {
+    //  /api/ps names no runner for the row; /api/tags says MLX. The
+    //  silent row must not wipe what the inventory said.
+    for (const silent of [undefined, null, ""]) {
+        const row = { name: BARE, bytes: gibToBytes(17), runner: silent };
+
+        const loose = bareHarness({ loaded: [row] });
+        const pinned = bareHarness({
+            config: { catalog: { [BARE]: { pinned: true } } },
+            loaded: [row],
+        });
+
+        const asLoaded = (await loose.broker.snapshot()).budget;
+        const asPinned = (await pinned.broker.snapshot()).budget;
+
+        assertEquals(asLoaded.freeBytes, null);
+        assertEquals(asLoaded.loaded[0].runner, "mlx");
+        assertEquals(asLoaded.loaded[0].bytes, null);
+
+        assertEquals(asPinned.freeBytes, null);
+        assertEquals(asPinned.pinned[0], {
+            model: BARE,
+            runner: "mlx",
+            bytes: null,
+            source: "unknown",
+        });
+    }
+});
+
+Deno.test("mlx — a model outside the config is unknown too", async () => {
+    const { broker } = bareHarness({
+        loaded: [onMlx("fixture-stray:7b", 7)],
+    });
+
+    const { budget, unsized } = await broker.snapshot();
+
+    assertEquals(budget.freeBytes, null);
+    assertStringIncludes(budget.unknowns[0], "'fixture-stray:7b' is loaded");
+
+    //  The list names what the config can fix; a stray is not in it.
+    assertEquals(unsized, [{
+        model: BARE,
+        runner: "mlx",
+        pinned: false,
+        loaded: false,
+    }]);
+});
+
+Deno.test("mlx — what needs size_gib is listed before it loads", async () => {
+    const control = bareHarness({
+        config: {
+            catalog: {
+                [MLX]: { pinned: false, size_gib: 44 },
+                [BARE]: { pinned: false },
+                "fixture-pin:9b": { pinned: true },
+                "fixture-gguf:7b": { pinned: false },
+            },
+        },
+        runners: new Map([
+            ...MLX_RUNNERS,
+            ["fixture-pin:9b", "mlx"],
+            ["fixture-gguf:7b", "llamacpp"],
+        ]),
+    });
+
+    const atRest = await control.broker.snapshot();
+
+    assertEquals(atRest.unsized, [
+        { model: BARE, runner: "mlx", pinned: false, loaded: false },
+        {
+            model: "fixture-pin:9b",
+            runner: "mlx",
+            pinned: true,
+            loaded: false,
+        },
+    ]);
+
+    //  Once one loads, the list says it is refusing jobs now.
+    control.setLoaded([onMlx(BARE, 17)]);
+
+    const held = await control.broker.snapshot();
+
+    assertEquals(held.unsized[0].loaded, true);
+    assertEquals(held.unsized[1].loaded, false);
+});
+
+Deno.test("mlx — an embedder that needs size_gib is listed", async () => {
+    const runners = new Map([[EMBEDDER, "mlx"]]);
+
+    //  The active embedder is pinned without asking, so it is listed
+    //  as refusing jobs whether it is loaded or not.
+    const bare = harness({
+        config: {
+            catalog: {},
+            semantic: {
+                active: "bge-m3",
+                profiles: { "bge-m3": { model: "bge-m3" } },
+            },
+        },
+        loaded: [],
+        runners,
+    });
+
+    assertEquals((await bare.broker.snapshot()).unsized, [{
+        model: EMBEDDER,
+        runner: "mlx",
+        pinned: true,
+        loaded: false,
+    }]);
+
+    //  With its profile's size_gib, it needs nothing.
+    const sized = harness({ config: { catalog: {} }, loaded: [], runners });
+
+    assertEquals((await sized.broker.snapshot()).unsized, []);
+});
+
+Deno.test("mlx — a forwarded load with no size_gib is unknown", async () => {
+    let hold = null;
+
+    const { broker, events } = bareHarness({
+        onSleep: (count) => {
+            if (count === 2) {
+                hold.release();
+            }
+        },
+    });
+
+    hold = track(broker, BARE);
+
+    const got = await reserve(broker, 1);
+
+    assert(got.admitted);
+    assertEquals(got.waitedMs, 2000);
+    assertStringIncludes(
+        events[0].reason,
+        `'${BARE}' is loading on Ollama's MLX runner and has no size_gib`,
+    );
+    assertStringIncludes(events[0].reason, UNSIZED_FIX);
+});
+
+Deno.test("mlx — a hold's remembered bytes are not its size", async () => {
+    const { broker } = bareHarness({ sizes: remembered(BARE, 17) });
+
+    //  The path that notes a load may not ask the backend, so it has
+    //  no runner in hand: the hold takes the 17 GiB that was
+    //  remembered from the MLX runner...
+    track(broker, BARE);
+
+    //  ...and the decision, which does read the runners, does not
+    //  count them. Counted, the 17 GiB would leave 70 GiB free.
+    const { budget, holds } = await broker.snapshot();
+
+    assertEquals(holds[0].bytes, gibToBytes(17));
+    assertEquals(budget.reservedBytes, 0);
+    assertEquals(budget.freeBytes, null);
+    assertStringIncludes(budget.unknowns[0], `'${BARE}' is loading on`);
+
+    const got = await reserve(broker, 60, { timeoutMs: 0 });
+
+    assertEquals(got.admitted, false);
+});
+
+Deno.test("mlx — a hold keeps no runner from an earlier read", async () => {
+    const { broker } = bareHarness({ sizes: remembered(BARE, 17) });
+
+    //  Asking first changes nothing: no answer is kept for the path
+    //  that notes a load, and the decision reads its own.
+    await broker.snapshot();
+
+    track(broker, BARE);
+
+    const { budget, holds } = await broker.snapshot();
+
+    assertEquals(holds[0].bytes, gibToBytes(17));
+    assertEquals(budget.reservedBytes, 0);
+    assertEquals(budget.freeBytes, null);
+});
+
+Deno.test("mlx — a gated load waits, then fails with the fix", async () => {
+    const { broker, events } = bareHarness();
+
+    await reserve(broker, 1);
+
+    const got = await gate(broker, BARE);
+
+    assertEquals(got.admitted, false);
+    assertEquals(kinds(events), ["job:admit", "load:wait", "load:refuse"]);
+    assertEquals(
+        got.reason,
+        `waited 10 s; '${BARE}' is on Ollama's MLX runner and has no ` +
+            `size_gib: ${UNSIZED_WHY}; ${UNSIZED_FIX}`,
+    );
+});
+
+Deno.test("mlx — the gated load passes once the job ends", async () => {
+    let reservationId = null;
+
+    const { broker, events } = bareHarness({
+        onSleep: (count, control) => {
+            if (count === 1) {
+                control.broker.release(reservationId);
+            }
+        },
+    });
+
+    reservationId = (await reserve(broker, 1)).reservation.id;
+
+    const got = await gate(broker, BARE);
+
+    assert(got.admitted);
+    assertStringIncludes(events.at(-1).reason, "no reservation is held");
+});
+
+Deno.test("mlx — a gated load with size_gib needs its size_gib", async () => {
+    const { broker, events } = bareHarness({ sizes: remembered(MLX, 17) });
+
+    await reserve(broker, 1);
+
+    const got = await gate(broker, MLX);
+
+    assert(got.admitted);
+    assertEquals(events.at(-1).bytes, gibToBytes(44));
+});
+
+Deno.test("mlx — a loaded model still serves its own requests", async () => {
+    const control = bareHarness();
+
+    await reserve(control.broker, 1);
+
+    //  Loaded straight through the backend while the job runs.
+    control.setLoaded([onMlx(BARE, 17)]);
+
+    const own = await gate(control.broker, BARE);
+
+    assert(own.admitted);
+    assertEquals(own.hold, null);
+
+    //  Any other load needs a budget, and there is none beside it.
+    const other = await gate(control.broker, "other:7b");
+
+    assertEquals(other.admitted, false);
+    assertStringIncludes(other.reason, "loading 'other:7b' needs a budget");
+    assertStringIncludes(other.reason, `'${BARE}' is loaded on Ollama's MLX`);
+});
+
+Deno.test("mlx — runners that cannot be read refuse jobs", async () => {
+    const control = bareHarness({
+        runners: new Error("Ollama returned HTTP 500 for /api/tags"),
+        onSleep: (count) => {
+            if (count === 2) {
+                control.setRunners(MLX_RUNNERS);
+            }
+        },
+    });
+
+    const refused = await reserve(control.broker, 1, { timeoutMs: 0 });
+
+    assertEquals(refused.admitted, false);
+    assertStringIncludes(
+        refused.reason,
+        "the backend could not say which runner serves each model: " +
+            "Ollama returned HTTP 500 for /api/tags",
+    );
+
+    //  It may answer on the next poll, so a job waits for it.
+    const got = await reserve(control.broker, 1);
+
+    assert(got.admitted);
+    assertEquals(control.sleeps.length, 2);
+});
+
+Deno.test("mlx — the load gate refuses when runners go unread", async () => {
+    const control = bareHarness();
+
+    //  The job is admitted while the backend still answers.
+    await reserve(control.broker, 1);
+
+    control.setRunners(new Error("Ollama returned HTTP 500 for /api/tags"));
+    control.advance(1000);
+
+    //  44 GiB by size_gib, and it would fit. But with no answer on
+    //  runners there is no budget to judge it by.
+    const got = await gate(control.broker, MLX);
+
+    assertEquals(got.admitted, false);
+    assertEquals(kinds(control.events), [
+        "job:admit",
+        "load:wait",
+        "load:refuse",
+    ]);
+    assertStringIncludes(got.reason, `loading '${MLX}' needs a budget`);
+    assertStringIncludes(
+        got.reason,
+        "the backend could not say which runner serves each model: " +
+            "Ollama returned HTTP 500 for /api/tags",
+    );
+});
+
+Deno.test("mlx — the load gate goes on once runners are read", async () => {
+    const control = bareHarness({
+        onSleep: (count) => {
+            if (count === 2) {
+                control.setRunners(MLX_RUNNERS);
+            }
+        },
+    });
+
+    await reserve(control.broker, 1);
+
+    control.setRunners(new Error("Ollama returned HTTP 500 for /api/tags"));
+    control.advance(1000);
+
+    const got = await gate(control.broker, MLX);
+
+    assert(got.admitted);
+    assertEquals(got.waitedMs, 2000);
+    assertEquals(control.events.at(-1).bytes, gibToBytes(44));
+});
+
+Deno.test("mlx — one answer on runners serves a poll", async () => {
+    const control = bareHarness();
+
+    await control.broker.snapshot();
+    await control.broker.snapshot();
+
+    assertEquals(control.runnerReads(), 1);
+
+    control.advance(1000);
+    await control.broker.snapshot();
+
+    assertEquals(control.runnerReads(), 2);
+});
+
+Deno.test("mlx — a size_gib added by a reload sizes the model", async () => {
+    const { broker } = bareHarness({ loaded: [onMlx(BARE, 17)] });
+
+    assertEquals((await reserve(broker, 1, { timeoutMs: 0 })).admitted, false);
+
+    const next = testConfig({
+        catalog: { [BARE]: { pinned: false, size_gib: 40 } },
+    });
+
+    next.upstream_url = "http://ollama.test";
+
+    broker.reconfigure(next);
+
+    const { budget, unsized } = await broker.snapshot();
+
+    assertEquals(budget.loadedBytes, gibToBytes(40));
+    assertEquals(budget.unknowns, []);
+    assertEquals(unsized, []);
+    assert((await reserve(broker, 1)).admitted);
+});
+
+//  =====================================================================
+//  A semantic profile that is not the active one
+//  =====================================================================
+//  Only the active profile's model is pinned. Another profile's model
+//  can still be loaded, and an embedder is never in the catalog, so
+//  its profile is the one place its size_gib can live. While the
+//  model is loaded, that size_gib is its floor.
+//
+//  bge-m3 is the active embedder, pinned at 1 GiB. SPARE is the model
+//  of a second profile.
+
+const SPARE = "fixture-spare:latest";
+
+//  The config's catalog and semantic sections, with the second
+//  profile as given.
+function spareConfig(profile, options = {}) {
+    return {
+        catalog: options.catalog ?? {},
+        semantic: {
+            active: "bge-m3",
+            profiles: {
+                "bge-m3": { model: "bge-m3", size_gib: 1 },
+                spare: { model: "fixture-spare", ...profile },
+                ...options.profiles,
+            },
+        },
+    };
+}
+
+function spareHarness(profile, rows, options = {}) {
+    return harness({
+        config: spareConfig(profile, options),
+        loaded: rows,
+        runners: options.runners ?? new Map([[SPARE, "mlx"]]),
+        sizes: options.sizes,
+    });
+}
+
+//  What a saved edit of the second profile hands the broker.
+function reloadSpare(broker, profile) {
+    const next = testConfig(spareConfig(profile));
+
+    next.upstream_url = "http://ollama.test";
+
+    broker.reconfigure(next);
+}
+
+function spareRow(gib, runner) {
+    return { name: SPARE, bytes: gibToBytes(gib), partial: false, runner };
+}
+
+Deno.test("profile — its size_gib sizes its model on MLX", async () => {
+    const { broker } = spareHarness({ size_gib: 2 }, [spareRow(1, "mlx")]);
+    const { budget } = await broker.snapshot();
+
+    //  Not "give it size_gib": the profile already has.
+    assertEquals(budget.unknowns, []);
+    assertEquals(budget.loaded, [{
+        model: SPARE,
+        runner: "mlx",
+        bytes: gibToBytes(2),
+        source: "size_gib",
+    }]);
+    assertEquals(budget.freeBytes, gibToBytes(96 - 8 - 1 - 2));
+});
+
+Deno.test("profile — its size_gib floors any loaded model", async () => {
+    const under = spareHarness({ size_gib: 2 }, [spareRow(1, "llamacpp")]);
+    const over = spareHarness({ size_gib: 2 }, [spareRow(3, "llamacpp")]);
+
+    //  Never less than the backend's number, which is all it was
+    //  counted at before.
+    assertEquals(
+        (await under.broker.snapshot()).budget.loadedBytes,
+        gibToBytes(2),
+    );
+    assertEquals(
+        (await over.broker.snapshot()).budget.loadedBytes,
+        gibToBytes(3),
+    );
+});
+
+Deno.test("profile — with no size_gib an MLX model is unknown", async () => {
+    const { broker } = spareHarness({}, [spareRow(1, "mlx")]);
+    const { budget } = await broker.snapshot();
+
+    assertEquals(budget.freeBytes, null);
+    assertStringIncludes(budget.unknowns[0], `'${SPARE}' is loaded on`);
+});
+
+Deno.test("profile — two profiles of one model keep the larger", async () => {
+    for (const sizes of [[2, 5], [5, 2]]) {
+        const { broker } = spareHarness(
+            { size_gib: sizes[0] },
+            [spareRow(1, "mlx")],
+            {
+                profiles: {
+                    twin: { model: "fixture-spare", size_gib: sizes[1] },
+                },
+            },
+        );
+
+        const { budget } = await broker.snapshot();
+
+        assertEquals(budget.loadedBytes, gibToBytes(5));
+    }
+});
+
+Deno.test("profile — a model sized twice takes the larger", async () => {
+    //  Nothing stops a profile from naming a catalog model, so both
+    //  can give one model a size_gib. Each is a floor, and whichever
+    //  of the two is larger must count, on any runner.
+    for (const runner of ["mlx", "llamacpp"]) {
+        for (const [catalogGib, profileGib] of [[30, 5], [5, 30]]) {
+            const { broker } = spareHarness(
+                { size_gib: profileGib },
+                [spareRow(1, runner)],
+                {
+                    catalog: {
+                        [SPARE]: { pinned: false, size_gib: catalogGib },
+                    },
+                },
+            );
+
+            const { budget } = await broker.snapshot();
+
+            assertEquals(budget.unknowns, []);
+            assertEquals(budget.loaded[0].source, "size_gib");
+            assertEquals(budget.loadedBytes, gibToBytes(30));
+        }
+    }
+});
+
+Deno.test("profile — the catalog's size alone still floors", async () => {
+    //  The profile names the model and gives no size: the catalog's
+    //  floor stands, as it did before profiles were read at all.
+    const { broker } = spareHarness({}, [spareRow(1, "mlx")], {
+        catalog: { [SPARE]: { pinned: false, size_gib: 7 } },
+    });
+
+    const { budget } = await broker.snapshot();
+
+    assertEquals(budget.unknowns, []);
+    assertEquals(budget.loadedBytes, gibToBytes(7));
+});
+
+Deno.test("profile — a reload reads the profiles' sizes again", async () => {
+    const { broker } = spareHarness({ size_gib: 2 }, [spareRow(1, "mlx")]);
+
+    assertEquals((await broker.snapshot()).budget.loadedBytes, gibToBytes(2));
+
+    //  A larger size_gib is the new floor at the next decision...
+    reloadSpare(broker, { size_gib: 6 });
+
+    assertEquals((await broker.snapshot()).budget.loadedBytes, gibToBytes(6));
+
+    //  ...and one taken away leaves the MLX model with no size at all.
+    reloadSpare(broker, {});
+
+    const { budget } = await broker.snapshot();
+
+    assertEquals(budget.freeBytes, null);
+    assertStringIncludes(budget.unknowns[0], `'${SPARE}' is loaded on`);
+});
+
+//  The rule stops at a loaded model. Before its model loads, a profile
+//  that is not active sizes nothing: a load of it is judged by the
+//  catalog alone, where an embedder has no entry. The two tests below
+//  hold that line on the MLX runner, with a 1 GiB reading remembered
+//  from it, so the load has a number that could be counted by mistake.
+
+Deno.test("profile — its noted MLX load is still unknown", async () => {
+    const { broker } = spareHarness({ size_gib: 2 }, [], {
+        sizes: remembered(SPARE, 1),
+    });
+
+    track(broker, SPARE);
+
+    const { budget, holds } = await broker.snapshot();
+
+    //  The hold carries the remembered reading, and the decision does
+    //  not count it: its profile's size_gib does not make the model
+    //  sized before it loads.
+    assertEquals(holds[0].bytes, gibToBytes(1));
+    assertEquals(budget.reservedBytes, 0);
+    assertEquals(budget.freeBytes, null);
+    assertStringIncludes(budget.unknowns[0], `'${SPARE}' is loading on`);
+
+    const got = await reserve(broker, 1, { timeoutMs: 0 });
+
+    assertEquals(got.admitted, false);
+});
+
+Deno.test("profile — its MLX model still waits at the gate", async () => {
+    //  With a reading remembered from the MLX runner, and with none.
+    for (const sizes of [remembered(SPARE, 1), undefined]) {
+        const { broker, events } = spareHarness({ size_gib: 2 }, [], {
+            sizes,
+        });
+
+        //  A job holds memory, and 86 GiB is free.
+        assert((await reserve(broker, 1)).admitted);
+
+        //  The 2 GiB its profile gives would fit many times over, and
+        //  is not read: the load waits out the job like any model the
+        //  catalog gives no size.
+        const got = await gate(broker, SPARE);
+
+        assertEquals(got.admitted, false);
+        assertEquals(kinds(events), [
+            "job:admit",
+            "load:wait",
+            "load:refuse",
+        ]);
+        assertEquals(events.at(-1).bytes, null);
+        assertStringIncludes(got.reason, "waited 10 s");
+    }
+});
+
+Deno.test("profile — a load not yet listed is not sized by it", async () => {
+    let hold = null;
+
+    const { broker, events } = spareHarness({ size_gib: 2 }, [], {
+        runners: new Map(),
+    });
+
+    //  Before its model loads, a profile that is not active sizes
+    //  nothing: the load is of unknown size, as it always was, and a
+    //  job waits for it to finish.
+    hold = track(broker, SPARE);
+
+    const refused = await reserve(broker, 1, { timeoutMs: 0 });
+
+    assertEquals(refused.admitted, false);
+    assertStringIncludes(
+        events.at(-1).reason,
+        `'${SPARE}' is loading with no known size`,
+    );
+
+    hold.release();
+
+    assert((await reserve(broker, 1)).admitted);
+});
+
+//  =====================================================================
+//  One name listed twice
+//  =====================================================================
+//  A tag may hold a build per runner, and the backend lists each
+//  loaded build as a row of its own, under the one name. Each row
+//  holds its own memory, so each is counted from the row itself. A
+//  lookup by name would count both at the last row's bytes and judge
+//  both by the last row's runner. Nothing pinned here but the
+//  embedder, 1 GiB, so free is 96 - 8 - 1 - loaded.
+
+const TWIN = "fixture-twin:1b";
+
+function twinRow(gib, runner) {
+    const row = { name: TWIN, bytes: gibToBytes(gib), partial: false };
+
+    if (runner !== undefined) {
+        row.runner = runner;
+    }
+
+    return row;
+}
+
+//  The same two rows in both orders: the answer must not depend on
+//  which one the backend lists last.
+function bothOrders(first, second) {
+    return [[first, second], [second, first]];
+}
+
+function twinHarness(rows, entry = {}, options = {}) {
+    return harness({
+        config: { catalog: { [TWIN]: { pinned: false, ...entry } } },
+        loaded: rows,
+        ...options,
+    });
+}
+
+Deno.test("twin — two rows of one name are both counted", async () => {
+    //  No runner named, as from a backend that names none.
+    for (const rows of bothOrders(twinRow(40), twinRow(5))) {
+        const { broker } = twinHarness(rows);
+        const { budget } = await broker.snapshot();
+
+        assertEquals(budget.loadedBytes, gibToBytes(45));
+        assertEquals(budget.freeBytes, gibToBytes(96 - 8 - 1 - 45));
+        assertEquals(budget.unknowns, []);
+
+        //  42 GiB free. Counted at the last row twice, it would read
+        //  77 or 7.
+        const got = await reserve(broker, 60, { timeoutMs: 0 });
+
+        assertEquals(got.admitted, false);
+        assertStringIncludes(got.reason, "loaded 45.0 GiB");
+    }
+});
+
+Deno.test("twin — each row is floored on its own", async () => {
+    for (const rows of bothOrders(twinRow(40), twinRow(5))) {
+        const { broker } = twinHarness(rows, { size_gib: 10 });
+        const { budget } = await broker.snapshot();
+
+        //  40 stays 40; 5 is raised to the floor of 10.
+        assertEquals(budget.loadedBytes, gibToBytes(50));
+    }
+});
+
+Deno.test("twin — an MLX row is unknown whichever is last", async () => {
+    const pairs = bothOrders(twinRow(40, "mlx"), twinRow(5, "llamacpp"));
+
+    for (const rows of pairs) {
+        const { broker } = twinHarness(rows);
+        const { budget, unsized } = await broker.snapshot();
+
+        assertEquals(budget.freeBytes, null);
+
+        //  The llama.cpp row is still counted; the MLX one is not a size.
+        assertEquals(budget.loadedBytes, gibToBytes(5));
+        assertEquals(
+            budget.loaded.map((term) => [term.runner, term.bytes]).sort(),
+            [["llamacpp", gibToBytes(5)], ["mlx", null]],
+        );
+        assertEquals(budget.unknowns.length, 1);
+        assertStringIncludes(
+            budget.unknowns[0],
+            `'${TWIN}' is loaded on Ollama's MLX runner and has no size_gib`,
+        );
+
+        //  The name as a whole is judged by its MLX row.
+        assertEquals(unsized, [{
+            model: TWIN,
+            runner: "mlx",
+            pinned: false,
+            loaded: true,
+        }]);
+
+        const got = await reserve(broker, 1, { timeoutMs: 0 });
+
+        assertEquals(got.admitted, false);
+    }
+});
+
+Deno.test("twin — each row is judged by its own runner", async () => {
+    const pairs = bothOrders(twinRow(40, "mlx"), twinRow(5, "llamacpp"));
+
+    for (const rows of pairs) {
+        const { broker } = twinHarness(rows, { size_gib: 10 });
+        const { budget } = await broker.snapshot();
+
+        assertEquals(budget.unknowns, []);
+        assertEquals(budget.loadedBytes, gibToBytes(40 + 10));
+    }
+});
+
+Deno.test("twin — a pinned name keeps MLX if its rows disagree", async () => {
+    const pairs = bothOrders(twinRow(40, "mlx"), twinRow(5, "llamacpp"));
+
+    for (const rows of pairs) {
+        const { broker, sleeps } = twinHarness(rows, { pinned: true });
+        const { budget } = await broker.snapshot();
+        const term = budget.pinned.find((pin) => pin.model === TWIN);
+
+        assertEquals(term, {
+            model: TWIN,
+            runner: "mlx",
+            bytes: null,
+            source: "unknown",
+        });
+
+        const got = await reserve(broker, 1);
+
+        assertEquals(got.admitted, false);
+        assertEquals(sleeps.length, 0);
+        assertStringIncludes(got.reason, `pinned model '${TWIN}' is on Ollama`);
+    }
 });
 
 //  =====================================================================
@@ -1009,6 +2076,7 @@ Deno.test("reconfigure — a load is sized from the new catalog", async () => {
 
 Deno.test("reconfigure — the new backend address is used", async () => {
     const asked = [];
+    const askedRunners = [];
 
     const broker = createBroker({
         config: testConfig(),
@@ -1019,6 +2087,11 @@ Deno.test("reconfigure — the new backend address is used", async () => {
                 asked.push(url);
 
                 return Promise.resolve([]);
+            },
+            fetchRunners: (url) => {
+                askedRunners.push(url);
+
+                return Promise.resolve(new Map());
             },
         },
         upstreamUrl: "http://old.test",
@@ -1033,4 +2106,8 @@ Deno.test("reconfigure — the new backend address is used", async () => {
     await broker.snapshot();
 
     assertEquals(asked, ["http://old.test", "http://new.test"]);
+
+    //  The runners in hand came from the old address, so they are
+    //  asked for again at once, not after the reuse window.
+    assertEquals(askedRunners, ["http://old.test", "http://new.test"]);
 });

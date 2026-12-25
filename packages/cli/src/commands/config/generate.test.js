@@ -4,6 +4,10 @@ import { PROXY_KIND_TAILSCALE_SERVE, validateConfig } from "@saxby/core";
 import {
     buildTrustedProxies,
     checkProxyHost,
+    describeMlxCatalog,
+    describeMlxEmbedder,
+    listMlxModels,
+    readRunners,
     renderJsoncConfig,
 } from "./generate.js";
 
@@ -171,3 +175,181 @@ for (const value of REFUSED) {
         assert(answer.length > 0, "the reason is empty");
     });
 }
+
+//  =====================================================================
+//  Models on the MLX runner get a comment, never a size
+//  =====================================================================
+//  The memory broker does not take the backend's number for the size
+//  of a model on Ollama's MLX runner, and generate has no number of
+//  its own to give. So it writes no size_gib and says which models
+//  need one, where the operator will set it.
+
+const MLX_MODEL = "fixture-mlx:27b";
+const MLX_EMBEDDER = "fixture-embed";
+
+const MLX_PAYLOAD = {
+    ...FRESH_PAYLOAD,
+    catalog: {
+        ...FRESH_PAYLOAD.catalog,
+        [MLX_MODEL]: { name: MLX_MODEL, max_context: 8192, capabilities: [] },
+    },
+    semantic: {
+        active: MLX_EMBEDDER,
+        profiles: {
+            [MLX_EMBEDDER]: { model: MLX_EMBEDDER, dim: 1024, threshold: 0.5 },
+        },
+    },
+};
+
+//  Keyed the way the backend adapter spells names.
+const RUNNERS = new Map([
+    [MLX_MODEL, "mlx"],
+    [`${MLX_EMBEDDER}:latest`, "mlx"],
+    [`${MODEL}:latest`, "llamacpp"],
+]);
+
+function canonicalName(name) {
+    return name.includes(":") ? name : `${name}:latest`;
+}
+
+Deno.test("mlx — only models on the MLX runner are picked", () => {
+    const picked = listMlxModels(
+        [MODEL, MLX_MODEL, MLX_EMBEDDER, "fixture-unlisted:1b"],
+        RUNNERS,
+        canonicalName,
+    );
+
+    assertEquals(picked, [MLX_MODEL, MLX_EMBEDDER]);
+});
+
+Deno.test("mlx — a backend that names no runner picks none", () => {
+    assertEquals(
+        listMlxModels([MODEL, MLX_MODEL], new Map(), canonicalName),
+        [],
+    );
+    assertEquals(describeMlxCatalog([]), []);
+});
+
+Deno.test("mlx — the catalog's comment names each model", () => {
+    const rendered = renderJsoncConfig(MLX_PAYLOAD, {
+        catalog: describeMlxCatalog([MLX_MODEL]),
+    });
+
+    const comments = commentAbove(rendered, "catalog");
+
+    //  The fixed comment stays, with the note under it.
+    assertEquals(comments[0], "// Hardware model catalog.");
+    assert(comments.includes(`//   ${MLX_MODEL}`));
+    assert(comments.some((line) => line.includes("Ollama's MLX runner")));
+    assert(comments.some((line) => line.includes('"size_gib"')));
+});
+
+Deno.test("mlx — the notes are comments and change no value", () => {
+    //  The payload here is built by hand, so this cannot show what
+    //  the wizard puts in one. It shows what the notes do to a file:
+    //  nothing but comments. With them the file loads to the same
+    //  config as without, so a note never turns into a size_gib.
+    const noted = renderJsoncConfig(MLX_PAYLOAD, {
+        catalog: describeMlxCatalog([MLX_MODEL]),
+        semantic: describeMlxEmbedder(MLX_EMBEDDER),
+    });
+
+    const plain = renderJsoncConfig(MLX_PAYLOAD);
+
+    assert(noted !== plain);
+    assertEquals(
+        validateConfig(parseJsonc(noted)),
+        validateConfig(parseJsonc(plain)),
+    );
+});
+
+Deno.test("mlx — an embedder on the MLX runner is named too", () => {
+    const rendered = renderJsoncConfig(MLX_PAYLOAD, {
+        semantic: describeMlxEmbedder(MLX_EMBEDDER),
+    });
+
+    const comments = commentAbove(rendered, "semantic");
+
+    assertEquals(comments[0], "// Semantic fallback routing configuration.");
+    assert(comments.some((line) => line.startsWith(`// ${MLX_EMBEDDER} runs`)));
+    assert(comments.some((line) => line.includes('"size_gib"')));
+});
+
+Deno.test("mlx — with nothing found the file is as it always was", () => {
+    assertEquals(
+        renderJsoncConfig(MLX_PAYLOAD, { catalog: describeMlxCatalog([]) }),
+        renderJsoncConfig(MLX_PAYLOAD),
+    );
+});
+
+Deno.test("mlx — every comment line fits in 80 columns", () => {
+    const rendered = renderJsoncConfig(MLX_PAYLOAD, {
+        catalog: describeMlxCatalog([MLX_MODEL]),
+        semantic: describeMlxEmbedder(MLX_EMBEDDER),
+    });
+
+    const long = rendered
+        .split("\n")
+        .filter((line) => line.trim().startsWith("//"))
+        .filter((line) => line.length > 80);
+
+    assertEquals(long, []);
+});
+
+//  =====================================================================
+//  Reading the runners never stops a config from being written
+//  =====================================================================
+
+//  Runs fn with console.warn captured, and returns what it warned.
+async function warnings(fn) {
+    const warn = console.warn;
+    const lines = [];
+
+    console.warn = (line) => lines.push(line);
+
+    try {
+        await fn();
+    } finally {
+        console.warn = warn;
+    }
+
+    return lines;
+}
+
+Deno.test("runners — an adapter's answer is passed through", async () => {
+    const adapter = {
+        fetchRunners: (url) => Promise.resolve(new Map([[url, "mlx"]])),
+    };
+
+    const got = await readRunners(adapter, "http://ollama.test");
+
+    assertEquals([...got], [["http://ollama.test", "mlx"]]);
+});
+
+Deno.test("runners — a failed read warns and names no model", async () => {
+    const adapter = {
+        fetchRunners: () => Promise.reject(new Error("HTTP 500 for /api/tags")),
+    };
+
+    let got = null;
+
+    const warned = await warnings(async () => {
+        got = await readRunners(adapter, "http://ollama.test");
+    });
+
+    assertEquals(got.size, 0);
+    assertEquals(warned.length, 1);
+    assert(warned[0].includes("HTTP 500 for /api/tags"));
+});
+
+Deno.test("runners — an adapter with no such method is silent", async () => {
+    let got = null;
+
+    const warned = await warnings(async () => {
+        got = await readRunners({}, "http://ollama.test");
+    });
+
+    //  No runners to tell apart is an empty answer, not a failure.
+    assertEquals(got.size, 0);
+    assertEquals(warned, []);
+});
