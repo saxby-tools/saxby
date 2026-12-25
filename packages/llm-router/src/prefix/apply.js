@@ -168,7 +168,9 @@ async function hashWithMedia(textHash, media, log) {
  * each hold a 30-second WAV clip of 1.2 MiB: 0.65 ms for one, and
  * 11.6 ms for twenty, a 24 MiB request. About half a millisecond for
  * each MiB of media. The same conversations with the clips taken out
- * took 0.04 ms and 0.5 ms. With the note off nothing is hashed.
+ * took 0.04 ms and 0.5 ms. A part also costs about 13 microseconds
+ * whatever its size, one more call to the hasher: 1,000 small parts
+ * in one message took 14 ms. With the note off nothing is hashed.
  * @param {Array<{ text: string, media: Object[] }>} conversation
  * @param {Object} log - the decision log
  * @returns {Promise<string[]>}
