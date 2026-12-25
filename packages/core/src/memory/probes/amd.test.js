@@ -490,6 +490,36 @@ Deno.test("amd — a chip's GTT one byte past the RAM is not", async () => {
     assertEquals(reading.ceilingBytes, null);
 });
 
+Deno.test("amd — sizes that round alike are given in bytes", async () => {
+    //  One byte over reads "125.0 GiB, more than 125.0 GiB" in GiB,
+    //  which says the opposite of what happened.
+    const reading = await read({
+        card0: { ...CHIP, mem_info_gtt_total: bytes(RAM_BYTES + 1) },
+    });
+
+    assertEquals(
+        reading.ceilingSource,
+        "/sys/class/drm/card0/device/mem_info_gtt_total is " +
+            `${RAM_BYTES + 1} bytes, more than this machine's ` +
+            `${RAM_BYTES} bytes of RAM`,
+    );
+});
+
+Deno.test("amd — sizes that round apart stay in GiB", async () => {
+    //  128 GiB set on a machine sold as 128 GB, where Linux sees less.
+    const reading = await read(
+        { card0: { ...CHIP, mem_info_gtt_total: bytes(128 * GIB) } },
+        "MemTotal:       131000000 kB\n",
+    );
+
+    assertEquals(reading.ceilingBytes, null);
+    assertEquals(
+        reading.ceilingSource,
+        "/sys/class/drm/card0/device/mem_info_gtt_total is 128.0 GiB, " +
+            "more than this machine's 124.9 GiB of RAM",
+    );
+});
+
 Deno.test("amd — a chip with no readable meminfo is unknown", async () => {
     //  Without the machine's RAM the GTT cannot be checked, and an
     //  unchecked total is not a ceiling.

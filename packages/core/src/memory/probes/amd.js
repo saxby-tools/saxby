@@ -290,6 +290,23 @@ function readCardUsage(device) {
     };
 }
 
+//  Two sizes for one sentence that says the first is the larger: in
+//  GiB when that tells them apart, in bytes when both round to the
+//  same GiB. "124.9 GiB, more than 124.9 GiB" explains nothing.
+function describeLargerAndSmaller(largerBytes, smallerBytes) {
+    const larger = formatGib(largerBytes);
+    const smaller = formatGib(smallerBytes);
+
+    if (larger !== smaller) {
+        return { larger, smaller };
+    }
+
+    return {
+        larger: `${largerBytes} bytes`,
+        smaller: `${smallerBytes} bytes`,
+    };
+}
+
 //  A chip's GTT is system RAM, so the machine's RAM bounds it.
 function readChipCeiling(device, ram) {
     if (device.gttTotal.problem !== null) {
@@ -312,10 +329,12 @@ function readChipCeiling(device, ram) {
     }
 
     if (bytes > ram.bytes) {
+        const sizes = describeLargerAndSmaller(bytes, ram.bytes);
+
         return {
             ceilingBytes: null,
-            ceilingSource: `${path} is ${formatGib(bytes)}, more than ` +
-                `this machine's ${formatGib(ram.bytes)} of RAM`,
+            ceilingSource: `${path} is ${sizes.larger}, more than this ` +
+                `machine's ${sizes.smaller} of RAM`,
         };
     }
 
