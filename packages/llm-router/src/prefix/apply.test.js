@@ -1,5 +1,6 @@
 import { assertEquals, assertMatch } from "@std/assert";
 import { openDecisionLog } from "../log/db.js";
+import { moveAudioFirst } from "../pipeline/audio-first.js";
 import { EXPLAINER } from "./note.js";
 import { applyMessagePrefix, readConversation } from "./apply.js";
 
@@ -253,6 +254,60 @@ Deno.test({
             { type: "text", text: NOTE_FIRST },
             image,
         ]);
+
+        log.close();
+    },
+});
+
+//  The chat route moves a message's audio ahead of its text after the
+//  note is on (pipeline/audio-first.js). The client's own copy stays
+//  text first and comes back that way next turn, so the hash that
+//  finds a message's first time must not depend on where its clip
+//  sat when it went upstream.
+Deno.test({
+    name: "prefix — a message whose audio was moved keeps its first time",
+    sanitizeResources: false,
+    fn: async () => {
+        const log = await openLog();
+        const clip = { type: "input_audio", input_audio: { data: "a" } };
+
+        function asSent() {
+            return user([{ type: "text", text: "transcribe this" }, clip]);
+        }
+
+        //  As the chat route does: read, stamp, then move.
+        const first = { messages: [asSent()] };
+
+        await stamp(first, { log, receivedAt: FIRST_AT });
+
+        assertEquals(moveAudioFirst(first), 1);
+
+        log.flush();
+
+        const second = {
+            messages: [asSent(), assistant("a fox"), user("thanks")],
+        };
+
+        const { result, messages } = await stamp(second, {
+            log,
+            receivedAt: NEXT_DAY_AT,
+        });
+
+        assertEquals(moveAudioFirst(second), 1);
+
+        //  Found under its own hash: the first time, and a gap from it.
+        assertEquals(messages[1].content, [
+            clip,
+            { type: "text", text: `${NOTE_FIRST} transcribe this` },
+        ]);
+        assertEquals(result, { gapHours: 27 });
+
+        //  One conversation, two messages: the move made no third row.
+        log.flush();
+
+        const key = await log.hashPrompt("transcribe this");
+
+        assertEquals(log.findFirstSeen(key).size, 2);
 
         log.close();
     },
