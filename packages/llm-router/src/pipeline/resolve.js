@@ -496,16 +496,21 @@ function canServe(model, estimatedTokens, required) {
 /**
  * True when automatic routing may pick this model.
  *
- * The tiers reach a model three ways: it claims a tag (Tier 2a), a
- * persona names it as `default_model` (tiers 1, 2b and 3), or it is
- * the global default. A model with none of the three is in the
- * catalog to be asked for by name: as `saxby/<model>`, as a raw model
- * name, or for one client by a client route. Nothing automatic may
- * hand a request to it.
+ * It asks what the config claims for the model, three ways: it has
+ * any entry in `capabilities`, a persona names it as `default_model`,
+ * or it is the global default. A model with none of the three is in
+ * the catalog to be asked for by name: as `saxby/<model>`, as a raw
+ * model name, or for one client by a client route. Nothing automatic
+ * may hand a request to it.
+ *
+ * It does not ask whether a tier would propose the model for this
+ * request. A model whose only tag is one the extractor never emits,
+ * or TAG_VISION on a request with no image, is claimed, and so it
+ * passes.
  *
  * This is the ONE place that question is answered. The last resort
- * asks it, so running out of candidates cannot reach a model no tier
- * could have proposed.
+ * asks it, so running out of candidates cannot reach a model the
+ * config leaves unclaimed.
  */
 function mayRouteAutomatically(modelId, config) {
     const model = findModel(modelId, config);
@@ -577,10 +582,10 @@ function listHeldBack(estimatedTokens, required, config) {
 }
 
 /**
- * What a client reads when nothing can take the request. With a model
- * held back that could have, the catalog is not too small, and the
- * message says what is true instead: the model is named, with why
- * routing did not use it.
+ * What a client reads when no model routing may pick can take the
+ * request. With a model held back that could have, the catalog is not
+ * too small, and the message says what is true instead: the model is
+ * named, with why routing did not use it.
  */
 function describeNoFit(estimatedTokens, required, config, heldBack) {
     const needs = required.length > 0
@@ -608,7 +613,8 @@ function describeNoFit(estimatedTokens, required, config, heldBack) {
 
 /**
  * Picks the first candidate that fits, falling back to a last resort
- * that can still serve the request, or refusing when none can.
+ * that can still serve the request, or refusing when no model routing
+ * may pick can.
  *
  * `skipped` names every model that was considered and turned down,
  * each with its reason: the candidates, and on a refusal any model
@@ -833,8 +839,8 @@ function resolveClientRoute(intent, extracted, config, client) {
  *     then no client route applies.
  * @returns {Promise<{tier, route, model, candidates, scores,
  *     abstentions, skipped, exhausted, prompt, semantic, refusal}>}
- *     `model` is null and `refusal` says why when nothing can serve
- *     the request.
+ *     `model` is null and `refusal` says why when no model routing
+ *     may pick can serve the request.
  */
 export async function resolvePipeline(
     extracted,
