@@ -501,9 +501,10 @@ cannot evict it, every loaded model counted at no less than its
 alone and unknown without one: stock Ollama reports that runner's last
 reading, the weights after a load and more as its cache fills, a
 build that predicts reports the larger of the reading and its
-forecast, and nothing in the API says which number Saxby got, so it
-takes neither for a size and makes no estimate of its own, which
-would be a guess the budget trusts (#45). Any unknown term admits
+forecast, and `/api/ps` reads the same on both, so nothing Saxby reads
+says which number it got, and it takes neither for a size and makes
+no estimate of its own, which would be a guess the budget trusts
+(#45). Any unknown term admits
 nothing. If saxbyd can't be asked, the job does not run: no answer
 from the broker is never a yes. `--no-broker` runs anyway, loudly.
 The gate runs only while a job holds a reservation, chat and
@@ -616,8 +617,10 @@ carries upstream pull request 19419 reports the larger of that
 reading and a prediction made at load, of the weights, the KV cache
 at the served context, recurrent state and a prefix-cache budget;
 that is a patch, unmerged as of Dec. 23, 2026, and the reference
-machine's build has it. Nothing in the API says which kind of number
-a backend reports.
+machine's build has it. `/api/ps` reads the same on both, so it does
+not say which kind of number a backend reports. `/api/version` on
+the patched build carries a private build stamp, which names no
+capability and which Saxby does not read.
 
 On Apple Silicon, `iogpu.wired_limit_mb`, when above 0, equals Metal's
 `recommendedMaxWorkingSetSize`: 98,304 MiB read as 103,079,215,104
