@@ -43,6 +43,72 @@ Deno.test("config — a model missing from the catalog is named", () => {
     assert(message.includes("global_default_model 'ghost'"));
 });
 
+//  =====================================================================
+//  Names the validator leaves out
+//  =====================================================================
+//  The validator drops a key named `constructor`, `prototype` or
+//  `__proto__` from every map, as a guard of its own. The entry then
+//  passed validation and was gone from the config, with nothing said:
+//  a client route that routed nothing, a persona no /command reached.
+
+//  A map as the config parser builds it, where `__proto__` is a key
+//  like any other. An object literal would set the prototype instead.
+function mapWith(key, value) {
+    return JSON.parse(`{ ${JSON.stringify(key)}: ${JSON.stringify(value)} }`);
+}
+
+const RESERVED = ["constructor", "prototype", "__proto__"];
+
+Deno.test("config — a reserved name is refused, never dropped", () => {
+    const model = { name: "model-b", max_context: 4096 };
+    const profile = { model: "embed-model", dim: 3, threshold: 0.6 };
+
+    for (const key of RESERVED) {
+        const cases = [
+            ["catalog", {
+                catalog: { ...mapWith(key, model), "model-a": model },
+            }],
+            ["personas", {
+                personas: mapWith(key, { default_model: "model-a" }),
+            }],
+            ["client_names", { client_names: mapWith(key, "friendly") }],
+            ["client_routes", { client_routes: mapWith(key, "model-a") }],
+            [
+                "client_defaults",
+                { client_defaults: mapWith(key, { reasoning_effort: "none" }) },
+            ],
+            [
+                "semantic.profiles",
+                {
+                    semantic: {
+                        active: "real",
+                        profiles: { ...mapWith(key, profile), real: profile },
+                    },
+                },
+            ],
+        ];
+
+        for (const [path, overrides] of cases) {
+            const message = messageFor(config(overrides));
+
+            assert(
+                message.includes(`${path}.${key}: '${key}' cannot be a name`),
+                `${path}.${key}: ${message}`,
+            );
+        }
+    }
+});
+
+Deno.test("config — every reserved name in a file is listed", () => {
+    const message = messageFor(config({
+        client_names: mapWith("constructor", "friendly"),
+        client_routes: mapWith("prototype", "model-a"),
+    }));
+
+    assert(message.includes("client_names.constructor"));
+    assert(message.includes("client_routes.prototype"));
+});
+
 Deno.test("config — prompt text is not logged unless asked for", () => {
     const parsed = validateConfig(config());
 
