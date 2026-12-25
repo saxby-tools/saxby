@@ -116,6 +116,40 @@ Deno.test("systemd-run — no memory controller, no cap", () => {
     assertStringIncludes(got.problem, "would not be enforced");
 });
 
+Deno.test("systemd-run — a name that only holds 'memory' is no cap", () => {
+    //  The controllers file is a list of names. "memory" has to be one
+    //  of them, whole: a longer name with those letters in it is some
+    //  other controller, and nothing would enforce the cap.
+    const lists = [
+        "cpu nomemory pids\n",
+        "cpu memory.something pids\n",
+        "cpu memoryx pids\n",
+        "hugememory\n",
+    ];
+
+    for (const list of lists) {
+        const got = wrap(GIB, { files: { [CONTROLLERS]: list } });
+
+        assertEquals(got.prefix, undefined, list);
+        assertStringIncludes(got.problem, "memory controller is not handed");
+    }
+});
+
+Deno.test("systemd-run — 'memory' is found wherever it sits", () => {
+    const lists = [
+        "memory\n",
+        "memory pids\n",
+        "cpu io memory\n",
+        "cpuset\tcpu  memory\n",
+    ];
+
+    for (const list of lists) {
+        const got = wrap(GIB, { files: { [CONTROLLERS]: list } });
+
+        assertEquals(got.problem, undefined, list);
+    }
+});
+
 Deno.test("systemd-run — an empty controller list is no cap", () => {
     const got = wrap(GIB, { files: { [CONTROLLERS]: "\n" } });
 
