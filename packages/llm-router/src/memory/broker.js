@@ -73,6 +73,9 @@ const NO_RUNNERS = new Map();
 //  trackLoad has no runner in hand either: it may not ask the backend.
 const NO_RUNNER = null;
 
+//  The size of a model nothing can size.
+const UNSIZED = { bytes: null, source: "unknown" };
+
 const MS_PER_S = 1000;
 
 const SUBJECT_JOB = "job";
@@ -277,6 +280,87 @@ function floorSize(bytes, source, sizeGib) {
     return { bytes: floor, source: "size_gib" };
 }
 
+//  A name as Ollama compares it. Ollama ignores case in every part of
+//  a model's name and keeps the spelling the model was first stored
+//  under: a request for "foo:q4" loads the model stored as "Foo:Q4",
+//  and /api/ps and /api/tags both list it as "Foo:Q4". So a name the
+//  config spells one way can come back from the backend spelled
+//  another. A name may hold only ASCII letters, digits and a few
+//  marks, so lower case is the whole of the comparison. Read in
+//  Ollama's source at v0.40.0, v0.40.15, v0.40.25 and v0.40.26
+//  (Name.EqualFold in types/model/name.go, getExistingName in
+//  server/routes.go), not watched on a running backend.
+function foldName(name) {
+    return name.toLowerCase();
+}
+
+//  The largest size_gib the config gives each name, read without
+//  regard to case, with the spelling that holds it.
+//
+//  It is used to RAISE a size, never to find one. Names are still
+//  matched exactly wherever a match would make the broker count less
+//  or know more: whether a row is the pinned model's own, whether a
+//  model is loaded, whether a model on the MLX runner has a size_gib
+//  at all. Read without case there, a row would stop counting beside
+//  the pinned model it is a second spelling of, and an unknown would
+//  become a number, and either way a job refused before would be
+//  admitted. A floor has no such side: counted too high, the broker
+//  is only more careful. So a case difference can add a floor and can
+//  never take one away.
+//
+//  For a backend that does tell such names apart, the worst case is a
+//  model counted at a namesake's larger size_gib.
+function foldSizes(pairs) {
+    const folded = new Map();
+
+    for (const [model, sizeGib] of pairs) {
+        if (sizeGib === undefined) {
+            continue;
+        }
+
+        const key = foldName(model);
+        const held = folded.get(key);
+
+        if (held !== undefined) {
+            if (held.sizeGib >= sizeGib) {
+                continue;
+            }
+        }
+
+        folded.set(key, { model, sizeGib });
+    }
+
+    return folded;
+}
+
+//  One model as the budget takes it, once its size has been worked
+//  out by its exact name. A known size is raised to the largest
+//  size_gib any spelling of the name has (foldSizes). An unknown one
+//  stays unknown, and carries the spelling the config does size as
+//  `alias`, so the reason can say a size_gib exists and why it did
+//  not count.
+function finishTerm(model, runner, size, floors) {
+    const held = floors.get(foldName(model));
+
+    if (held === undefined) {
+        return { model, runner, ...size };
+    }
+
+    if (size.bytes !== null) {
+        return {
+            model,
+            runner,
+            ...floorSize(size.bytes, size.source, held.sizeGib),
+        };
+    }
+
+    if (held.model === model) {
+        return { model, runner, ...size };
+    }
+
+    return { model, runner, ...size, alias: held.model };
+}
+
 //  True for a model nothing can size. For a model on Ollama's MLX
 //  runner, what the backend reports depends on its build (core,
 //  RUNNER_MLX). Stock Ollama reports the runner's last reading of
@@ -398,6 +482,15 @@ export function createBroker(options) {
     let configured = listConfigured(config, backend.canonicalName);
     let catalogSizes = mapCatalogSizes(config, backend.canonicalName);
     let profileSizes = mapProfileSizes(config, backend.canonicalName);
+
+    //  The same sizes read without regard to case (foldSizes), in the
+    //  two scopes the exact lookups have. A model sized by name,
+    //  before the backend lists it, reads the catalog and each pinned
+    //  model's own size_gib. A loaded row that is not pinned also
+    //  reads every semantic profile (sizeGibOfRow).
+    let namedFloors = foldSizes([...catalogSizes, ...pinnedSizes]);
+    let rowFloors = foldSizes([...catalogSizes, ...profileSizes]);
+
     let upstreamUrl = options.upstreamUrl;
 
     let sweepTimer = null;
@@ -568,11 +661,15 @@ export function createBroker(options) {
     function sizeTerm(model, sizeGib, loadedByName, runners) {
         const runner = runners.get(model) ?? null;
 
-        return {
+        const size = sizeModel(
             model,
+            sizeGib,
             runner,
-            ...sizeModel(model, sizeGib, runner, loadedByName, options.sizes),
-        };
+            loadedByName,
+            options.sizes,
+        );
+
+        return finishTerm(model, runner, size, namedFloors);
     }
 
     //  The runner holding one /api/ps row: the one the row names, and
@@ -673,14 +770,18 @@ export function createBroker(options) {
         const runner = runnerOfRow(row, runners);
 
         if (isUnsized(runner, sizeGib)) {
-            return { model: row.name, runner, bytes: null, source: "unknown" };
+            return finishTerm(row.name, runner, UNSIZED, rowFloors);
         }
 
-        return {
-            model: row.name,
-            runner,
-            ...floorSize(row.bytes, "loaded", sizeGib),
-        };
+        const size = floorSize(row.bytes, "loaded", sizeGib);
+
+        return finishTerm(row.name, runner, size, rowFloors);
+    }
+
+    //  A forwarded load the budget cannot count, as the budget is
+    //  told of it: sized by name, so with the by-name floors' alias.
+    function unknownLoad(model, runner) {
+        return finishTerm(model, runner, UNSIZED, namedFloors);
     }
 
     //  Jobs, plus the holds for loads the backend does not list yet.
@@ -712,12 +813,12 @@ export function createBroker(options) {
             const runner = runners.get(hold.model) ?? null;
 
             if (isUnsized(runner, catalogSizes.get(hold.model))) {
-                unknownLoads.push({ model: hold.model, runner });
+                unknownLoads.push(unknownLoad(hold.model, runner));
                 continue;
             }
 
             if (hold.bytes === null) {
-                unknownLoads.push({ model: hold.model, runner });
+                unknownLoads.push(unknownLoad(hold.model, runner));
                 continue;
             }
 
@@ -1269,13 +1370,15 @@ export function createBroker(options) {
             return holdHandle(shared);
         }
 
-        const size = sizeModel(
+        const sized = sizeModel(
             name,
             catalogSizes.get(name),
             NO_RUNNER,
             NOTHING_LOADED,
             options.sizes,
         );
+
+        const size = finishTerm(name, NO_RUNNER, sized, namedFloors);
 
         const entry = ledger.addHold({
             bytes: size.bytes,
@@ -1413,6 +1516,8 @@ export function createBroker(options) {
         configured = listConfigured(next, backend.canonicalName);
         catalogSizes = mapCatalogSizes(next, backend.canonicalName);
         profileSizes = mapProfileSizes(next, backend.canonicalName);
+        namedFloors = foldSizes([...catalogSizes, ...pinnedSizes]);
+        rowFloors = foldSizes([...catalogSizes, ...profileSizes]);
         upstreamUrl = next.upstream_url;
 
         //  The runners in hand came from the old address.
