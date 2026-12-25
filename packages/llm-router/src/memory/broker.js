@@ -270,21 +270,29 @@ function floorSize(bytes, source, sizeGib) {
 }
 
 //  True for a model nothing can size. For a model on Ollama's MLX
-//  runner, the backend reports what the runner holds at the moment it
-//  is asked. Right after a load that is the weights; the KV cache
-//  then grows with every conversation. The runner that panicked the
+//  runner, what the backend reports depends on its build (core,
+//  RUNNER_MLX). Stock Ollama reports the runner's last reading of
+//  what it holds: the weights right after a load, more as the KV
+//  cache grows with every conversation. The runner that panicked the
 //  reference machine on Oct. 30, 2026, was booked at 16.9 GiB when it
-//  loaded and held 78.8 (issue #45). So the number is a reading, not
-//  a size: a job admitted beside a freshly loaded model is admitted
+//  loaded and held 78.8 (issue #45). That number is a reading, not a
+//  size: a job admitted beside a freshly loaded model is admitted
 //  into memory the model has yet to take, and a reading remembered
-//  from an earlier load is the same number, only older.
+//  from an earlier load is the same number, only older. A build with
+//  upstream's prediction reports the larger of the reading and a
+//  forecast made at load.
 //
-//  What the runner will grow to cannot be worked out here. The
-//  backend does not report the attention layout a KV estimate needs
-//  (docs/memory-broker.md). So the only size for such a model is the
-//  one the operator sets, and with none the size is unknown, which
-//  admits nothing: a rule of thumb in its place would be a guess the
-//  budget then trusts.
+//  Nothing in the API says which kind of number this is, so the
+//  broker takes neither for a size, on either build. It makes no
+//  estimate of its own: the backend does not report the attention
+//  layout a KV estimate needs (docs/memory-broker.md), and a rule of
+//  thumb in its place would be a guess the budget then trusts. So the
+//  only size for such a model is the one the operator sets, and with
+//  none the size is unknown, which admits nothing.
+//
+//  That is stricter than a backend which books a good prediction
+//  deserves. Whether to trust such a backend, and how to know it is
+//  one, is an open call, not something this function can settle.
 //
 //  A backend that names no runner makes this false for every model,
 //  and each is sized as before.
