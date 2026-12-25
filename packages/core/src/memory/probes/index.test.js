@@ -1,5 +1,5 @@
 import { assertEquals } from "@std/assert";
-import { MEMORY_PROBES } from "./index.js";
+import { isSharedMemoryCeiling, MEMORY_PROBES } from "./index.js";
 
 //  Which probe findMemoryProbe() picks depends on the machine the
 //  tests run on, so only the order is checked here. Each probe's own
@@ -19,4 +19,25 @@ Deno.test("probes — every probe has the whole contract", () => {
         assertEquals(typeof probe.isSupported, "function");
         assertEquals(typeof probe.read, "function");
     }
+});
+
+Deno.test("probes — only the Linux GPU probes let the config lower", () => {
+    //  macOS is left out on purpose: PyTorch's cap is a ratio of the
+    //  measured number there. A probe that gains the flag by accident
+    //  would lose that cap whenever memory.ceiling_gib is set.
+    const lowers = MEMORY_PROBES
+        .filter((probe) => probe.configLowersCeiling === true)
+        .map((probe) => probe.id);
+
+    assertEquals(lowers, ["nvidia", "amd"]);
+});
+
+Deno.test("probes — the shared-memory check is exported", () => {
+    //  `saxby reserve` imports it from the package, beside the probes.
+    assertEquals(
+        isSharedMemoryCeiling(
+            "amdgpu card0 mem_info_gtt_total (shared memory)",
+        ),
+        true,
+    );
 });

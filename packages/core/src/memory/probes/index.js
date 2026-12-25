@@ -24,7 +24,7 @@
 //  every reading (probes/detect.js, file checks only), and report an
 //  unknown that says to restart saxbyd once it is there.
 
-import { AmdMemoryProbe } from "./amd.js";
+import { AmdMemoryProbe, isSharedMemoryCeiling } from "./amd.js";
 import { DarwinMemoryProbe, WIRED_LIMIT_KEY } from "./darwin.js";
 import { LinuxMemoryProbe } from "./linux.js";
 import { NvidiaMemoryProbe } from "./nvidia.js";
@@ -32,6 +32,7 @@ import { NvidiaMemoryProbe } from "./nvidia.js";
 export {
     AmdMemoryProbe,
     DarwinMemoryProbe,
+    isSharedMemoryCeiling,
     LinuxMemoryProbe,
     NvidiaMemoryProbe,
     WIRED_LIMIT_KEY,
@@ -43,6 +44,12 @@ export {
  *     or null when this machine cannot say.
  * @property {string} ceilingSource - Where the ceiling came from, or
  *     why it is unknown. Shown in messages and logged.
+ * @property {boolean} [ceilingTransient] - True when the ceiling is
+ *     unknown because this one reading failed, as when a program gave
+ *     no answer in time, so the next reading may have it. Left out
+ *     when the unknown stands until the machine or the config
+ *     changes. It only picks the advice: "try again", or "set
+ *     memory.ceiling_gib".
  * @property {number | null} usedBytes - Memory in use now (wired
  *     pages on macOS, the GPU's memory on a Linux machine with a card
  *     or chip the probe reads). Observed for the log, never budgeted.
@@ -56,6 +63,15 @@ export {
  * @property {() => boolean} isSupported - True when this is the probe
  *     for this machine: its OS and, on Linux, its GPU driver.
  * @property {() => Promise<MemoryReading>} read - Never throws.
+ * @property {boolean} [configLowersCeiling] - True when
+ *     memory.ceiling_gib may lower this probe's measured ceiling: the
+ *     broker then counts the smaller of the two, and never the
+ *     larger. The Linux GPU probes say yes. The macOS probe leaves it
+ *     out, so its measured ceiling wins as it always has: PyTorch's
+ *     cap in `saxby reserve` is a ratio of that measured number, and
+ *     the reserve reply carries one ceiling, so a lowered one would
+ *     turn the cap off. On macOS the number is a setting anyway, and
+ *     `saxby vram-guard-mac` lowers it at the source.
  */
 
 /**
