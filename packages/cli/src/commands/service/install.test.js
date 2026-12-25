@@ -132,6 +132,14 @@ Deno.test("wrapper check — another script is not one", () => {
     assertEquals(isDenoInstallWrapper(bytesOf(OTHER_SCRIPT)), false);
 });
 
+Deno.test("wrapper check — the marker need not be the second line", () => {
+    //  Deno writes it second. A wrapper with a line added above the
+    //  marker is still a wrapper.
+    const edited = WRAPPER.replace("#!/bin/sh\n", "#!/bin/sh\n# mine\n");
+
+    assertEquals(isDenoInstallWrapper(bytesOf(edited)), true);
+});
+
 Deno.test("wrapper check — the marker alone is not enough", () => {
     //  A text file that quotes the line, and a script that only
     //  mentions it inside a longer line.
