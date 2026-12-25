@@ -113,6 +113,101 @@ Deno.test("config — every reserved name in a file is listed", () => {
     assert(message.includes("client_routes.prototype"));
 });
 
+//  =====================================================================
+//  Fields named for a built-in
+//  =====================================================================
+//  The validator asks whether a field is known with `key in entries`,
+//  and every plain object answers to `constructor`, `toString` and
+//  their kin. A field of that name passed as known and was then left
+//  out: the one kind of unknown field that did not stop the boot.
+
+const BUILT_IN_FIELDS = [
+    "constructor",
+    "__proto__",
+    "toString",
+    "valueOf",
+    "hasOwnProperty",
+];
+
+Deno.test("config — a field named for a built-in is unknown too", () => {
+    const profile = { model: "embed-model", dim: 3, threshold: 0.6 };
+
+    for (const field of BUILT_IN_FIELDS) {
+        const stray = mapWith(field, true);
+
+        const cases = [
+            [field, stray],
+            [`catalog.model-a.${field}`, {
+                catalog: {
+                    "model-a": { name: "model-a", max_context: 4096, ...stray },
+                },
+            }],
+            [`personas.coder.${field}`, {
+                personas: { coder: { default_model: "model-a", ...stray } },
+            }],
+            [`memory.${field}`, { memory: stray }],
+            [`message_prefix.${field}`, { message_prefix: stray }],
+            [`client_defaults.leantype.${field}`, {
+                client_defaults: { leantype: stray },
+            }],
+            [`trusted_proxies.0.${field}`, {
+                trusted_proxies: [{
+                    kind: "tailscale-serve",
+                    host: "box.example.ts.net",
+                    ...stray,
+                }],
+            }],
+            [`semantic.${field}`, {
+                semantic: {
+                    active: "real",
+                    profiles: { real: profile },
+                    ...stray,
+                },
+            }],
+            [`semantic.profiles.real.${field}`, {
+                semantic: {
+                    active: "real",
+                    profiles: { real: { ...profile, ...stray } },
+                },
+            }],
+        ];
+
+        for (const [path, overrides] of cases) {
+            const message = messageFor(config(overrides));
+
+            assert(
+                message.includes(`unknown field '${path}'`),
+                `${path}: ${message}`,
+            );
+        }
+    }
+});
+
+//  The comparison that finds such a field must not turn on a config
+//  that says nothing wrong: every default, and a field a caller in
+//  code leaves undefined.
+Deno.test("config — a field left out or undefined is not unknown", () => {
+    validateConfig(config({ semantic: undefined, log_path: undefined }));
+
+    validateConfig(config({
+        memory: {},
+        message_prefix: {},
+        client_names: {},
+        trusted_proxies: [],
+        allowed_hosts: ["compose-service"],
+        catalog: {
+            "model-a": {
+                name: "model-a",
+                max_context: 4096,
+                capabilities: ["TAG_CODER"],
+            },
+        },
+        personas: {
+            coder: { default_model: "model-a", exemplars: ["refactor"] },
+        },
+    }));
+});
+
 Deno.test("config — prompt text is not logged unless asked for", () => {
     const parsed = validateConfig(config());
 
