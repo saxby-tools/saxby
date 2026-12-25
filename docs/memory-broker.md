@@ -248,8 +248,11 @@ curl -s http://127.0.0.1:11435/saxby/v1/reservations
 The same answer lists, under `needs_size_gib`, each catalog model and
 the active embedder that is on the MLX runner with no `size_gib`,
 loaded or not. The gap can be read there before a job is refused for
-it. When the backend does not answer `/api/tags`, the list holds only
-the ones `/api/ps` shows loaded on that runner.
+it. A catalog model that a semantic profile gives a `size_gib` is
+left out unless it is pinned: once it is loaded that profile sizes
+it, so no job is refused for it. When the backend does not answer
+`/api/tags`, the list holds only the ones `/api/ps` shows loaded on
+that runner.
 
 ## Pinned models
 
