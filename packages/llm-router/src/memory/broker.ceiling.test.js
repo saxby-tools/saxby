@@ -478,6 +478,60 @@ Deno.test("broker — stuck after a good reading, nothing gets in", async () => 
     }
 });
 
+Deno.test("broker — a card swapped under a stuck nvidia-smi", async () => {
+    //  The second review's case. A 24 GiB card is read, and 24 is what
+    //  the config says, rightly. The card is swapped for a 4 GiB one,
+    //  and an nvidia-smi hangs across the swap and outlives SIGKILL. A
+    //  fresh nvidia-smi would answer "4096, 10", and before the
+    //  one-at-a-time rule one was started at every reading. So the
+    //  total in hand is the old card's, and counting it, or the
+    //  config, admits jobs the old code measured and refused.
+    const BIG_CARD = runResult({ code: 0, stdout: "24576, 10\n" });
+    const SMALL_CARD = runResult({ code: 0, stdout: "4096, 10\n" });
+    const runs = [];
+
+    const { broker, later } = harness({
+        probe: nvidiaProbe(
+            [BIG_CARD, GOT_STUCK, NOT_STARTED, NOT_STARTED, SMALL_CARD],
+            runs,
+        ),
+        memory: { ceiling_gib: 24 },
+    });
+
+    //  1. The 24 GiB card, read at boot.
+    const boot = await broker.snapshot();
+
+    assertEquals(boot.budget.ceilingBytes, gibToBytes(24));
+
+    //  2 to 4. The swap, with the stuck program in the way. Nothing is
+    //  looked at, so nothing is admitted: not 20 GiB, not 8.
+    for (const gib of [20, 20, 8]) {
+        later();
+
+        const got = await reserve(broker, gib);
+
+        assertEquals(got.admitted, false, `${gib} GiB while blocked`);
+        assertEquals(got.budget.ceilingBytes, null, `${gib} GiB`);
+        assertStringIncludes(
+            got.reason,
+            "cannot be read until a stuck program is gone or saxbyd restarts",
+        );
+    }
+
+    //  5. The stuck one exits, and the card that is there is read.
+    later();
+
+    const after = await reserve(broker, 8);
+
+    assertEquals(after.admitted, false);
+    assertEquals(after.budget.ceilingBytes, gibToBytes(4));
+    assertStringIncludes(after.reason, "can never fit");
+    assertEquals((await reserve(broker, 3)).admitted, true);
+
+    //  One program per reading: none was started beside the stuck one.
+    assertEquals(runs.length, 5);
+});
+
 Deno.test("broker — stuck with no config, nothing is admitted", async () => {
     const { broker, later } = harness({
         probe: nvidiaProbe([ANSWERED, GOT_STUCK, NOT_STARTED]),
