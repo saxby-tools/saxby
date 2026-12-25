@@ -1,5 +1,6 @@
 import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
-import { join } from "@std/path";
+import { isAbsolute, join, relative } from "@std/path";
+import { SERVICE_ADAPTERS } from "../../services/index.js";
 import { isDenoInstallWrapper, resolveBinary } from "./install.js";
 
 //  =====================================================================
@@ -114,6 +115,19 @@ async function refusal(flag, searchPath) {
 
     return error.message;
 }
+
+//  A PATH entry the way a shell allows one: counted from the folder
+//  the command runs in. The test never changes folder. It names the
+//  temp folder from where it already is.
+function relativeToHere(dir) {
+    return relative(Deno.cwd(), dir);
+}
+
+//  The line that names the program in each kind of service file.
+const PROGRAM_LINE = {
+    launchd: (path) => `<string>${path}</string>`,
+    systemd: (path) => `ExecStart="${path}"`,
+};
 
 //  =====================================================================
 //  Telling a wrapper from everything else
@@ -353,6 +367,78 @@ Deno.test("resolve — --bin must name an executable file", async () => {
                 await refusal(path, ""),
                 `${path} is not an executable file.`,
             );
+        }
+    });
+});
+
+//  =====================================================================
+//  The path that goes in the service file
+//  =====================================================================
+//  launchd and systemd do not start a service from the folder
+//  `saxby service install` ran in, so a relative path in the service
+//  file would name nothing when the service starts.
+
+Deno.test("resolve — a relative PATH entry comes back absolute", async () => {
+    await withDirs(async ({ first }) => {
+        const path = join(first, "saxbyd");
+        const entry = relativeToHere(first);
+
+        await writeFile(path, MACH_O);
+
+        assertEquals(isAbsolute(entry), false);
+
+        assertEquals(await resolveBinary(undefined, entry), {
+            path,
+            unchecked: null,
+        });
+    });
+});
+
+Deno.test("resolve — a relative entry's wrapper is named in full", async () => {
+    await withDirs(async ({ first }) => {
+        const path = join(first, "saxbyd");
+
+        await writeFile(path, WRAPPER);
+
+        const message = await refusal(undefined, relativeToHere(first));
+
+        assertEquals(message.startsWith(`${path} is a 'deno install'`), true);
+    });
+});
+
+Deno.test("resolve — a later relative entry is absolute too", async () => {
+    await withDirs(async ({ first, second }) => {
+        const path = join(second, "saxbyd");
+        const entries = [first, second].map(relativeToHere).join(":");
+
+        await writeFile(path, ELF);
+
+        const found = await resolveBinary(undefined, entries);
+
+        assertEquals(found.path, path);
+    });
+});
+
+Deno.test("service file — a relative entry is written absolute", async () => {
+    //  Both kinds of service file, from the one place the path is
+    //  worked out. The whole line is compared: a relative path that
+    //  climbs out with `..` ends in the absolute one, so a search for
+    //  the absolute path alone would find it there too.
+    await withDirs(async ({ first }) => {
+        const path = join(first, "saxbyd");
+
+        await writeFile(path, MACH_O);
+
+        const found = await resolveBinary(undefined, relativeToHere(first));
+
+        for (const adapter of SERVICE_ADAPTERS) {
+            const text = adapter.render({
+                instance: null,
+                binary: found.path,
+                environment: {},
+            });
+
+            assertStringIncludes(text, PROGRAM_LINE[adapter.id](path));
         }
     });
 });
