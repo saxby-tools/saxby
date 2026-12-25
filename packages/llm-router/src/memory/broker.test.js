@@ -2414,6 +2414,66 @@ Deno.test("case — a load is not sized by another spelling", async () => {
     );
 });
 
+Deno.test("case — a pinned name in another case is not pinned", async () => {
+    //  CASED is pinned at 50 GiB, so a request for CASED passes the
+    //  gate: its space is held. A request for LISTED is not that
+    //  request. Taken for the pinned model it would pass with no
+    //  check and no hold, where an exact match made it a load of its
+    //  own. It is judged as one, with the pinned name's floor.
+    const pinned = { pinned: true, size_gib: 50 };
+
+    //  Seen loaded at 17 GiB under the spelling asked for.
+    const seen = caseHarness(pinned, [], { sizes: remembered(LISTED, 17) });
+
+    //  96 - 8 - 51 pinned - 1 reserved leaves 36: no room for 50.
+    await reserve(seen.broker, 1);
+
+    const sized = await gate(seen.broker, LISTED);
+
+    assertEquals(sized.admitted, false);
+    assertStringIncludes(sized.reason, `'${LISTED}' needs 50.0 GiB`);
+    assert(!sized.reason.includes("is pinned"));
+
+    //  Never seen under that spelling, its size is unknown.
+    const unseen = caseHarness(pinned, []);
+
+    await reserve(unseen.broker, 1);
+
+    const unsized = await gate(unseen.broker, LISTED);
+
+    assertEquals(unsized.admitted, false);
+    assertStringIncludes(unsized.reason, `'${LISTED}' has no known size`);
+    assertStringIncludes(unsized.reason, CASE_HINT);
+    assertEquals((await unseen.broker.snapshot()).holds, []);
+
+    //  The pinned spelling itself still passes.
+    assert((await gate(unseen.broker, CASED)).admitted);
+});
+
+Deno.test("case — a hold still counts beside its other spelling", async () => {
+    //  A load of CASED, 20 GiB by its size_gib, is noted while the
+    //  backend lists LISTED at 17. A hold is dropped once the backend
+    //  lists its model, since the row then counts in its place. A row
+    //  in another case is not that: dropping the hold for it would
+    //  read 20 GiB as free that an exact match kept reserved.
+    const { broker } = caseHarness({ size_gib: 20 }, [listedRow(17)]);
+
+    track(broker, CASED);
+
+    const { budget } = await broker.snapshot();
+
+    //  The hold, and the row raised to the same floor.
+    assertEquals(budget.reservedBytes, gibToBytes(20));
+    assertEquals(budget.loadedBytes, gibToBytes(20));
+    assertEquals(budget.freeBytes, gibToBytes(96 - 8 - 1 - 20 - 20));
+
+    //  47 GiB free. With the hold dropped it would read 67.
+    const got = await reserve(broker, 55, { timeoutMs: 0 });
+
+    assertEquals(got.admitted, false);
+    assertStringIncludes(got.reason, "reserved 20.0 GiB");
+});
+
 Deno.test("case — a model loaded in another case is still gated", async () => {
     //  The backend would serve this from the model it holds. The gate
     //  does not take the two names for one model, so it asks for the
