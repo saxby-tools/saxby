@@ -329,11 +329,17 @@ export const MIGRATIONS = [
     //  it, as it shows an injected prompt.
     //
     //  audio_moved is how many of the request's messages were
-    //  reordered: a count, nothing from a message. 0 means none was,
-    //  which covers a request with no audio and one whose audio was
-    //  already in front. NULL is a row from before this column, when
-    //  nothing was moved and a clip behind its text went upstream
-    //  that way.
+    //  reordered: a count, nothing from a message. 0 means none was.
+    //  NULL is a row from before this column, when nothing was moved
+    //  and a clip behind its text went upstream that way.
+    //
+    //  The count describes the body Saxby built, and outcome says
+    //  whether that body was sent: the move runs before routing can
+    //  refuse and before the memory gate, so a refused row carries a
+    //  count too. Nor does it count only what the client put out of
+    //  order. With the time note on, a message that is audio alone
+    //  counts, because its note is a text part and the clip is moved
+    //  ahead of it.
     `
     ALTER TABLE decision_log ADD COLUMN audio_moved INTEGER;
     `,
