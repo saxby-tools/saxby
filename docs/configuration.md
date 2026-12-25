@@ -865,9 +865,12 @@ broker is always on.
 | `heartbeat_interval_s` | `10`    | How often jobs check in and dead ones are dropped      |
 | `ceiling_gib`          | none    | The GPU's maximum, used only when it can't be measured |
 
-On Linux, set `ceiling_gib`: the Linux probe measures no ceiling yet,
-and without one every job is refused. See
-[Memory broker](memory-broker.md).
+On Linux, the ceiling is measured only with one NVIDIA card, or one
+AMD card or shared-memory chip. With anything else, set
+`ceiling_gib`, or every job is refused. Lower `margin_gib` for a
+card: the default leaves a card of 8 GiB or less no room at all. The
+Linux readings have not run on real hardware yet. See
+[Memory broker](memory-broker.md#platforms).
 
 ## When the file is wrong
 
