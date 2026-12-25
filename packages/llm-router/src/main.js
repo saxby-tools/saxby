@@ -230,7 +230,9 @@ function isUnsizedAtRest(entry) {
  * to run `saxby reserve`. A backend that did not answer is noted too;
  * it is read again at every request. So is a ceiling reading that
  * failed this once, as when nvidia-smi gives no answer: that line
- * asks for no setting, since the next reading may work
+ * says it is read again for every job, and names memory.ceiling_gib
+ * only for a failure that does not pass. A reading that a stuck
+ * program blocked says when it will be read again
  * (memory/ceiling.js).
  *
  * A margin at or above the ceiling is warned about, like a pinned
