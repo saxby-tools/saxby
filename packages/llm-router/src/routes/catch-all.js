@@ -234,7 +234,7 @@ async function forwardLoad(c) {
     }
 
     const tracer = startTrace("proxy");
-    const loadHold = createLoadHold();
+    const loadHold = createLoadHold(c.env?.completed);
 
     //  While a job holds a reservation, the load must fit first
     //  (docs/memory-broker.md). The same gate as the chat route
