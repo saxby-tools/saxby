@@ -28,6 +28,15 @@
 //  read, not when it is written: a floor baked into the row would
 //  outlive a lowered size_gib and pass as a measurement.
 //
+//  A row for a model on Ollama's MLX runner measures only the moment
+//  it was read: the backend reports what that runner holds when it is
+//  asked, and the runner grows after. The row is kept all the same,
+//  because the broker counts it only above the model's size_gib,
+//  where a bigger number errs the safe way, and never in place of
+//  one (broker.js, isUnsized). Which runner a model is on is not
+//  stored here. The backend is asked at each decision, since a model
+//  can be pulled again on another runner.
+//
 //  Kept in the decision-log file (table model_sizes), like the
 //  exemplar vectors, so a saxbyd restart does not forget them. A cache
 //  only ever makes the broker less careful than it needs to be, never
