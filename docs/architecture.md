@@ -135,7 +135,9 @@ once the guard has let it through:
    client's defaults, the `/command` strip, the model's
    `system_prefix`, the time note and the audio move. Then the row is
    told what was added. A request stopped at step 5 or 7 is never
-   rewritten, so its row never says anything was.
+   rewritten, so its row never says anything was. If the rewrite
+   itself fails, the client gets a 500 and the row is closed with the
+   outcome `router_error`.
 9. **Proxy.** The request goes upstream with only `Content-Type` and
    `Authorization`, asking the backend to report token usage.
 10. **Observe**
@@ -197,8 +199,14 @@ Saxby added to it. Until then the row says nothing was added.
 are queued and flushed in batches — every 50 rows or 500 ms,
 whichever comes first — in one transaction. The insert and both
 updates share one queue, so an update can never land before its row
-exists.
-On `SIGINT` or `SIGTERM` the queue is flushed before exit.
+exists. On `SIGINT` or `SIGTERM` the queue is flushed before exit.
+
+A hard kill flushes nothing, so whatever was queued in the last half
+second is lost. For a request that had just gone upstream, that can
+be the update that says what Saxby added, with the insert already on
+disk from an earlier flush. Its row stays open and says nothing was
+added, though the body was rewritten and sent. That is the cost of
+writing the row before the body is rewritten.
 
 The flush itself runs on the event loop, from a timer or from the
 request that queued the 50th row. It is fast when the file can be
