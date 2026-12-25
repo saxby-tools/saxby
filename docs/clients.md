@@ -183,7 +183,9 @@ OpenClaw sizes conversations against `contextWindow`. Saxby checks
 each request against the chosen model's `max_context` and moves on to
 a bigger model when one is too small. A window larger than your
 smallest models means long conversations get rerouted, and refused
-only when no model in the catalog fits.
+only when no model routing can reach fits. A model you keep out of
+routing is never used for this, even when it has room; see
+[Fitting the context window](routing.md#fitting-the-context-window).
 
 OpenClaw uses the OpenAI JavaScript SDK, so the decision log calls it
 `openai`, and so is any other client built on that SDK. To have it
