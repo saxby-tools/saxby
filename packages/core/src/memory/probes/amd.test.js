@@ -452,6 +452,45 @@ Deno.test("amd — a card's usage too large is unknown", async () => {
     assertStringIncludes(past.usedSource, "more in use than");
 });
 
+//  A usage count just under the largest number JavaScript holds
+//  exactly. One of these is read; two of them added are not exact.
+const NEARLY_UNSAFE = "9007199254740000\n";
+
+Deno.test("amd — a chip's usage that adds past exact is not", async () => {
+    //  Each file is a count to trust. Their sum is not, and a sum that
+    //  JavaScript has rounded is not what the chip holds.
+    const reading = await read({
+        card0: {
+            ...CHIP,
+            mem_info_vram_used: NEARLY_UNSAFE,
+            mem_info_gtt_used: NEARLY_UNSAFE,
+        },
+    });
+
+    assertEquals(reading.usedBytes, null);
+    assertStringIncludes(reading.usedSource, "card0");
+    assertStringIncludes(reading.usedSource, "is not a byte count to trust");
+
+    //  The ceiling does not come from usage, and is still read.
+    assertEquals(reading.ceilingBytes, 120 * GIB);
+});
+
+Deno.test("amd — devices' usage that adds past exact is not", async () => {
+    //  Each device's own usage is exact here. The total over both is
+    //  not.
+    const busy = {
+        ...CHIP,
+        mem_info_vram_used: bytes(0),
+        mem_info_gtt_used: NEARLY_UNSAFE,
+    };
+
+    const reading = await read({ card0: busy, card1: busy });
+
+    assertEquals(reading.usedBytes, null);
+    assertStringIncludes(reading.usedSource, "summed over 2 devices");
+    assertStringIncludes(reading.usedSource, "is not a byte count to trust");
+});
+
 Deno.test("amd — a chip's GTT of -1 as unsigned is no ceiling", async () => {
     const reading = await read({
         card0: { ...CHIP, mem_info_gtt_total: `${UINT64_MAX}\n` },
