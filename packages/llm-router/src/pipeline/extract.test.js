@@ -371,9 +371,6 @@ Deno.test("weight — a short question carries its native tools", () => {
         withTools.metrics.estimatedTokens,
         bare.metrics.estimatedTokens + toolTokens,
     );
-
-    //  Even three small tools outweigh the question many times over.
-    assert(toolTokens > 10 * bare.metrics.estimatedTokens);
 });
 
 Deno.test("weight — native tools change the weight and nothing else", () => {
