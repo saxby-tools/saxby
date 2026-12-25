@@ -174,9 +174,10 @@ part. Before a chat request goes to the backend, Saxby moves every
 clip in a message ahead of that message's other parts. Text then
 audio goes out as audio then text.
 
-The reason is one measurement. On Dec. 24, 2026, Voxtral Mini 3B on
-Ollama 0.40.25 was sent a clip and text in each order, at temperature
-0, twice each:
+The reason is one measurement. On Dec. 24, 2026, Voxtral Mini 3B was
+sent a clip and text in each order, at temperature 0, twice each. The
+backend was Ollama build `0.40.25+saxby.7fd0400c`, a patched build;
+stock 0.40.25 was not tested.
 
 | Parts in the user message | Prompt tokens | Answer                                     |
 | ------------------------- | ------------- | ------------------------------------------ |
@@ -188,9 +189,11 @@ Ollama 0.40.25 was sent a clip and text in each order, at temperature
 The token counts show the clip reached the model in both of the first
 two rows. Only the order decided whether the model used it. OpenAI's
 own examples put the text first, so a client written from them sends
-the order that failed. The result was the same through Saxby and
-straight to Ollama's `/v1/chat/completions`. Ollama's own `/api/chat`
-put the clip first by itself and transcribed it.
+the order that failed. The result was the same straight to Ollama's
+`/v1/chat/completions` and through Saxby as it was that day, before
+this change, when it passed the parts on in the client's order.
+Ollama's own `/api/chat` put the clip first by itself and transcribed
+it.
 
 How it works:
 
@@ -222,6 +225,12 @@ same number. Neither holds anything from the message. With the
 audio alone counts too: its note is text, and the clip is moved ahead
 of it. `/saxby/v1/explain` does not show the move, since it reports
 the routing decision and forwards nothing.
+
+The count describes the body Saxby built, not what the backend got.
+The move is made before routing can refuse a request and before the
+memory gate, so a request that was never sent still has its count.
+The row's `outcome` says whether it was sent: `refused` and
+`memory_refused` rows never reached the backend.
 
 ## Seeing why
 
