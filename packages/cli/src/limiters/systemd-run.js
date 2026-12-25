@@ -33,12 +33,15 @@
 //  it. The cap is known to hold the job's own RAM; the ledger is what
 //  keeps the reservation.
 //
-//  What happens at the cap depends on swap. With swap on, the kernel
-//  first pushes the job's memory out to swap: the job slows down and
-//  keeps growing there. Only when nothing more can be pushed out, or
-//  with no swap at all, does the out-of-memory killer stop it. A hard
-//  stop at the cap would need MemorySwapMax=0 beside it, which this
-//  limiter does not set.
+//  NO WAY ROUND THROUGH SWAP. MemoryMax alone is not a hard stop.
+//  With swap on, the kernel first pushes a job at its cap out to
+//  swap, and the job slows down and keeps growing there. So
+//  MemorySwapMax=0 is set beside it, which gives the job's cgroup no
+//  swap at all. At the cap the kernel then frees what it can, and
+//  when that is not enough the out-of-memory killer stops the job.
+//  A job that would have got by on a little swap is stopped too. On
+//  a shared-memory chip the reservation is meant to be the job's
+//  whole memory, so that is the cap doing its work.
 //
 //  NOT YET RUN. Built from systemd's documentation and source and
 //  checked against fixtures only: the checks, the arguments and the
@@ -47,7 +50,8 @@
 //  The job is started as:
 //
 //    /usr/bin/systemd-run --user --scope
-//        --property=MemoryMax=<bytes> -- <command> [args...]
+//        --property=MemoryMax=<bytes> --property=MemorySwapMax=0
+//        -- <command> [args...]
 //
 //  With --scope, systemd-run registers a scope for ITS OWN process and
 //  then becomes the job: start_transient_scope in systemd's
@@ -114,6 +118,10 @@ const CONTROLLERS_FILE = "cgroup.controllers";
 const MEMORY_CONTROLLER = "memory";
 
 const WHITESPACE_PATTERN = /\s+/;
+
+//  No swap for the job, so the cap cannot be dodged by being pushed
+//  out to it (NO WAY ROUND THROUGH SWAP, above).
+const NO_SWAP = "MemorySwapMax=0";
 
 //  The end of every "not set" line that is about the machine, not
 //  about systemd: where the cap is for, and what that leaves uncapped.
@@ -268,10 +276,10 @@ function findProblem(plan, host) {
 
 /**
  * Caps a job's system RAM at its reservation by starting it inside a
- * `systemd-run --user --scope` with MemoryMax, on a shared-memory
- * chip only. On a machine with a GPU card it sets no cap and says so.
- * Static only, so MEMORY_LIMITERS holds the class itself and nothing
- * is constructed.
+ * `systemd-run --user --scope` with MemoryMax and no swap, on a
+ * shared-memory chip only. On a machine with a GPU card it sets no
+ * cap and says so. Static only, so MEMORY_LIMITERS holds the class
+ * itself and nothing is constructed.
  */
 export class SystemdRunLimiter {
     /** The short name code picks this limiter by. */
@@ -316,10 +324,12 @@ export class SystemdRunLimiter {
                 "--user",
                 "--scope",
                 `--property=${limit}`,
+                `--property=${NO_SWAP}`,
                 "--",
             ],
-            summary: `${limit} on the job's system RAM, which on a ` +
-                `shared-memory chip is where GPU memory comes from`,
+            summary: `${limit} and ${NO_SWAP} on the job's system ` +
+                `RAM, which on a shared-memory chip is where GPU ` +
+                `memory comes from`,
         };
     }
 }

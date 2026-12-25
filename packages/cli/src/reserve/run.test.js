@@ -591,6 +591,7 @@ Deno.test("reserve — the systemd-run limiter's whole command", async () => {
             "--user",
             "--scope",
             `--property=MemoryMax=${GIB}`,
+            "--property=MemorySwapMax=0",
             "--",
             "/opt/my tools/job",
             "--out=a b.png",

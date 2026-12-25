@@ -88,8 +88,35 @@ Deno.test("systemd-run — the job goes in a scope with MemoryMax", () => {
         "--user",
         "--scope",
         "--property=MemoryMax=12884901888",
+        "--property=MemorySwapMax=0",
         "--",
     ]);
+});
+
+Deno.test("systemd-run — the job gets no swap to grow into", () => {
+    //  With swap on, MemoryMax alone moves a job at its cap out to
+    //  swap, where it keeps growing. The two always go together.
+    const sizes = [1, GIB, 12 * GIB, 120 * GIB];
+
+    for (const size of sizes) {
+        const got = wrap(size);
+
+        assertEquals(
+            got.prefix.includes("--property=MemorySwapMax=0"),
+            true,
+            String(size),
+        );
+        assertEquals(got.prefix.at(-1), "--");
+    }
+});
+
+Deno.test("systemd-run — the message names both limits", () => {
+    const got = wrap(GIB);
+
+    assertStringIncludes(
+        got.summary,
+        "MemoryMax=1073741824 and MemorySwapMax=0",
+    );
 });
 
 Deno.test("systemd-run — the message says what is capped", () => {
