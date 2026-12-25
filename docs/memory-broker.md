@@ -115,8 +115,24 @@ careful; a smaller one never lowers the count, because the backend's
 number can be less than the model needs.
 
 When the backend lists one name twice, which Ollama can do for a tag
-that holds a build per runner, each row is counted on its own. A
-pinned model is still counted once, from one of its rows.
+that holds a build per runner, each row is counted on its own. For a
+pinned model, the largest row is the pinned model itself, and each
+further row is counted as loaded, with the same `size_gib` as its
+floor. A second build goes when the backend unloads it, so a job may
+wait for its space.
+
+**A `size_gib` is a floor whatever case the name is in.** Ollama
+ignores case in a model's name. It lists a model under the spelling
+it was stored with, whatever spelling a request used. So a catalog
+key written `foo:q4` for a model that `ollama list` shows as `Foo:Q4`
+still loads the model, and `/api/ps` then lists it as `Foo:Q4`. That
+is read from Ollama's source, v0.40.0 through v0.40.26, and has not
+been watched on a running backend. A size the broker knows is raised
+to the largest `size_gib` the config gives the name in any case.
+
+That is all a case difference does. The broker does not take the two
+spellings for one model anywhere that would make it count less
+([Limits](#limits)). Spell each name the way `ollama list` shows it.
 
 **A model on Ollama's MLX runner is sized by `size_gib` alone.** What
 Ollama reports for such a model depends on the build:
@@ -188,7 +204,8 @@ would not help, so there is no wait.
 **An unknown is never free memory.** If any term cannot be known,
 nothing is admitted. The refusal says which term:
 
-- the ceiling cannot be measured (see [Platforms](#platforms))
+- the ceiling cannot be measured (see [Platforms](#platforms)), or
+  the number handed over cannot be a ceiling
 - the backend did not answer `/api/ps`, or `/api/tags`, which says
   which runner serves each model
 - a pinned model has no known size
@@ -202,6 +219,25 @@ refused at once rather than after `wait_timeout_s`. The rest may
 clear in time, so a job waits for them. The backend may answer on the
 next poll, a loaded model goes when the backend unloads it, and a
 load ends with its request.
+
+**A ceiling that cannot be one is no ceiling.** The broker checks the
+number it is handed, from the probe or from `memory.ceiling_gib`. It
+must be a finite number above 0 and no more than 65,536 GiB (64 TiB).
+Anything else is an unknown ceiling, and the refusal says what was
+wrong with the number and where it came from:
+
+```
+1.0 GiB wanted, but free memory is unknown: the memory ceiling is unknown: a ceiling of Infinity bytes is not finite; it came from memory.ceiling_gib, because iogpu.wired_limit_mb is 0, the macOS default, which only Metal reports
+```
+
+The check is there because the budget only asks whether a request is
+more than what is left. Nothing is more than an infinite ceiling, and
+no request is "more than" a value that is not a number, so without
+the check a job of any size would fit. 64 TiB is all the memory Linux
+maps on an x86-64 machine with four-level page tables. A GPU's memory
+is part of a machine's memory at most, so a larger ceiling was not
+measured. The bound catches a counter that overflowed or a field read
+in the wrong unit. It does not check that a smaller number is right.
 
 The current budget, in bytes:
 
@@ -313,7 +349,11 @@ that names a model before it is sent to the backend:
 - **No job held:** not checked. No call to the backend, no wait. The
   load is still counted, as described below.
 - **The model is loaded:** sent at once.
-- **The model is pinned:** sent at once. Its space is already held.
+- **The model is pinned and its size is known:** sent at once. Its
+  space is already held.
+- **The model is pinned and its size is not known:** HTTP 503 at
+  once. No space is held for a model with no size, so its load would
+  land beside the job in memory nothing set aside.
 - **Otherwise:** sent once its size fits in `free`. Until then it
   waits, up to `memory.wait_timeout_s`, then gets HTTP 503.
 
@@ -335,7 +375,22 @@ model. A model with neither waits until no job is held. So does a
 model on the MLX runner with no `size_gib`, whatever the backend has
 reported for it: its load waits while a job holds memory, and the 503
 says why and what to set. A model that is already loaded always
-passes, and so does a pinned one.
+passes, and so does a pinned one whose size is known.
+
+A pinned model with no known size cannot be met by a new job: every
+job is refused while one exists ([Pinned models](#pinned-models)).
+But a job can already be running when it appears. A job registers
+again, with no budget check, after saxbyd restarts. A saved config
+can pin a model under a job that was admitted before. In both cases
+the pinned model's own load gets the 503 until the job ends, and the
+message names the fix:
+
+```
+Saxby is holding GPU memory for a running job: 'gemma4:31b' is pinned, but no space is held for it: it has no known size; give it size_gib, or load it once, whole, while no job holds memory
+```
+
+With no job held, requests are not checked, so the model loads and is
+measured then.
 
 `saxby/<model>` bypass requests and raw model names are checked the
 same way. They load models too.
@@ -557,6 +612,11 @@ most one interval.
 **`ceiling_gib`** fills in only when the probe cannot measure the
 ceiling. A measured ceiling always wins. Set it to the GPU's real
 maximum; a guess that is too high lets the broker overfill the GPU.
+It is checked like a measured ceiling: above 65,536 GiB it is not
+used, and every job is refused ([The budget](#the-budget)). It does
+not stand in for a number the probe got wrong. It is for a machine
+that cannot measure, and a probe that hands over a broken number is a
+fault to fix, not a gap to fill.
 
 ## The API
 
@@ -610,7 +670,9 @@ means saxbyd restarted.
 
 Each model in the budget's `pinned` and `loaded` lists carries the
 `runner` the backend names for it, and its `bytes` are `null` when
-its size is unknown; `unknowns` then says why. `needs_size_gib` names
+its size is unknown; `unknowns` then says why. Such a model also
+carries `alias` when the config gives a `size_gib` to the same name
+in another case: the config's spelling. `needs_size_gib` names
 each catalog model and the active embedder that is on the MLX runner
 with no `size_gib`. `pinned` and `loaded` say whether one is refusing
 jobs now:
@@ -730,8 +792,28 @@ the environment, so an MLX job sets it from `SAXBY_RESERVED_BYTES`
   `size_gib` counts while its model is loaded. Before the model
   loads, a profile that is not active sizes nothing. A load of its
   model through Saxby is then judged by the catalog alone, so on the
-  MLX runner it waits while a job holds memory, and the reason says
-  it has no `size_gib`.
+  MLX runner it waits while a job holds memory. The reason says the
+  profile's `size_gib` counts only once the model is loaded.
+- **Two spellings of one name are two models to the broker.** Ollama
+  ignores case in a model's name. The broker does not, except to
+  raise a size it already knows to the `size_gib` of another spelling
+  ([The budget](#the-budget)). When the config spells a name in
+  another case than `ollama list` shows:
+  - A pinned model and its own loaded row are both counted.
+  - A request under the config's spelling is checked as a new load
+    while the model is already loaded.
+  - A model on the MLX runner with a `size_gib` only under the other
+    spelling stays unknown. The reason names that spelling.
+  - A size the backend reported is kept under the backend's spelling
+    and is not found for the config's. A model that is not loaded
+    then counts at its `size_gib` alone, even where a larger load was
+    measured, and with no `size_gib` its size is unknown.
+
+  The first three err toward refusing. The last can count a model
+  that is not loaded below what it measured at, as it did before.
+  Treating the two spellings as one would fix all four. It would
+  also let in jobs that are refused today, so it waits on a decision.
+  Spell each name the way `ollama list` shows it.
 - **Waiters are not in line.** Each waiting job or load checks again
   once a second. A big job can be passed by smaller ones that fit
   sooner. [Issue #35](https://github.com/saxby-tools/saxby/issues/35).
