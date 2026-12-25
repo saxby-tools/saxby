@@ -49,9 +49,11 @@ export { OllamaAdapter, RUNNER_MLX };
  *     What is loaded now and how big. Throws when the backend cannot
  *     be asked; an empty array means nothing is loaded.
  * @property {(url?: string) => Promise<Map<string, string>>}
- *     fetchRunners - Which runner serves each installed model, by
+ *     [fetchRunners] - Which runner serves each installed model, by
  *     canonical name, loaded or not. Throws when the backend cannot be
- *     asked; a model it names no runner for is left out.
+ *     asked; a model it names no runner for is left out. Optional: a
+ *     backend with no runners to tell apart leaves the method out,
+ *     and callers read that as an empty answer, never as a failure.
  */
 
 /**
