@@ -1219,6 +1219,65 @@ Deno.test("prefix fit — a refusal without one says nothing of it", () => {
     );
 });
 
+//  The added sentence is for a model its prefix ALONE ruled out. A
+//  model that cannot see the image was never going to take the
+//  request, and naming its prefix as the reason would send whoever
+//  reads the refusal to shorten a prefix that is not in the way.
+Deno.test("prefix fit — a model short a requirement is not named", () => {
+    const config = prefixedConfig({ global_default_model: "wordy" });
+
+    delete config.catalog.roomy;
+
+    const result = selectModel({ candidates: [] }, 60, config, [
+        "TAG_VISION",
+    ]);
+
+    assertEquals(
+        result.refusal,
+        "No model in this Saxby catalog fits a request of about 60 " +
+            "tokens and claims TAG_VISION. The largest context window " +
+            "in the catalog is 150.",
+    );
+});
+
+//  Two models ruled out by their prefixes are named in name order,
+//  whichever the catalog lists first. Catalog key order must never
+//  change what Saxby says, any more than what it picks.
+Deno.test("prefix fit — the models named do not follow key order", () => {
+    const wordy = {
+        max_context: WORDY_CONTEXT,
+        capabilities: ["TAG_CODER"],
+        system_prefix: WORDY_PREFIX,
+    };
+
+    const orders = [["alpha", "zeta"], ["zeta", "alpha"]];
+
+    for (const order of orders) {
+        const catalog = {};
+
+        for (const name of order) {
+            catalog[name] = { name, ...wordy };
+        }
+
+        const config = prefixedConfig({
+            global_default_model: "alpha",
+            catalog,
+        });
+
+        const result = selectModel({ candidates: [] }, 60, config);
+
+        assertEquals(
+            result.refusal,
+            "No model in this Saxby catalog fits a request of about 60 " +
+                "tokens. The largest context window in the catalog is " +
+                "150. A model's own system_prefix is counted with the " +
+                "request, which makes it about 160 tokens for 'alpha', " +
+                "about 160 tokens for 'zeta'.",
+            order.join(),
+        );
+    }
+});
+
 //  A model kept out of routing is named as large enough only when it
 //  is, prefix and all.
 Deno.test("prefix fit — a held-back model is sized with its prefix", () => {
