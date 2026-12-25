@@ -530,7 +530,10 @@ to the backend; [Audio goes first](routing.md#audio-goes-first) says
 why. The row's `audio_moved` column holds how many messages that
 changed: a number, and nothing from any message. 0 means nothing was
 moved. A row written before Saxby did this has NULL there. No setting
-turns the move off.
+turns the move off. The count describes the body Saxby built, and the
+row's `outcome` says whether that body was sent: a request refused by
+routing or by the memory gate keeps its count and never reached the
+backend.
 
 **Who called through a proxy is off unless you turn it on.** A
 request that came in through a [trusted proxy](#trusted-proxies)
