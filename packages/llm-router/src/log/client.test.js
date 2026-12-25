@@ -1,4 +1,5 @@
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals, assertThrows } from "@std/assert";
+import { validateConfig } from "@saxby/core";
 import { createPromptHasher, identifyClient } from "./client.js";
 
 function identify(headers, config = {}) {
@@ -135,6 +136,67 @@ Deno.test("client — every id is text, whatever the headers say", () => {
         assertEquals(typeof byAgent.id, "string", name);
         assertEquals(typeof byTitle.id, "string", name);
     }
+});
+
+//  ---------------------------------------------------------------------
+//  The config takes every signature as a key
+//  ---------------------------------------------------------------------
+//  client_routes and client_defaults are keyed by signature, and the
+//  config's check on a key lives in core, away from the patterns here
+//  that make one. These hold the two together: whatever a header gives
+//  must be a key the config accepts, or that client can have no route.
+
+function routeFor(signature) {
+    return {
+        global_default_model: "model-a",
+        catalog: { "model-a": { name: "model-a", max_context: 4096 } },
+        personas: {},
+        client_routes: { [signature]: "model-a" },
+    };
+}
+
+const HEADER_SETS = [
+    { "User-Agent": "OpenClaw/2026.6.11 (darwin)" },
+    { "User-Agent": "python-httpx/0.27.0" },
+    { "User-Agent": "node" },
+    { "User-Agent": "x-/1.0" },
+    { "User-Agent": "Go_http.client-/2" },
+    { "User-Agent": "1password/8" },
+    { "User-Agent": "" },
+    { "X-Title": "3D Studio" },
+    { "X-Title": "7zip" },
+    { "X-Title": "_internal" },
+    { "X-Title": ".hidden" },
+    { "X-Title": "--My Agent (dev)--" },
+    { "X-Title": "9" },
+    { "X-Title": "Café Ünïcode" },
+    { "X-OpenWebUI-User-Id": "u1" },
+    { "Origin": "chrome-extension://abcdefghijklmnopabcdefghijklmnop" },
+    { "Origin": "moz-extension://1b2c3d4e-0000-4000-8000-123456789abc" },
+];
+
+Deno.test("client — every signature is a key the config accepts", () => {
+    for (const headers of HEADER_SETS) {
+        const found = identify(headers);
+        const parsed = validateConfig(routeFor(found.signature));
+
+        assertEquals(
+            Object.keys(parsed.client_routes),
+            [found.signature],
+            JSON.stringify(headers),
+        );
+    }
+});
+
+//  The one signature a client can have and the config cannot key on:
+//  the validator leaves the name out of every map, so the config
+//  refuses it and says so.
+Deno.test("client — a signature of `constructor` can have no route", () => {
+    const found = identify({ "User-Agent": "constructor/1.0" });
+
+    const error = assertThrows(() => validateConfig(routeFor(found.signature)));
+
+    assert(error.message.includes("client_routes.constructor"));
 });
 
 //  RFC 4231, test case 2: HMAC-SHA-256 with a short key.
