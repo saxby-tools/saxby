@@ -373,9 +373,12 @@ function recordingLog() {
     return { log, entries, completed };
 }
 
-function appWithRoutes(config, log) {
+function quietBroker() {
+    return fakeBroker({ hasJobs: false }).broker;
+}
+
+function appWithRoutes(config, log, broker = quietBroker()) {
     const server = new Hono();
-    const { broker } = fakeBroker({ hasJobs: false });
 
     server.use("*", async (c, next) => {
         c.set("config", config);
@@ -1322,5 +1325,272 @@ Deno.test("audio — a request memory refuses keeps its count", async () => {
         assertEquals(stopped.code, "memory_unavailable", model);
         assertEquals(stopped.sent, [], model);
         assertEquals(stopped.entry.audioMoved, 1, model);
+    }
+});
+
+//  =====================================================================
+//  A body the route cannot read
+//  =====================================================================
+//  pipeline/body-check.test.js pins the check. These pin the route's
+//  side: a bad body is a 400 that names the field, in every mode, with
+//  a row closed at once and nothing sent. Through v0.9.10 `messages`
+//  as a string was a 500 in every mode, and a null entry a 500 when
+//  routed.
+//
+//  The fixture turns on everything that rewrites a body, a client
+//  default, a system_prefix and the time note, so a bad body meets
+//  every step that could have thrown on it.
+
+const SECRET = "the-users-own-words";
+
+const EVERY_REWRITE_CONFIG = {
+    ...PERSONA_CONFIG,
+    catalog: {
+        "voxtral:32k": {
+            name: "voxtral:32k",
+            max_context: 32768,
+            system_prefix: "Be brief.",
+        },
+    },
+    client_defaults: { curl: { reasoning_effort: "none" } },
+    message_prefix: { enabled: true, timezone: "UTC", gap_sentence: true },
+};
+
+//  One request with `payload` as its raw body, and everything it left
+//  behind: the answer, what reached the backend, what the broker and
+//  the log were told, and every line printed.
+async function sendPayload(payload) {
+    const upstream = stubUpstream();
+    const { log, entries, completed } = recordingLog();
+    const { broker, calls } = fakeBroker({ hasJobs: false });
+    const printed = [];
+    const print = console.log;
+
+    console.log = (...words) => printed.push(words.join(" "));
+
+    try {
+        const res = await appWithRoutes(EVERY_REWRITE_CONFIG, log, broker)
+            .request("/v1/chat/completions", {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    "User-Agent": "curl/8.7.1",
+                },
+                body: payload,
+            });
+
+        const text = await res.text();
+
+        return {
+            status: res.status,
+            text,
+            sent: upstream.requests.map((request) => request.body),
+            entries,
+            completed,
+            calls,
+            printed,
+        };
+    } finally {
+        console.log = print;
+        upstream.restore();
+    }
+}
+
+function assertRefusedBody(got, part, message, label) {
+    assertEquals(got.status, 400, label);
+
+    assertEquals(JSON.parse(got.text), {
+        error: {
+            message,
+            type: "invalid_request_error",
+            code: "invalid_body",
+        },
+    }, label);
+
+    //  Nothing sent, and the broker never heard of a load.
+    assertEquals(got.sent, [], label);
+    assertEquals(got.calls.tracked, [], label);
+    assertEquals(got.calls.gate, [], label);
+
+    //  One row, closed at once, as every refusal is.
+    assertEquals(got.entries.length, 1, label);
+    assertEquals(got.entries[0].decision.tier, "refused", label);
+    assertEquals(got.entries[0].decision.route, `invalid:${part}`, label);
+    assertEquals(got.entries[0].decision.model, null, label);
+    assertEquals(got.completed, [{ logId: "log-1", outcome: "refused" }]);
+}
+
+Deno.test("body — one that is not JSON is a 400, with a row", async () => {
+    const got = await sendPayload("{not json");
+
+    assertRefusedBody(got, "json", "Body must be valid JSON.", "not JSON");
+    assertEquals(got.entries[0].requestedModel, "");
+    assertEquals(got.entries[0].stream, null);
+});
+
+Deno.test("body — one that is not an object is a 400", async () => {
+    for (const payload of ["null", "5", '"hello"', "[]"]) {
+        const got = await sendPayload(payload);
+
+        assertRefusedBody(got, "body", "Body must be a JSON object.", payload);
+        assertEquals(got.entries[0].requestedModel, "", payload);
+    }
+});
+
+Deno.test("body — a model that is not a string is a 400", async () => {
+    for (const model of [5, true, {}, ["saxby"]]) {
+        const got = await sendPayload(JSON.stringify({
+            model,
+            messages: [{ role: "user", content: "hello" }],
+        }));
+
+        const label = JSON.stringify(model);
+
+        assertRefusedBody(got, "model", "'model' must be a string.", label);
+
+        //  The column is text. Anything else there, and the batch
+        //  that holds the row is dropped.
+        assertEquals(got.entries[0].requestedModel, "", label);
+    }
+});
+
+Deno.test("body — malformed messages are a 400 in every mode", async () => {
+    const user = { role: "user", content: "hello" };
+
+    const cases = [
+        ["hello", "'messages' must be an array."],
+        [{}, "'messages' must be an array."],
+        [[null], "'messages[0]' must be an object."],
+        [[user, null], "'messages[1]' must be an object."],
+        [[user, "hello"], "'messages[1]' must be an object."],
+        [
+            [{ role: "user", content: 5 }],
+            "'messages[0].content' must be a string or an array of parts.",
+        ],
+        [
+            [{ role: "user", content: [null] }],
+            "'messages[0].content[0]' must be an object.",
+        ],
+        [
+            [{ role: "user", content: [{ type: "text", text: {} }] }],
+            "'messages[0].content[0].text' must be a string.",
+        ],
+    ];
+
+    for (const model of EVERY_MODE) {
+        for (const [messages, message] of cases) {
+            const got = await sendPayload(
+                JSON.stringify({ model, messages, stream: true }),
+            );
+
+            const label = `${model}: ${message}`;
+
+            assertRefusedBody(got, "messages", message, label);
+
+            //  What the request asked for is still on the row.
+            assertEquals(got.entries[0].requestedModel, model, label);
+            assertEquals(got.entries[0].stream, true, label);
+        }
+    }
+});
+
+//  The row of a body nobody read measures nothing and says Saxby
+//  added nothing. The parser's own error can quote the body, so the
+//  answer, the row and the trace are all checked for the user's words.
+Deno.test("body — a refusal keeps nothing the body held", async () => {
+    const payloads = [
+        `{"model": "saxby", "messages": "${SECRET}"`,
+        JSON.stringify(SECRET),
+        JSON.stringify({ model: [SECRET], messages: [] }),
+        JSON.stringify({ model: "saxby", messages: SECRET }),
+        JSON.stringify({ model: "saxby", messages: [SECRET] }),
+        JSON.stringify({
+            model: "saxby",
+            messages: [
+                { role: "user", content: SECRET },
+                { role: "user", content: { text: SECRET } },
+            ],
+        }),
+        JSON.stringify({
+            model: "saxby",
+            messages: [{
+                role: "user",
+                content: [{ type: "text", text: [SECRET] }],
+            }],
+        }),
+    ];
+
+    for (const payload of payloads) {
+        const got = await sendPayload(payload);
+
+        assertEquals(got.status, 400, payload);
+        assertEquals(got.text.includes(SECRET), false, payload);
+        assertEquals(got.printed.join("\n").includes(SECRET), false, payload);
+        assertEquals(
+            JSON.stringify(got.entries).includes(SECRET),
+            false,
+            payload,
+        );
+
+        const [entry] = got.entries;
+
+        assertEquals(entry.prompt, null, payload);
+        assertEquals(entry.intent.tags, [], payload);
+        assertEquals(entry.intent.metrics.estimatedTokens, 0, payload);
+        assertEquals(entry.intent.metrics.chars, 0, payload);
+        assertEquals(entry.systemPrefix, null, payload);
+        assertEquals(entry.clientDefaults, null, payload);
+        assertEquals(entry.messagePrefix, null, payload);
+        assertEquals(entry.audioMoved, 0, payload);
+    }
+});
+
+//  The reason is printed at every trace level, like any refusal.
+Deno.test("body — the refusal is traced with its reason", async () => {
+    const got = await sendPayload(
+        JSON.stringify({ model: "saxby", messages: [null] }),
+    );
+
+    const warned = got.printed.filter((line) => line.includes("WARN"));
+
+    assertEquals(warned.length, 1);
+    assertStringIncludes(warned[0], "'messages[0]' must be an object.");
+});
+
+//  What the check lets through goes on as it always has: a body with
+//  no messages is the backend's to answer, and a tool-call turn with
+//  no content is ordinary agent traffic.
+Deno.test("body — what Saxby can do without still goes upstream", async () => {
+    const toolTurn = [
+        { role: "user", content: "list the files" },
+        {
+            role: "assistant",
+            content: null,
+            tool_calls: [{
+                id: "call_1",
+                type: "function",
+                function: { name: "ls", arguments: "{}" },
+            }],
+        },
+        { role: "tool", tool_call_id: "call_1", content: "a.js" },
+    ];
+
+    const bodies = {
+        "no messages": {},
+        "messages null": { messages: null },
+        "a tool-call turn": { messages: toolTurn },
+    };
+
+    for (const [name, fields] of Object.entries(bodies)) {
+        for (const model of EVERY_MODE) {
+            const got = await sendPayload(JSON.stringify({ model, ...fields }));
+
+            const label = `${name}, ${model}`;
+
+            assertEquals(got.status, 200, label);
+            assertEquals(got.sent.length, 1, label);
+            assertEquals(got.sent[0].model, "voxtral:32k", label);
+            assertEquals(got.entries.length, 1, label);
+        }
     }
 });
