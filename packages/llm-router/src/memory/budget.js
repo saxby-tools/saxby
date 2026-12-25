@@ -163,6 +163,21 @@ function describeTargetGap(target) {
         `loaded and has no size_gib`;
 }
 
+//  The sentence for a pinned model the load gate cannot let through,
+//  because no size is known for it. Not describePinnedGap's: that one
+//  says to load the model once, and this is the load being refused.
+//  It loads unchecked, and is measured, once no job holds memory.
+function describePinnedTargetGap(target) {
+    const head = `'${target.model}' is pinned, but no space is held for it`;
+
+    if (isOnMlx(target)) {
+        return `${head}: ${describeMlxGap(target.model)}`;
+    }
+
+    return `${head}: it has no known size; give it size_gib, or load ` +
+        `it once, whole, while no job holds memory`;
+}
+
 //  Why a number cannot be the ceiling, worded to end "a ceiling of N
 //  bytes ...", or null when it can be one.
 //
@@ -392,8 +407,11 @@ export function decideReservation(budget, bytes) {
 }
 
 /**
- * Whether loading a model fits now. A pinned model always fits: its
- * space is already held out of `free`, so loading it changes nothing.
+ * Whether loading a model fits now. A pinned model of known size
+ * always fits: its space is already held out of `free`, so loading it
+ * changes nothing. A pinned model of no known size never does: no
+ * space was held for it, so its load would land in memory nothing
+ * set aside, beside a job that is using its own.
  * @param {ReturnType<typeof computeBudget>} budget
  * @param {{ model: string, pinned: boolean, bytes: number | null,
  *     source: string, runner: string | null }} target
@@ -402,7 +420,15 @@ export function decideReservation(budget, bytes) {
 export function decideLoad(budget, target) {
     const name = `'${target.model}'`;
 
+    //  An unknown pinned size is an unknown term like any other, and
+    //  it admits nothing, the model's own load included. It is a
+    //  config gap, as it is for a job: waiting cannot fill it, so the
+    //  refusal is immediate.
     if (target.pinned) {
+        if (target.bytes === null) {
+            return verdict(false, describePinnedTargetGap(target), true);
+        }
+
         return verdict(true, `${name} is pinned; its space is already held`);
     }
 
