@@ -1,5 +1,5 @@
 import { assertEquals, assertStringIncludes } from "@std/assert";
-import { AmdMemoryProbe } from "./amd.js";
+import { AmdMemoryProbe, isSharedMemoryCeiling } from "./amd.js";
 
 //  =====================================================================
 //  Fixtures
@@ -626,6 +626,72 @@ Deno.test("amd — a chip missing one usage file has no usage", async () => {
 
     assertEquals(reading.ceilingBytes, 120 * GIB);
     assertEquals(reading.usedBytes, null);
+});
+
+//  =====================================================================
+//  isSharedMemoryCeiling()
+//  =====================================================================
+//  The systemd-run limiter caps system RAM only when this says yes,
+//  and a ceiling's source is all it has to go on.
+
+Deno.test("amd — a chip's ceiling is known as shared memory", async () => {
+    const reading = await read({ card0: CHIP });
+
+    assertEquals(isSharedMemoryCeiling(reading.ceilingSource), true);
+});
+
+Deno.test("amd — a card's ceiling is not shared memory", async () => {
+    const reading = await read({ card0: CARD });
+
+    assertEquals(isSharedMemoryCeiling(reading.ceilingSource), false);
+});
+
+Deno.test("amd — a chip's source inside a longer one still counts", () => {
+    //  The broker quotes the reading's source when memory.ceiling_gib
+    //  differs from it. The machine is a chip either way.
+    const lowered = "memory.ceiling_gib, set below the 120.0 GiB from " +
+        "amdgpu card0 mem_info_gtt_total (shared memory)";
+
+    assertEquals(isSharedMemoryCeiling(lowered), true);
+});
+
+Deno.test("amd — a chip whose GTT was refused is not one", async () => {
+    //  Nothing was read from the chip, so its ceiling can only come
+    //  from the config, and the reason is not a chip's source.
+    const reading = await read({
+        card0: { ...CHIP, mem_info_gtt_total: bytes(128 * GIB) },
+    });
+
+    assertEquals(reading.ceilingBytes, null);
+    assertEquals(isSharedMemoryCeiling(reading.ceilingSource), false);
+    assertEquals(
+        isSharedMemoryCeiling(
+            `memory.ceiling_gib, because ${reading.ceilingSource}`,
+        ),
+        false,
+    );
+});
+
+Deno.test("amd — a chip beside a card is not shared memory", async () => {
+    const reading = await read({ card0: CHIP, card1: CARD });
+
+    assertEquals(isSharedMemoryCeiling(reading.ceilingSource), false);
+});
+
+Deno.test("amd — no other source is shared memory", () => {
+    const sources = [
+        "nvidia-smi memory.total",
+        "iogpu.wired_limit_mb",
+        "memory.ceiling_gib, because no NVIDIA driver and no AMD " +
+        "device was found",
+        "",
+        null,
+        undefined,
+    ];
+
+    for (const source of sources) {
+        assertEquals(isSharedMemoryCeiling(source), false, String(source));
+    }
 });
 
 //  =====================================================================

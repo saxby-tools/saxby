@@ -134,6 +134,11 @@ const GTT_USED_FILE = "mem_info_gtt_used";
 //  See TELLING THEM APART above for what the line gets wrong.
 const SHARED_MEMORY_VRAM_LIMIT = BYTES_PER_GIB;
 
+//  What the source of a ceiling read from a chip's GTT holds, and no
+//  other source does. Written in one place (readChipCeiling) and
+//  known again in one (isSharedMemoryCeiling).
+const CHIP_CEILING_MARK = `${GTT_TOTAL_FILE} (shared memory)`;
+
 //  Where the machine's own RAM is read, to bound a chip's GTT.
 const MEMINFO_PATH = "/proc/meminfo";
 
@@ -151,6 +156,29 @@ const KIND_CARD = "card";
 const NVIDIA_LOADED_LATE = "the NVIDIA driver is loaded now and was not " +
     "when saxbyd started, so this AMD device may not be where models " +
     "load; restart saxbyd to read the NVIDIA card";
+
+/**
+ * Whether a ceiling's source says it was read from a shared-memory
+ * chip's GTT, so that this machine's GPU memory is system RAM. True
+ * for the source this probe writes for a chip, alone or quoted inside
+ * a longer one, as the broker does when memory.ceiling_gib differs
+ * from the reading.
+ *
+ * `saxby reserve` asks before it caps a job's system RAM: that cap is
+ * the right size only where GPU memory is system RAM. The source is
+ * all it is told about the machine, as with WIRED_LIMIT_KEY on macOS.
+ * A chip whose GTT could not be used, so that its ceiling came from
+ * the config alone, reads as false here: nothing was read from it.
+ * @param {string | null | undefined} source - A ceilingSource.
+ * @returns {boolean}
+ */
+export function isSharedMemoryCeiling(source) {
+    if (typeof source !== "string") {
+        return false;
+    }
+
+    return source.includes(CHIP_CEILING_MARK);
+}
 
 async function listDrmNames(path) {
     const names = [];
@@ -353,8 +381,7 @@ function readChipCeiling(device, ram) {
 
     return {
         ceilingBytes: device.gttTotal.bytes,
-        ceilingSource: `amdgpu ${device.card} ${GTT_TOTAL_FILE} ` +
-            `(shared memory)`,
+        ceilingSource: `amdgpu ${device.card} ${CHIP_CEILING_MARK}`,
     };
 }
 
