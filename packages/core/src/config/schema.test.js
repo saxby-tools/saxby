@@ -194,6 +194,29 @@ Deno.test("config — an embedder profile may carry a size", () => {
     assertEquals(parsed.semantic.profiles["bge-m3"].size_gib, 0.7);
 });
 
+//  `profiles` is a plain object, and `constructor` is a key every one
+//  answers to. Read as a plain property it passed for a profile, and
+//  saxbyd then tried to embed with a function for a profile.
+Deno.test("config — semantic.active must name a profile in the file", () => {
+    for (const active of ["missing", "constructor", "toString"]) {
+        const message = messageFor(config({
+            semantic: {
+                active,
+                profiles: {
+                    real: { model: "embed-model", dim: 3, threshold: 0.6 },
+                },
+            },
+        }));
+
+        assert(
+            message.includes(
+                `semantic.active '${active}' is not one of semantic.profiles`,
+            ),
+            active,
+        );
+    }
+});
+
 //  =====================================================================
 //  Trusted proxies
 //  =====================================================================
