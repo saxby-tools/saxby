@@ -14,7 +14,7 @@ all:
 | --------------- | -------------------------------------------- |
 | `saxby`         | Saxby routes the request, as described below |
 | `saxby/<model>` | Sent straight to `<model>`; no routing       |
-| anything else   | Passed through unchanged; no routing         |
+| anything else   | Forwarded under that name; no routing        |
 
 `GET /v1/models` lists `saxby` plus `saxby/<model>` for every
 catalog entry, so a client's model picker can offer both. Every
@@ -166,6 +166,62 @@ else adds to it:
 
 [Checking the estimate](#checking-the-estimate) shows how close it
 runs on your own traffic.
+
+## Audio goes first
+
+A message can hold a sound clip beside its text, as an `input_audio`
+part. Before a chat request goes to the backend, Saxby moves every
+clip in a message ahead of that message's other parts. Text then
+audio goes out as audio then text.
+
+The reason is one measurement. On Dec. 24, 2026, Voxtral Mini 3B on
+Ollama 0.40.25 was sent a clip and text in each order, at temperature
+0, twice each:
+
+| Parts in the user message | Prompt tokens | Answer                                     |
+| ------------------------- | ------------- | ------------------------------------------ |
+| text, then audio          | 392           | "I'm sorry, but I can't transcribe audio." |
+| audio, then text          | 393           | the correct transcript                     |
+| audio only                | 387           | answered the spoken question               |
+| text only                 | 16            | asked for the audio                        |
+
+The token counts show the clip reached the model in both of the first
+two rows. Only the order decided whether the model used it. OpenAI's
+own examples put the text first, so a client written from them sends
+the order that failed. The result was the same through Saxby and
+straight to Ollama's `/v1/chat/completions`. Ollama's own `/api/chat`
+put the clip first by itself and transcribed it.
+
+How it works:
+
+- It applies however the request names a model: `saxby`,
+  `saxby/<model>` or any other name. There is no setting for it and
+  no per-model switch.
+- Clips keep their order among themselves. Everything else keeps its
+  order too, so an image stays where it was among the text.
+- Every message in the conversation is moved, the same way on every
+  request, not only the latest one. A client sends its own text-first
+  copy of the earlier turns back each time. The backend can reuse its
+  cached work on a conversation only if those turns arrive exactly as
+  they did the turn before.
+- A message with no audio, or with its audio already in front, goes
+  out exactly as it came.
+
+Three cautions:
+
+- Only that one audio model was tested, and the move is made for
+  every model.
+- A message that puts text between two clips on purpose loses that
+  layout: both clips go first, then the text.
+- Images are not moved. Whether their place matters was not tested.
+
+When a clip is moved, the decision log row says in how many messages,
+in `audio_moved`, and `--verbose` prints an `AUDIO` line with the
+same number. Neither holds anything from the message. With the
+[time note](configuration.md#message-prefix) on, a message that is
+audio alone counts too: its note is text, and the clip is moved ahead
+of it. `/saxby/v1/explain` does not show the move, since it reports
+the routing decision and forwards nothing.
 
 ## Seeing why
 
