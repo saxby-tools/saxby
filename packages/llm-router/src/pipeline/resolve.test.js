@@ -452,6 +452,76 @@ Deno.test("tier 3 — unconfigured semantics abstain cleanly", async () => {
     assert(tier3, "tier 3 must say it was not configured");
 });
 
+//  saxbyd runs no Tier 3 for two kinds of config: one that asks for
+//  none, and one that asks for it when it could not be started, as
+//  when the embedder did not answer at boot. Both once recorded
+//  "semantic not configured", which sent whoever read it to a config
+//  that plainly was.
+const SEMANTIC_BLOCK = {
+    active: "real",
+    profiles: {
+        real: { model: "fake-embedder", dim: 3, threshold: 0.6 },
+    },
+};
+
+function tier3Reasons(decision) {
+    return decision.abstentions
+        .filter((abstention) => abstention.tier === 3)
+        .map((abstention) => abstention.reason);
+}
+
+Deno.test("tier 3 — with no semantic block, not configured", async () => {
+    const decision = await resolvePipeline(
+        makeExtracted([]),
+        makeConfig(),
+        null,
+    );
+
+    assertEquals(tier3Reasons(decision), ["semantic not configured"]);
+});
+
+Deno.test("tier 3 — configured and not running says so", async () => {
+    const config = makeConfig({ semantic: SEMANTIC_BLOCK });
+
+    const decision = await resolvePipeline(makeExtracted([]), config, null);
+
+    assertEquals(decision.tier, "fallback");
+    assertEquals(decision.model, "fallback-model");
+    assertEquals(decision.semantic, null);
+
+    assertEquals(tier3Reasons(decision), [
+        "semantic configured but not running; see saxbyd's output " +
+        "from boot or the last reload",
+    ]);
+});
+
+Deno.test("tier 3 — neither reason can pass for the other", async () => {
+    //  A saved query on the old text must not match the new case.
+    const off = await resolvePipeline(
+        makeExtracted([]),
+        makeConfig({ semantic: SEMANTIC_BLOCK }),
+        null,
+    );
+
+    assertEquals(tier3Reasons(off)[0].includes("not configured"), false);
+});
+
+Deno.test("tier 3 — a running Tier 3 gives neither reason", async () => {
+    //  Below the threshold, so Tier 3 abstains with its score.
+    const semantic = makeSemantic(Float32Array.from([0, 0, 1]));
+    const config = makeConfig({ semantic: SEMANTIC_BLOCK });
+
+    const decision = await resolvePipeline(
+        makeExtracted([]),
+        config,
+        semantic,
+    );
+
+    for (const reason of tier3Reasons(decision)) {
+        assertEquals(reason.includes("configured"), false, reason);
+    }
+});
+
 //  Tier 3 is the expensive tier. It must not run when a cheap tier
 //  already answered.
 Deno.test("tier 3 — does not run when tier 2 matched", async () => {
