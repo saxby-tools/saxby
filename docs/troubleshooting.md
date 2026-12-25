@@ -537,6 +537,13 @@ When the first line says `decision_log outcome`, the request's row
 was stored and only its ending was refused. That row reads as a
 request that never finished, and the line has no request id.
 
+When it says `decision_log additions`, the row was stored and the
+write that says what Saxby added to the request's body was refused:
+a `system_prefix`, a client's defaults, the time note and the count
+of messages whose audio was moved. That row reads as if nothing was
+added, though the request was sent. This line has no request id
+either.
+
 If the file itself stops taking writes partway through that pass, the
 last line is this one instead:
 
