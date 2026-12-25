@@ -2036,6 +2036,274 @@ Deno.test("profile — a load not yet listed is not sized by it", async () => {
 });
 
 //  =====================================================================
+//  A name in another case
+//  =====================================================================
+//  Ollama ignores case in a model's name and lists the model under
+//  the spelling it was stored with, so a name the config spells one
+//  way can come back from /api/ps spelled another. A size_gib then
+//  still floors the model: a case difference can add a floor and can
+//  never take one away.
+//
+//  It adds nothing else. The two spellings are not taken for one
+//  model anywhere that would make the broker count less or know more,
+//  so every test below that does not raise a count shows the count
+//  the exact match gave before.
+//
+//  The config spells the model CASED; the backend lists it as LISTED.
+//  Nothing pinned but the embedder, 1 GiB, unless a test says so.
+
+const CASED = "fixture-case:7b";
+const LISTED = "Fixture-Case:7B";
+const SHOUTED = "FIXTURE-CASE:7B";
+
+const CASE_HINT = `the config gives size_gib to '${CASED}', which ` +
+    `differs only in case, so spell the two the same way`;
+
+function caseHarness(entry, rows, options = {}) {
+    return harness({
+        config: {
+            catalog: { [CASED]: { pinned: false, ...entry } },
+            ...options.config,
+        },
+        loaded: rows,
+        runners: options.runners,
+        sizes: options.sizes,
+    });
+}
+
+function listedRow(gib, runner) {
+    return { name: LISTED, bytes: gibToBytes(gib), partial: false, runner };
+}
+
+Deno.test("case — a loaded model keeps its floor in another case", async () => {
+    const { broker } = caseHarness({ size_gib: 44 }, [listedRow(17)]);
+    const { budget } = await broker.snapshot();
+
+    assertEquals(budget.loaded, [{
+        model: LISTED,
+        runner: null,
+        bytes: gibToBytes(44),
+        source: "size_gib",
+    }]);
+    assertEquals(budget.freeBytes, gibToBytes(96 - 8 - 1 - 44));
+
+    //  43 GiB free. At the reported 17 it read 70, and this got in.
+    const got = await reserve(broker, 50, { timeoutMs: 0 });
+
+    assertEquals(got.admitted, false);
+    assertStringIncludes(got.reason, "loaded 44.0 GiB");
+});
+
+Deno.test("case — a larger report still wins over the floor", async () => {
+    const { broker } = caseHarness({ size_gib: 44 }, [listedRow(50)]);
+    const { budget } = await broker.snapshot();
+
+    assertEquals(budget.loaded[0].bytes, gibToBytes(50));
+    assertEquals(budget.loaded[0].source, "loaded");
+});
+
+Deno.test("case — the largest floor of any spelling counts", async () => {
+    //  Two entries Ollama reads as one model. Whichever spelling the
+    //  backend lists, the row is never counted below the larger.
+    for (const name of [CASED, LISTED, SHOUTED]) {
+        const { broker } = harness({
+            config: {
+                catalog: {
+                    [CASED]: { pinned: false, size_gib: 10 },
+                    [SHOUTED]: { pinned: false, size_gib: 30 },
+                },
+            },
+            loaded: [{ name, bytes: gibToBytes(5) }],
+        });
+
+        const { budget } = await broker.snapshot();
+
+        assertEquals(budget.loadedBytes, gibToBytes(30));
+    }
+});
+
+Deno.test("case — a profile's size_gib floors in another case", async () => {
+    //  The profile says "Fixture-Spare"; the backend lists SPARE.
+    const { broker } = harness({
+        config: {
+            catalog: {},
+            semantic: {
+                active: "bge-m3",
+                profiles: {
+                    "bge-m3": { model: "bge-m3", size_gib: 1 },
+                    spare: { model: "Fixture-Spare", size_gib: 2 },
+                },
+            },
+        },
+        loaded: [{ name: SPARE, bytes: gibToBytes(1) }],
+    });
+
+    const { budget } = await broker.snapshot();
+
+    assertEquals(budget.loadedBytes, gibToBytes(2));
+});
+
+Deno.test("case — a pinned model's row is still its own row", async () => {
+    //  The two spellings are not merged into one pinned model: that
+    //  would count the pair once where it counted twice. The row
+    //  gains the floor and nothing is taken off.
+    const pinned = { pinned: true, size_gib: 30 };
+
+    const under = caseHarness(pinned, [listedRow(17)]);
+    const over = caseHarness(pinned, [listedRow(50)]);
+
+    const low = (await under.broker.snapshot()).budget;
+    const high = (await over.broker.snapshot()).budget;
+
+    //  Pinned 30, and the row raised from 17 to the same 30.
+    assertEquals(low.pinnedBytes, gibToBytes(30 + 1));
+    assertEquals(low.loadedBytes, gibToBytes(30));
+
+    //  Pinned 30, and the row at its own 50, as before.
+    assertEquals(high.pinnedBytes, gibToBytes(30 + 1));
+    assertEquals(high.loadedBytes, gibToBytes(50));
+});
+
+Deno.test("case — a pinned model takes any spelling's floor", async () => {
+    const { broker } = harness({
+        config: {
+            catalog: {
+                [CASED]: { pinned: true, size_gib: 10 },
+                [SHOUTED]: { pinned: false, size_gib: 30 },
+            },
+        },
+        loaded: [],
+    });
+
+    const { budget } = await broker.snapshot();
+    const term = budget.pinned.find((pin) => pin.model === CASED);
+
+    assertEquals(term.bytes, gibToBytes(30));
+    assertEquals(term.source, "size_gib");
+});
+
+Deno.test("case — an MLX model is not sized by another spelling", async () => {
+    //  With no size_gib under its own spelling it is unknown, as it
+    //  was. Sized by the other spelling it would admit a job that was
+    //  refused before. The reason says the size_gib exists.
+    const { broker } = caseHarness({ size_gib: 44 }, [listedRow(17, "mlx")]);
+    const { budget } = await broker.snapshot();
+
+    assertEquals(budget.freeBytes, null);
+    assertEquals(budget.loaded, [{
+        model: LISTED,
+        runner: "mlx",
+        bytes: null,
+        source: "unknown",
+        alias: CASED,
+    }]);
+    assertEquals(budget.unknowns, [
+        `'${LISTED}' is loaded on Ollama's MLX runner and has no ` +
+        `size_gib: ${UNSIZED_WHY}; ${UNSIZED_FIX}; ${CASE_HINT}`,
+    ]);
+
+    const got = await reserve(broker, 1, { timeoutMs: 0 });
+
+    assertEquals(got.admitted, false);
+    assertStringIncludes(got.reason, CASE_HINT);
+});
+
+Deno.test("case — a forwarded load keeps the floor too", async () => {
+    //  Seen loaded at 17 GiB under the backend's spelling, which is
+    //  the one this request asks for.
+    const { broker } = caseHarness({ size_gib: 44 }, [], {
+        sizes: remembered(LISTED, 17),
+    });
+
+    track(broker, LISTED);
+
+    const { budget, holds } = await broker.snapshot();
+
+    assertEquals(holds[0].bytes, gibToBytes(44));
+    assertEquals(budget.reservedBytes, gibToBytes(44));
+});
+
+Deno.test("case — a gated load keeps the floor too", async () => {
+    const { broker, events } = caseHarness({ size_gib: 44 }, [], {
+        sizes: remembered(LISTED, 17),
+    });
+
+    await reserve(broker, 40);
+
+    //  96 - 8 - 1 - 40 leaves 47: room for 44, and for no second one.
+    const got = await gate(broker, LISTED);
+
+    assert(got.admitted);
+    assertEquals(events.at(-1).bytes, gibToBytes(44));
+    assertStringIncludes(events.at(-1).reason, "needs 44.0 GiB");
+
+    const snapshot = await broker.snapshot();
+
+    assertEquals(snapshot.budget.reservedBytes, gibToBytes(40 + 44));
+});
+
+Deno.test("case — a load is not sized by another spelling", async () => {
+    //  Never seen loaded under this spelling, so its size is unknown,
+    //  as it was: the other spelling's 44 GiB would stand in for a
+    //  size nothing measured.
+    const noted = caseHarness({ size_gib: 44 }, []);
+
+    track(noted.broker, LISTED);
+
+    const { budget, holds } = await noted.broker.snapshot();
+
+    assertEquals(holds[0].bytes, null);
+    assertEquals(budget.freeBytes, null);
+    assertEquals(budget.unknowns, [
+        `'${LISTED}' is loading with no known size: it has not been ` +
+        `seen loaded and has no size_gib; ${CASE_HINT}`,
+    ]);
+
+    const gated = caseHarness({ size_gib: 44 }, []);
+
+    await reserve(gated.broker, 1);
+
+    const got = await gate(gated.broker, LISTED);
+
+    assertEquals(got.admitted, false);
+    assertEquals(
+        got.reason,
+        `waited 10 s; '${LISTED}' has no known size: it has not been ` +
+            `seen loaded and has no size_gib; ${CASE_HINT}`,
+    );
+});
+
+Deno.test("case — a model loaded in another case is still gated", async () => {
+    //  The backend would serve this from the model it holds. The gate
+    //  does not take the two names for one model, so it asks for the
+    //  44 GiB again, as it did before: more careful, never less.
+    const { broker } = caseHarness({ size_gib: 44 }, [listedRow(44)]);
+
+    await reserve(broker, 40);
+
+    const got = await gate(broker, CASED);
+
+    assertEquals(got.admitted, false);
+    assertStringIncludes(got.reason, `'${CASED}' needs 44.0 GiB`);
+});
+
+Deno.test("case — a reload reads the floors again", async () => {
+    const { broker } = caseHarness({}, [listedRow(17)]);
+
+    assertEquals((await broker.snapshot()).budget.loadedBytes, gibToBytes(17));
+
+    const next = testConfig({
+        catalog: { [CASED]: { pinned: false, size_gib: 44 } },
+    });
+
+    next.upstream_url = "http://ollama.test";
+
+    broker.reconfigure(next);
+
+    assertEquals((await broker.snapshot()).budget.loadedBytes, gibToBytes(44));
+});
+
+//  =====================================================================
 //  One name listed twice
 //  =====================================================================
 //  A tag may hold a build per runner, and the backend lists each
