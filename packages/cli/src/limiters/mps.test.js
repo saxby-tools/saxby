@@ -72,3 +72,9 @@ Deno.test("mps — a ratio above PyTorch's bound is refused", () => {
 
     assertStringIncludes(got.problem, "PyTorch refuses");
 });
+
+Deno.test("mps — it is for macOS, and for nothing else", () => {
+    assertEquals(MpsWatermarkLimiter.isSupported("darwin"), true);
+    assertEquals(MpsWatermarkLimiter.isSupported("linux"), false);
+    assertEquals(MpsWatermarkLimiter.isSupported("windows"), false);
+});

@@ -68,10 +68,11 @@ export class MpsWatermarkLimiter {
 
     /**
      * Whether this limiter applies on the running OS.
+     * @param {string} [os] - Injected by tests.
      * @returns {boolean}
      */
-    static isSupported() {
-        return Deno.build.os === "darwin";
+    static isSupported(os = Deno.build.os) {
+        return os === "darwin";
     }
 
     /**
