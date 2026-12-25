@@ -110,6 +110,28 @@ Deno.test("override — a slash command is stripped from the prompt", () => {
     assertEquals(result.cleanPrompt, "write a parser");
 });
 
+Deno.test("override — a word that names no persona is left alone", () => {
+    const result = ask("/poet write a parser", { stream: true });
+
+    assertEquals(result.override, null);
+    assertEquals(result.cleanPrompt, "/poet write a parser");
+});
+
+//  `personas` is a plain object, and `/constructor` names a key every
+//  object answers to. Read as a plain property it passed for a
+//  persona: the word was stripped and the request went on as a Tier 1
+//  override to a persona that is not there.
+Deno.test("override — a built-in's name is not a persona", () => {
+    const words = ["constructor", "__proto__", "prototype"];
+
+    for (const word of words) {
+        const result = ask(`/${word} write a parser`, { stream: true });
+
+        assertEquals(result.override, null, word);
+        assertEquals(result.cleanPrompt, `/${word} write a parser`, word);
+    }
+});
+
 //  ---------------------------------------------------------------------
 //  Tag contract
 //  ---------------------------------------------------------------------
