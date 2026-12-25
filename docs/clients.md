@@ -335,7 +335,8 @@ row, and Saxby does not pass the header on to the backend on chat
 requests.
 
 A name may start with a digit: `3D Studio` logs as `3d-studio`, and
-that is a key `client_defaults` and `client_routes` accept.
+that is a key `client_names`, `client_defaults` and `client_routes`
+accept.
 
 `client_names`, `client_defaults` and `client_routes` key on the
 signature, so `{"openclaw": "OpenClaw"}` still applies. Rows written
