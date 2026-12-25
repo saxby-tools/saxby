@@ -32,8 +32,10 @@ import { classifyModel } from "../../../pipeline/model-name.js";
 import { identifyClient } from "../../../log/client.js";
 
 /**
- * The caller as the answer reports it: the three things the decision
- * log's client columns are built from, minus the raw User-Agent.
+ * The caller as the answer reports it. `id` and `signature` are what
+ * the decision log stores as client_id and client_signature. `source`
+ * says which header they were read from, and the log does not keep
+ * it. The raw User-Agent, which the log does keep, is left out here.
  */
 function describeClient(client) {
     return {
