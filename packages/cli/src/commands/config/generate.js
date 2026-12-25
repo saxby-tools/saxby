@@ -104,6 +104,14 @@ const CONFIG_COMMENTS = {
         "is added. The one field is reasoning_effort and the one value",
         '"none", e.g. { "leantype": { "reasoning_effort": "none" } }.',
     ],
+    client_routes: [
+        "Sends one client to one catalog model whenever it asks for",
+        '"saxby", keyed by client signature like client_defaults. Empty',
+        "by default, and then every request is routed by its content.",
+        "A saxby/<model> name or a /command in the request still wins,",
+        "and a request the model cannot take is refused, not sent",
+        'elsewhere, e.g. { "leantype": "<a catalog key>" }.',
+    ],
     trusted_proxies: [
         "Proxies allowed to pass requests in from other machines.",
         "Empty by default, and then every proxied request is refused.",
@@ -565,6 +573,8 @@ export const generateCommand = new Command()
                 //  client_defaults is never filled in here: it names a
                 //  client, and generate knows none.
                 client_defaults: {},
+                //  Empty for the same reason: a route names a client.
+                client_routes: {},
                 trusted_proxies: trustedProxies,
             };
         } catch (err) {
