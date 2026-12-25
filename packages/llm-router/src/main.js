@@ -38,7 +38,7 @@ import { createReloader } from "./config/reload.js";
 import { watchConfig } from "./config/watch.js";
 import { openDecisionLog } from "./log/db.js";
 import { createBroker } from "./memory/broker.js";
-import { describePinnedGap } from "./memory/budget.js";
+import { describeLoadedGap, describePinnedGap } from "./memory/budget.js";
 import { isProcessAlive } from "./memory/liveness.js";
 import { announceNeighbours } from "./memory/neighbours.js";
 import { createSizeCache } from "./memory/sizes.js";
@@ -209,6 +209,16 @@ function describePinned(term) {
     return `${term.model} ${formatGib(term.bytes)} (${term.source})`;
 }
 
+//  A model on the MLX runner with no size_gib that is refusing
+//  nothing yet: not pinned, and not loaded.
+function isUnsizedAtRest(entry) {
+    if (entry.pinned) {
+        return false;
+    }
+
+    return !entry.loaded;
+}
+
 /**
  * Prints the budget at boot. A pinned model with no size is warned
  * about: pinning it was a choice, and every job is refused until it
@@ -217,9 +227,15 @@ function describePinned(term) {
  * default and on every Linux box it is the normal state, and it only
  * matters to someone about to run `saxby reserve`. A backend that did
  * not answer is noted too; it is read again at every request.
+ *
+ * A model on Ollama's MLX runner with no size_gib gets the same two
+ * kinds of line. Pinned or loaded, it is refusing jobs now and is
+ * warned about. Otherwise it is only noted, for the ceiling's reason:
+ * it is how Ollama runs every safetensors model, so it is a normal
+ * state, and nothing is refused until one of them loads beside a job.
  */
 async function announceBroker(broker) {
-    const { budget } = await broker.snapshot();
+    const { budget, unsized } = await broker.snapshot();
 
     const ceiling = budget.ceilingBytes === null
         ? `unknown (${budget.ceilingSource}); set memory.ceiling_gib ` +
@@ -237,8 +253,23 @@ async function announceBroker(broker) {
         );
     }
 
-    if (budget.residencyError !== null) {
-        console.log(`   backend not answering yet: ${budget.residencyError}`);
+    //  Both questions go to the one backend, so one line covers both.
+    const unanswered = budget.residencyError ?? budget.runnersError;
+
+    if (unanswered !== null) {
+        console.log(`   backend not answering yet: ${unanswered}`);
+    }
+
+    const atRest = unsized.filter(isUnsizedAtRest);
+
+    if (atRest.length > 0) {
+        const names = atRest.map((entry) => entry.model).join(", ");
+
+        console.log(`   on Ollama's MLX runner with no size_gib: ${names}`);
+        console.log(
+            `   jobs are refused while one of them is loaded; give each ` +
+                `size_gib (docs/memory-broker.md)`,
+        );
     }
 
     for (const term of budget.pinned) {
@@ -249,6 +280,17 @@ async function announceBroker(broker) {
         console.warn(
             `⚠️  Jobs will be refused until this is fixed: ` +
                 describePinnedGap(term),
+        );
+    }
+
+    for (const term of budget.loaded) {
+        if (term.bytes !== null) {
+            continue;
+        }
+
+        console.warn(
+            `⚠️  Jobs will be refused while this is loaded: ` +
+                describeLoadedGap(term),
         );
     }
 }
