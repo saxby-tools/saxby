@@ -2010,6 +2010,100 @@ Deno.test("profile — its MLX model still waits at the gate", async () => {
     }
 });
 
+//  The reason for those waits has to be true too. The model has a
+//  size_gib, on its profile, so "has no size_gib" is false and "give
+//  it size_gib" names a fix already made. What is true is that the
+//  size_gib does not count until the model is loaded.
+
+const PROFILE_GAP = "the size_gib on its semantic profile counts only " +
+    "once the model is loaded, because that profile is not the active one";
+
+const NOT_SEEN = "it has not been seen loaded";
+
+//  The runner the backend names for SPARE, and how a sentence about a
+//  load of it starts: on the MLX runner, and on a backend that names
+//  no runner.
+const SPARE_RUNNERS = [
+    [new Map([[SPARE, "mlx"]]), "on Ollama's MLX runner"],
+    [new Map(), "with no known size"],
+];
+
+Deno.test("profile — a noted load says why its size is unknown", async () => {
+    const reasons = [];
+
+    for (const [runners] of SPARE_RUNNERS) {
+        const { broker } = spareHarness({ size_gib: 2 }, [], { runners });
+
+        track(broker, SPARE);
+
+        const { budget } = await broker.snapshot();
+
+        assertEquals(budget.freeBytes, null);
+        assertEquals(budget.unknowns.length, 1);
+        assert(!budget.unknowns[0].includes("has no size_gib"));
+        assert(!budget.unknowns[0].includes("give it size_gib"));
+
+        reasons.push(budget.unknowns[0]);
+    }
+
+    assertEquals(reasons, [
+        `'${SPARE}' is loading on Ollama's MLX runner, where only a ` +
+        `size_gib sizes a model, and ${PROFILE_GAP}`,
+        `'${SPARE}' is loading with no known size: ${NOT_SEEN}, and ` +
+        PROFILE_GAP,
+    ]);
+});
+
+Deno.test("profile — a gated load says why its size is unknown", async () => {
+    const reasons = [];
+
+    for (const [runners] of SPARE_RUNNERS) {
+        const { broker } = spareHarness({ size_gib: 2 }, [], { runners });
+
+        assert((await reserve(broker, 1)).admitted);
+
+        const got = await gate(broker, SPARE);
+
+        assertEquals(got.admitted, false);
+
+        reasons.push(got.reason);
+    }
+
+    assertEquals(reasons, [
+        `waited 10 s; '${SPARE}' is on Ollama's MLX runner, where only ` +
+        `a size_gib sizes a model, and ${PROFILE_GAP}`,
+        `waited 10 s; '${SPARE}' has no known size: ${NOT_SEEN}, and ` +
+        PROFILE_GAP,
+    ]);
+});
+
+Deno.test("profile — with no size_gib the reason asks for one", async () => {
+    for (const [runners, start] of SPARE_RUNNERS) {
+        const { broker } = spareHarness({}, [], { runners });
+
+        track(broker, SPARE);
+
+        const { budget } = await broker.snapshot();
+
+        assertStringIncludes(budget.unknowns[0], `'${SPARE}' is loading`);
+        assertStringIncludes(budget.unknowns[0], start);
+        assertStringIncludes(budget.unknowns[0], "has no size_gib");
+        assert(!budget.unknowns[0].includes("semantic profile"));
+    }
+});
+
+Deno.test("profile — once it is loaded no reason is given", async () => {
+    //  The other state: listed by the backend, the model is sized by
+    //  its profile, and a job beside it is judged on numbers.
+    const { broker } = spareHarness({ size_gib: 2 }, [spareRow(1, "mlx")]);
+
+    const got = await reserve(broker, 1);
+
+    assert(got.admitted);
+    assertEquals(got.budget.unknowns, []);
+    assertEquals(got.budget.loadedBytes, gibToBytes(2));
+});
+
 Deno.test("profile — a load not yet listed is not sized by it", async () => {
     let hold = null;
 
