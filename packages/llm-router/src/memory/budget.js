@@ -30,8 +30,13 @@
 import { formatGib, RUNNER_MLX } from "@saxby/core";
 
 //  Why the backend's number is not taken for the size of a model on
-//  the MLX runner, and the one fix. Every sentence about such a model
-//  ends with it, so a refusal always says what to do.
+//  the MLX runner, and the one fix. A sentence about such a model
+//  with no size_gib carries it, so that refusal says what to do. Two
+//  kinds of sentence differ. One that goes on to name another
+//  spelling (describeAlias) ends with that, after this. One about a
+//  model whose size_gib is on a profile that is not active
+//  (PROFILE_GAP) leaves this out and names no fix: the size_gib is
+//  written already, and counts once the model is loaded.
 //
 //  "May be" is on purpose. A stock Ollama reports only what the
 //  runner holds so far; a build that predicts reports the larger of
@@ -134,7 +139,10 @@ function describeAlias(term) {
 /**
  * The sentence for a model on the MLX runner with no size_gib, said
  * of the model alone. Exported so the reservations report gives the
- * same reason before a job is refused as the refusal gives after.
+ * reason a refusal would, before a job is refused. It is built from
+ * the name alone, so it cannot name another spelling of the model
+ * that the config does size. The refusal's own sentence can and does
+ * (describeAlias), and in that one case says more than this.
  * @param {string} model - Canonical name.
  * @returns {string}
  */
