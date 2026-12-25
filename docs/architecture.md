@@ -221,6 +221,8 @@ core/src/memory/probes/       ceiling and usage: macOS, and on Linux
 core/src/backends/ollama.js   fetchResidency: what is loaded, how big
 llm-router/src/memory/
   budget.js                   the one formula, pure
+  ceiling.js                  the ceiling: measured, configured or
+                              the smaller of the two, pure
   ledger.js                   jobs and load holds, synchronous
   broker.js                   waits, the load gate, reaping, logging
   liveness.js                 kill -0
@@ -228,7 +230,8 @@ llm-router/src/memory/
 llm-router/src/routes/saxby/v1/reservations.js
 cli/src/reserve/              the wrapper: client and run
 cli/src/limiters/             caps: the job's environment, or a
-                              wrapper in front of its command
+                              wrapper in front of its command, each
+                              only where its number fits
 ```
 
 The broker reads the machine, then decides and changes the ledger in
