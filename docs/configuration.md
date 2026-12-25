@@ -1008,11 +1008,19 @@ and without one every job is refused. See
 ## When the file is wrong
 
 A config that fails validation stops the boot. Saxby prints
-`❌ Invalid config in <path>:` and lists everything that failed; see
-[Troubleshooting](troubleshooting.md). Besides the field rules
-above, it checks that every model named anywhere exists in the
-catalog — `global_default_model`, each persona's `default_model`, and
-`semantic.active` among the profiles.
+`❌ Invalid config in <path>:` and the problems it found, one to a
+line. That is not always every problem in the file. Wrong values are
+all listed, but one unknown field is named for each object that has
+any, and two checks run only on a file whose shape is right: first
+the names the validator would leave out, then the names that point at
+something missing, one at a time. So fixing one message can bring up
+the next; see
+[Troubleshooting](troubleshooting.md#the-config-is-broken).
+
+Besides the field rules above, it checks that every model named
+anywhere exists in the catalog: `global_default_model`, each
+persona's `default_model` and each client route. It also checks that
+`semantic.active` names one of `semantic.profiles`.
 
 A config that is not valid JSON or JSONC also stops the boot and
 names the file.
