@@ -26,6 +26,15 @@ import { DatabaseSync } from "node:sqlite";
 import { dirname } from "@std/path";
 import { MIGRATIONS, SCHEMA_VERSION, VIEWS } from "./schema.js";
 import { createPromptHasher, PROMPT_HASH_SCHEME } from "./client.js";
+import packageConfig from "../../deno.json" with { type: "json" };
+
+//  This build's version, stamped on every decision_log and
+//  memory_events row (schema v10) so a fix's boundary can be read
+//  from the log. One source: the package's deno.json, which
+//  `saxbyd --version` and /saxby/v1/status read the same way. A JSON
+//  import is part of the module graph, so `deno compile` carries the
+//  value inside the binary and nothing is read from disk at run time.
+const SAXBY_VERSION = packageConfig.version;
 
 //  Flush when either threshold trips, whichever comes first.
 const FLUSH_MAX_ROWS = 50;
@@ -105,6 +114,7 @@ const INSERT_COLUMNS = [
     "proxy_kind",
     "proxy_user",
     "proxy_addr",
+    "saxby_version",
 ];
 
 const INSERT_SQL = `
@@ -146,6 +156,7 @@ const MEMORY_COLUMNS = [
     "free_bytes",
     "used_bytes",
     "budget",
+    "saxby_version",
 ];
 
 const MEMORY_SQL = `
@@ -618,6 +629,10 @@ export async function openDecisionLog(path, config, keyPath = null) {
             proxy_kind: caller?.kind ?? null,
             proxy_user: identified?.user ?? null,
             proxy_addr: identified?.addr ?? null,
+
+            //  Set here and never read from the entry, so a route
+            //  cannot leave it out or say otherwise.
+            saxby_version: SAXBY_VERSION,
         };
 
         enqueue({
@@ -695,6 +710,7 @@ export async function openDecisionLog(path, config, keyPath = null) {
             free_bytes: budget?.freeBytes,
             used_bytes: budget?.usedBytes,
             budget: budget ? toJson(budgetDetail(budget)) : null,
+            saxby_version: SAXBY_VERSION,
         };
 
         enqueue({
