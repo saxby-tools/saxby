@@ -59,12 +59,27 @@
 //  number, a chip's GTT total of 0. Never a zero ceiling, never free
 //  memory. A VRAM total of 0 is under the line, so it reads as a chip.
 //
+//  So is a number too large to be real. Too high is the error that
+//  cannot be undone, since a measured ceiling wins over
+//  memory.ceiling_gib:
+//
+//    any count       JavaScript cannot hold exactly, such as a -1
+//                    printed as an unsigned 64-bit number
+//                    (probes/count.js).
+//    a card's VRAM   past the 1 TiB one card is taken to hold.
+//    a chip's GTT    past the machine's own RAM, MemTotal in
+//                    /proc/meminfo. GTT is system RAM, so a larger
+//                    figure is a limit somebody set, not memory the
+//                    GPU could hold. If MemTotal cannot be read, the
+//                    GTT cannot be checked, and is not trusted.
+//
 //  Devices of other vendors, such as an Intel card0 beside an AMD
 //  card1, are skipped by the PCI vendor id. The probe is picked only
 //  where some device has AMD's id (probes/detect.js), checked once,
 //  when it is picked.
 
 import { BYTES_PER_GIB, formatGib } from "../units.js";
+import { MAX_CARD_BYTES, parseCount, quote } from "./count.js";
 import {
     devicePath,
     DRM_PATH,
@@ -73,6 +88,7 @@ import {
     lookForAmdDevice,
     vendorPath,
 } from "./detect.js";
+import { parseMeminfo } from "./linux.js";
 
 const VRAM_TOTAL_FILE = "mem_info_vram_total";
 const VRAM_USED_FILE = "mem_info_vram_used";
@@ -83,7 +99,11 @@ const GTT_USED_FILE = "mem_info_gtt_used";
 //  See TELLING THEM APART above for what the line gets wrong.
 const SHARED_MEMORY_VRAM_LIMIT = BYTES_PER_GIB;
 
-const WHOLE_NUMBER_PATTERN = /^\d+$/;
+//  Where the machine's own RAM is read, to bound a chip's GTT.
+const MEMINFO_PATH = "/proc/meminfo";
+
+const CARD_BOUND = `the ${formatGib(MAX_CARD_BYTES)} one card is taken ` +
+    `to hold`;
 
 const NO_DEVICE = `no AMD device under ${DRM_PATH}`;
 
@@ -130,12 +150,46 @@ async function readBytes(card, file, readText) {
     }
 
     const value = text.trim();
+    const bytes = parseCount(value);
 
-    if (!WHOLE_NUMBER_PATTERN.test(value)) {
-        return { bytes: null, problem: `${path} is not a whole number` };
+    if (bytes === null) {
+        return {
+            bytes: null,
+            problem: `${path} holds ${quote(value)}, which is not a ` +
+                `byte count to trust`,
+        };
     }
 
-    return { bytes: Number(value), problem: null };
+    return { bytes, problem: null };
+}
+
+/**
+ * The machine's RAM, MemTotal in /proc/meminfo: the most a
+ * shared-memory chip's GPU could ever hold.
+ * @returns {Promise<{ bytes: number | null, problem: string | null }>}
+ */
+async function readRam(readText) {
+    let text;
+
+    try {
+        text = await readText(MEMINFO_PATH);
+    } catch (err) {
+        return {
+            bytes: null,
+            problem: `${MEMINFO_PATH} could not be read (${err.name})`,
+        };
+    }
+
+    const bytes = parseMeminfo(text).MemTotal;
+
+    if (!Number.isSafeInteger(bytes)) {
+        return {
+            bytes: null,
+            problem: `${MEMINFO_PATH} has no MemTotal to trust`,
+        };
+    }
+
+    return { bytes, problem: null };
 }
 
 async function readDevice(card, readText) {
@@ -159,8 +213,18 @@ function unknown(problem) {
 }
 
 function readCardCeiling(device) {
+    const bytes = device.vramTotal.bytes;
+
+    if (bytes > MAX_CARD_BYTES) {
+        return {
+            ceilingBytes: null,
+            ceilingSource: `${devicePath(device.card, VRAM_TOTAL_FILE)} ` +
+                `holds ${bytes}, a total past ${CARD_BOUND}`,
+        };
+    }
+
     return {
-        ceilingBytes: device.vramTotal.bytes,
+        ceilingBytes: bytes,
         ceilingSource: `amdgpu ${device.card} ${VRAM_TOTAL_FILE}`,
     };
 }
@@ -170,21 +234,47 @@ function readCardUsage(device) {
         return { usedBytes: null, usedSource: device.vramUsed.problem };
     }
 
+    if (device.vramUsed.bytes > MAX_CARD_BYTES) {
+        return {
+            usedBytes: null,
+            usedSource: `${devicePath(device.card, VRAM_USED_FILE)} ` +
+                `holds ${device.vramUsed.bytes}, more in use than ` +
+                CARD_BOUND,
+        };
+    }
+
     return {
         usedBytes: device.vramUsed.bytes,
         usedSource: `amdgpu ${device.card} ${VRAM_USED_FILE}`,
     };
 }
 
-function readChipCeiling(device) {
+//  A chip's GTT is system RAM, so the machine's RAM bounds it.
+function readChipCeiling(device, ram) {
     if (device.gttTotal.problem !== null) {
         return { ceilingBytes: null, ceilingSource: device.gttTotal.problem };
     }
 
-    if (device.gttTotal.bytes === 0) {
+    const path = devicePath(device.card, GTT_TOTAL_FILE);
+    const bytes = device.gttTotal.bytes;
+
+    if (bytes === 0) {
+        return { ceilingBytes: null, ceilingSource: `${path} is 0` };
+    }
+
+    if (ram.problem !== null) {
         return {
             ceilingBytes: null,
-            ceilingSource: `${devicePath(device.card, GTT_TOTAL_FILE)} is 0`,
+            ceilingSource: `${path} is ${formatGib(bytes)}, which could ` +
+                `not be checked against this machine's RAM: ${ram.problem}`,
+        };
+    }
+
+    if (bytes > ram.bytes) {
+        return {
+            ceilingBytes: null,
+            ceilingSource: `${path} is ${formatGib(bytes)}, more than ` +
+                `this machine's ${formatGib(ram.bytes)} of RAM`,
         };
     }
 
@@ -204,23 +294,44 @@ function readChipUsage(device) {
         return { usedBytes: null, usedSource: device.gttUsed.problem };
     }
 
+    const usedBytes = device.vramUsed.bytes + device.gttUsed.bytes;
+
+    if (!Number.isSafeInteger(usedBytes)) {
+        return {
+            usedBytes: null,
+            usedSource: `amdgpu ${device.card} ${VRAM_USED_FILE} + ` +
+                `${GTT_USED_FILE} is not a byte count to trust`,
+        };
+    }
+
     return {
-        usedBytes: device.vramUsed.bytes + device.gttUsed.bytes,
+        usedBytes,
         usedSource: `amdgpu ${device.card} ${VRAM_USED_FILE} + ` +
             GTT_USED_FILE,
     };
 }
 
+//  Whether a device reads as a shared-memory chip: its VRAM total was
+//  read and is under the line.
+function isChip(device) {
+    if (device.vramTotal.problem !== null) {
+        return false;
+    }
+
+    return device.vramTotal.bytes < SHARED_MEMORY_VRAM_LIMIT;
+}
+
 //  One device's reading. Without its VRAM total the device cannot be
-//  told a card from a chip, so neither half is read.
-function readingOf(device) {
+//  told a card from a chip, so neither half is read. `ram` is read
+//  only when some device is a chip.
+function readingOf(device, ram) {
     if (device.vramTotal.problem !== null) {
         return { ...unknown(device.vramTotal.problem), shared: false };
     }
 
-    if (device.vramTotal.bytes < SHARED_MEMORY_VRAM_LIMIT) {
+    if (isChip(device)) {
         return {
-            ...readChipCeiling(device),
+            ...readChipCeiling(device, ram),
             ...readChipUsage(device),
             shared: true,
         };
@@ -252,14 +363,24 @@ function sumUsage(readings) {
         return { usedBytes: null, usedSource: unread.usedSource };
     }
 
+    const usedBytes = readings.reduce((sum, each) => sum + each.usedBytes, 0);
+
+    if (!Number.isSafeInteger(usedBytes)) {
+        return {
+            usedBytes: null,
+            usedSource: `amdgpu usage, summed over ${readings.length} ` +
+                `devices, is not a byte count to trust`,
+        };
+    }
+
     return {
-        usedBytes: readings.reduce((sum, each) => sum + each.usedBytes, 0),
+        usedBytes,
         usedSource: `amdgpu, summed over ${readings.length} devices`,
     };
 }
 
-function combine(devices) {
-    const readings = devices.map(readingOf);
+function combine(devices, ram) {
+    const readings = devices.map((device) => readingOf(device, ram));
 
     if (readings.length === 1) {
         const [reading] = readings;
@@ -349,6 +470,14 @@ export class AmdMemoryProbe {
             return unknown(NO_DEVICE);
         }
 
-        return combine(devices);
+        //  Only a chip's GTT is checked against the machine's RAM, so
+        //  a machine with only a card never has /proc/meminfo read.
+        let ram = null;
+
+        if (devices.some(isChip)) {
+            ram = await readRam(readText);
+        }
+
+        return combine(devices, ram);
     }
 }

@@ -15,6 +15,13 @@ const GIB = 2 ** 30;
 const AMD = "0x1002\n";
 const INTEL = "0x8086\n";
 
+//  A -1 printed as an unsigned 64-bit number.
+const UINT64_MAX = "18446744073709551615";
+
+//  The machine around the chip below: 125 GiB of RAM that Linux sees.
+const RAM_BYTES = 125 * GIB;
+const MEMINFO = `MemTotal:       ${RAM_BYTES / 1024} kB\n`;
+
 function bytes(count) {
     return `${count}\n`;
 }
@@ -46,15 +53,24 @@ const INTEL_CARD = { vendor: INTEL };
 const OTHER_NAMES = ["card0-DP-1", "card0-eDP-1", "renderD128", "version"];
 
 /**
- * A fake /sys/class/drm. `cards` maps a card's name to its device
- * files; a file that is missing rejects as NotFound, and one mapped
- * to an Error rejects with it.
+ * A fake /sys/class/drm, with /proc/meminfo beside it. `cards` maps a
+ * card's name to its device files; a file that is missing rejects as
+ * NotFound, and one mapped to an Error rejects with it. `meminfo` is
+ * the text of /proc/meminfo, or an Error to reject with.
  */
-function fakeSysfs(cards) {
+function fakeSysfs(cards, meminfo = MEMINFO) {
     const listDir = () =>
         Promise.resolve([...OTHER_NAMES, ...Object.keys(cards)]);
 
     const readText = (path) => {
+        if (path === "/proc/meminfo") {
+            if (meminfo instanceof Error) {
+                return Promise.reject(meminfo);
+            }
+
+            return Promise.resolve(meminfo);
+        }
+
         const [, card, file] = path.match(
             /^\/sys\/class\/drm\/(card\d+)\/device\/(\w+)$/,
         );
@@ -75,8 +91,8 @@ function fakeSysfs(cards) {
     return [listDir, readText];
 }
 
-function read(cards) {
-    return AmdMemoryProbe.read(...fakeSysfs(cards));
+function read(cards, meminfo) {
+    return AmdMemoryProbe.read(...fakeSysfs(cards, meminfo));
 }
 
 //  =====================================================================
@@ -237,8 +253,164 @@ Deno.test("amd — a total that is not a number is unknown", async () => {
         });
 
         assertEquals(reading.ceilingBytes, null);
-        assertStringIncludes(reading.ceilingSource, "is not a whole number");
+        assertStringIncludes(reading.ceilingSource, "mem_info_vram_total");
+        assertStringIncludes(
+            reading.ceilingSource,
+            `holds "${content.trim()}", which is not a byte count to trust`,
+        );
     }
+});
+
+//  =====================================================================
+//  read(): numbers too large to be real
+//  =====================================================================
+
+Deno.test("amd — a -1 printed as unsigned is no ceiling", async () => {
+    const reading = await read({
+        card0: { ...CARD, mem_info_vram_total: `${UINT64_MAX}\n` },
+    });
+
+    assertEquals(reading.ceilingBytes, null);
+    assertStringIncludes(reading.ceilingSource, UINT64_MAX);
+    assertEquals(reading.usedBytes, null);
+});
+
+Deno.test("amd — 400 digits are no ceiling, not Infinity", async () => {
+    const reading = await read({
+        card0: { ...CARD, mem_info_vram_total: `${"9".repeat(400)}\n` },
+    });
+
+    assertEquals(reading.ceilingBytes, null);
+    assertEquals(reading.ceilingSource.length < 250, true);
+});
+
+Deno.test("amd — a count JavaScript would round is no ceiling", async () => {
+    //  2^53 + 1 reads as 2^53: close, and not what the file says.
+    const reading = await read({
+        card0: { ...CARD, mem_info_vram_total: "9007199254740993\n" },
+    });
+
+    assertEquals(reading.ceilingBytes, null);
+});
+
+Deno.test("amd — a card's VRAM past 1 TiB is not a card", async () => {
+    //  4 PiB: a number JavaScript holds exactly, and still not one to
+    //  trust.
+    const reading = await read({
+        card0: { ...CARD, mem_info_vram_total: bytes(4 * 2 ** 50) },
+    });
+
+    assertEquals(reading.ceilingBytes, null);
+    assertStringIncludes(reading.ceilingSource, "mem_info_vram_total");
+    assertStringIncludes(reading.ceilingSource, "past the 1024.0 GiB");
+
+    //  The usage was readable, and is still reported.
+    assertEquals(reading.usedBytes, 3 * GIB);
+});
+
+Deno.test("amd — a card of exactly 1 TiB is still a card", async () => {
+    const reading = await read({
+        card0: { ...CARD, mem_info_vram_total: bytes(1024 * GIB) },
+    });
+
+    assertEquals(reading.ceilingBytes, 1024 * GIB);
+});
+
+Deno.test("amd — a card's usage too large is unknown", async () => {
+    const huge = await read({
+        card0: { ...CARD, mem_info_vram_used: `${UINT64_MAX}\n` },
+    });
+
+    const past = await read({
+        card0: { ...CARD, mem_info_vram_used: bytes(4 * 2 ** 50) },
+    });
+
+    assertEquals(huge.ceilingBytes, 24 * GIB);
+    assertEquals(huge.usedBytes, null);
+    assertEquals(past.ceilingBytes, 24 * GIB);
+    assertEquals(past.usedBytes, null);
+    assertStringIncludes(past.usedSource, "more in use than");
+});
+
+Deno.test("amd — a chip's GTT of -1 as unsigned is no ceiling", async () => {
+    const reading = await read({
+        card0: { ...CHIP, mem_info_gtt_total: `${UINT64_MAX}\n` },
+    });
+
+    assertEquals(reading.ceilingBytes, null);
+    assertStringIncludes(reading.ceilingSource, UINT64_MAX);
+});
+
+Deno.test("amd — a chip's GTT past the machine's RAM is not", async () => {
+    //  GTT is system RAM. A limit set above the RAM there is cannot be
+    //  what the GPU could hold.
+    const reading = await read({
+        card0: { ...CHIP, mem_info_gtt_total: bytes(256 * GIB) },
+    });
+
+    assertEquals(reading.ceilingBytes, null);
+    assertStringIncludes(reading.ceilingSource, "mem_info_gtt_total");
+    assertStringIncludes(reading.ceilingSource, "256.0 GiB");
+    assertStringIncludes(reading.ceilingSource, "125.0 GiB of RAM");
+});
+
+Deno.test("amd — a chip's GTT of all the RAM is still read", async () => {
+    const reading = await read({
+        card0: { ...CHIP, mem_info_gtt_total: bytes(RAM_BYTES) },
+    });
+
+    assertEquals(reading.ceilingBytes, RAM_BYTES);
+});
+
+Deno.test("amd — a chip's GTT one byte past the RAM is not", async () => {
+    const reading = await read({
+        card0: { ...CHIP, mem_info_gtt_total: bytes(RAM_BYTES + 1) },
+    });
+
+    assertEquals(reading.ceilingBytes, null);
+});
+
+Deno.test("amd — a chip with no readable meminfo is unknown", async () => {
+    //  Without the machine's RAM the GTT cannot be checked, and an
+    //  unchecked total is not a ceiling.
+    const reading = await read(
+        { card0: CHIP },
+        new Deno.errors.PermissionDenied("no"),
+    );
+
+    assertEquals(reading.ceilingBytes, null);
+    assertStringIncludes(reading.ceilingSource, "/proc/meminfo");
+    assertStringIncludes(reading.ceilingSource, "PermissionDenied");
+
+    //  Usage needs no bound from meminfo, and is still reported.
+    assertEquals(reading.usedBytes, 300 * MIB + 20 * GIB);
+});
+
+Deno.test("amd — a chip with no MemTotal is unknown", async () => {
+    const reading = await read({ card0: CHIP }, "MemFree: 1 kB\n");
+
+    assertEquals(reading.ceilingBytes, null);
+    assertStringIncludes(reading.ceilingSource, "no MemTotal");
+});
+
+Deno.test("amd — a MemTotal too large to hold is not a bound", async () => {
+    const reading = await read(
+        { card0: CHIP },
+        `MemTotal: ${"9".repeat(400)} kB\n`,
+    );
+
+    assertEquals(reading.ceilingBytes, null);
+    assertStringIncludes(reading.ceilingSource, "no MemTotal to trust");
+});
+
+Deno.test("amd — a card is read without /proc/meminfo", async () => {
+    //  A card's memory is its own, so the machine's RAM bounds nothing.
+    const reading = await read(
+        { card0: CARD },
+        new Deno.errors.PermissionDenied("no"),
+    );
+
+    assertEquals(reading.ceilingBytes, 24 * GIB);
 });
 
 Deno.test("amd — a chip with no GTT total is unknown", async () => {
