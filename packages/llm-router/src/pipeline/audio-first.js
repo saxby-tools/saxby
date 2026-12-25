@@ -5,9 +5,11 @@
 //  request goes upstream.
 //
 //  A model may only use a clip that comes before the text. Measured
-//  on Dec. 24, 2026, with Voxtral Mini 3B on Ollama 0.40.25, through
-//  Saxby and straight to Ollama's /v1/chat/completions, temperature
-//  0, two runs each:
+//  on Dec. 24, 2026, with Voxtral Mini 3B on Ollama build
+//  0.40.25+saxby.7fd0400c, a patched build; stock 0.40.25 was not
+//  tested. Through Saxby as it was then, before this file, and
+//  straight to Ollama's /v1/chat/completions, temperature 0, two
+//  runs each:
 //
 //    text, then audio   392 prompt tokens   "I can't transcribe audio"
 //    audio, then text   393 prompt tokens   the correct transcript
