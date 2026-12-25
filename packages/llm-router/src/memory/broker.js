@@ -19,8 +19,7 @@
 //    sizes   a model counts at the larger of what the backend reports
 //            and its size_gib. A model on Ollama's MLX runner counts
 //            only once it has a size_gib: the backend's number for it
-//            is what the runner holds so far, not what it grows to
-//            (isUnsized).
+//            may be only what the runner holds so far (isUnsized).
 //
 //  The gate is load-bearing: when the budget cannot be known, nothing
 //  is admitted. The log is not: every wait, admission, refusal,
