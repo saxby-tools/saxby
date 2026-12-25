@@ -1,5 +1,5 @@
 import { assertEquals, assertStringIncludes } from "@std/assert";
-import { NvidiaMemoryProbe, parseCards, runProgram } from "./nvidia.js";
+import { createRunner, NvidiaMemoryProbe, parseCards } from "./nvidia.js";
 
 //  =====================================================================
 //  Fixtures
@@ -346,12 +346,22 @@ Deno.test("nvidia — never picked off Linux, driver unasked", () => {
 //  =====================================================================
 //  read() above is handed a made-up result. These run the real
 //  runner, with the one call that starts a program passed in, and
-//  once with nothing passed in at all.
+//  once with nothing passed in at all. Each test makes its own runner,
+//  since a runner remembers a program it could not stop.
 
 const SMI_PATH = "/usr/bin/nvidia-smi";
 
 //  A short limit, so the tests that wait for it are quick.
 const SHORT_MS = 10;
+
+//  Long enough that a program which ends a moment after it is told to
+//  is seen to end, and short enough to wait out.
+const GRACE_MS = 40;
+
+const SHORT_LIMITS = { timeoutMs: SHORT_MS, graceMs: SHORT_MS };
+
+const TERMINATED_CODE = 143;
+const KILLED_CODE = 137;
 
 //  True when this test run may start nvidia-smi, as under `-A`. The
 //  suite's own task grants /bin/kill and nothing else.
@@ -370,6 +380,60 @@ function exited(code, stdout, stderr = "") {
 
 function pause(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function noAnswer(problem) {
+    return { code: -1, stdout: "", stderr: "", problem };
+}
+
+/**
+ * A made-up program, as the runner holds one: its output once it
+ * ends, and a way to signal it. Every signal it is sent is kept in
+ * `signals`. It ends when the test calls `end`, or by itself, a
+ * moment after one of the signals in `endsOn` reaches it.
+ */
+function fakeChild(endsOn = []) {
+    const signals = [];
+
+    let end;
+
+    const output = new Promise((resolve) => {
+        end = resolve;
+    });
+
+    const kill = (signal) => {
+        signals.push(signal);
+
+        if (!endsOn.includes(signal)) {
+            return;
+        }
+
+        const code = signal === "SIGKILL" ? KILLED_CODE : TERMINATED_CODE;
+
+        //  Not at once: a real program takes a moment to go.
+        setTimeout(() => end(exited(code, "")), 1);
+    };
+
+    return { output, kill, signals, end };
+}
+
+//  A program that has already answered.
+function answered(output) {
+    const child = fakeChild();
+
+    child.end(output);
+
+    return child;
+}
+
+//  A start that hands out the given programs, one per call, and keeps
+//  what it was asked to start.
+function fakeStart(children, calls = []) {
+    return (path, args) => {
+        calls.push({ path, args });
+
+        return children[calls.length - 1];
+    };
 }
 
 //  A runner that lost its time limit would never answer, and a plain
@@ -394,14 +458,10 @@ async function answerOf(running) {
 
 Deno.test("nvidia runner — output comes back as text", async () => {
     const calls = [];
+    const child = answered(exited(0, ONE_CARD, "a warning\n"));
+    const run = createRunner(fakeStart([child], calls));
 
-    const start = (path, args, signal) => {
-        calls.push({ path, args, signal });
-
-        return Promise.resolve(exited(0, ONE_CARD, "a warning\n"));
-    };
-
-    const result = await runProgram(SMI_PATH, ["--query"], start);
+    const result = await run(SMI_PATH, ["--query"]);
 
     assertEquals(result, {
         code: 0,
@@ -409,16 +469,15 @@ Deno.test("nvidia runner — output comes back as text", async () => {
         stderr: "a warning\n",
         problem: null,
     });
-    assertEquals(calls[0].path, SMI_PATH);
-    assertEquals(calls[0].args, ["--query"]);
+    assertEquals(calls, [{ path: SMI_PATH, args: ["--query"] }]);
 
     //  It answered in time, so it was not told to stop.
-    assertEquals(calls[0].signal.aborted, false);
+    assertEquals(child.signals, []);
 });
 
 Deno.test("nvidia runner — a non-zero exit is passed on as is", async () => {
-    const start = () => Promise.resolve(exited(9, DRIVER_NOT_LOADED));
-    const result = await runProgram(SMI_PATH, [], start);
+    const child = answered(exited(9, DRIVER_NOT_LOADED));
+    const result = await createRunner(fakeStart([child]))(SMI_PATH, []);
 
     assertEquals(result.code, DRIVER_NOT_LOADED_CODE);
     assertEquals(result.stdout, DRIVER_NOT_LOADED);
@@ -426,35 +485,152 @@ Deno.test("nvidia runner — a non-zero exit is passed on as is", async () => {
 });
 
 Deno.test("nvidia runner — no answer in time ends the wait", async () => {
-    let signal = null;
+    //  A program that never answers and never goes: stuck inside the
+    //  driver, where no signal reaches it.
+    const child = fakeChild();
+    const run = createRunner(fakeStart([child]), SHORT_LIMITS);
 
-    //  A program that never answers: stuck inside the driver.
-    const start = (_path, _args, given) => {
-        signal = given;
+    const result = await answerOf(run(SMI_PATH, []));
 
-        return new Promise(() => {});
-    };
-
-    const result = await answerOf(
-        runProgram(SMI_PATH, [], start, SHORT_MS),
+    assertEquals(
+        result,
+        noAnswer(
+            "gave no answer in 0.01 s and is still running after SIGKILL",
+        ),
     );
 
-    assertEquals(result, {
-        code: -1,
-        stdout: "",
-        stderr: "",
-        problem: "gave no answer in 0.01 s",
-    });
-
-    //  And the program was told to stop.
-    assertEquals(signal.aborted, true);
+    //  It was told to stop, then made to.
+    assertEquals(child.signals, ["SIGTERM", "SIGKILL"]);
 });
 
-Deno.test("nvidia runner — with no limit given, it is 5 s", async () => {
-    //  The docs promise an answer or an unknown within five seconds.
-    //  The runner's own limit is caught here as it is asked for, and
-    //  a short one handed back in its place, so the test neither
-    //  waits five seconds nor can hang.
+Deno.test("nvidia runner — one that stops when told is not killed", async () => {
+    //  It ends a moment after SIGTERM, inside the grace. A runner with
+    //  no grace would have sent SIGKILL at once.
+    const child = fakeChild(["SIGTERM"]);
+
+    const run = createRunner(fakeStart([child]), {
+        timeoutMs: SHORT_MS,
+        graceMs: GRACE_MS,
+    });
+
+    const result = await answerOf(run(SMI_PATH, []));
+
+    assertEquals(result, noAnswer("gave no answer in 0.01 s"));
+    assertEquals(child.signals, ["SIGTERM"]);
+});
+
+Deno.test("nvidia runner — one that ignores SIGTERM is killed", async () => {
+    const child = fakeChild(["SIGKILL"]);
+
+    const run = createRunner(fakeStart([child]), {
+        timeoutMs: SHORT_MS,
+        graceMs: GRACE_MS,
+    });
+
+    const result = await answerOf(run(SMI_PATH, []));
+
+    //  Gone after SIGKILL, so it is not called still running.
+    assertEquals(result, noAnswer("gave no answer in 0.01 s"));
+    assertEquals(child.signals, ["SIGTERM", "SIGKILL"]);
+});
+
+Deno.test("nvidia runner — an answer after the limit is not used", async () => {
+    //  It prints its numbers as it is told to stop. Output cut short by
+    //  a signal is not a reading.
+    const child = fakeChild();
+
+    child.kill = (signal) => {
+        child.signals.push(signal);
+        child.end(exited(0, ONE_CARD));
+    };
+
+    const run = createRunner(fakeStart([child]), SHORT_LIMITS);
+    const result = await answerOf(run(SMI_PATH, []));
+
+    assertEquals(result, noAnswer("gave no answer in 0.01 s"));
+});
+
+Deno.test("nvidia runner — a signal that cannot be sent is no error", async () => {
+    //  Deno throws when the program has already exited.
+    const child = fakeChild();
+
+    child.kill = (signal) => {
+        child.signals.push(signal);
+
+        throw new TypeError("Child process has already terminated");
+    };
+
+    const run = createRunner(fakeStart([child]), SHORT_LIMITS);
+    const result = await answerOf(run(SMI_PATH, []));
+
+    assertStringIncludes(result.problem, "gave no answer in 0.01 s");
+    assertEquals(child.signals, ["SIGTERM", "SIGKILL"]);
+});
+
+Deno.test("nvidia runner — while one is left behind, none is started", async () => {
+    const stuck = fakeChild();
+    const next = answered(exited(0, ONE_CARD));
+    const calls = [];
+    const run = createRunner(fakeStart([stuck, next], calls), SHORT_LIMITS);
+
+    await answerOf(run(SMI_PATH, []));
+
+    //  The stuck one is still there, so a second would only get stuck
+    //  beside it.
+    const refused = await answerOf(run(SMI_PATH, []));
+
+    assertEquals(
+        refused,
+        noAnswer(
+            "was not started: the one before it gave no answer and is " +
+                "still running after SIGKILL",
+        ),
+    );
+    assertEquals(calls.length, 1);
+
+    //  The driver lets go and the stuck one exits: the next run starts.
+    stuck.end(exited(KILLED_CODE, ""));
+    await pause(0);
+
+    const result = await answerOf(run(SMI_PATH, []));
+
+    assertEquals(result.stdout, ONE_CARD);
+    assertEquals(calls.length, 2);
+});
+
+Deno.test("nvidia runner — two askers at once share one run", async () => {
+    const child = fakeChild();
+    const calls = [];
+    const run = createRunner(fakeStart([child], calls));
+
+    const first = run(SMI_PATH, []);
+    const second = run(SMI_PATH, []);
+
+    child.end(exited(0, ONE_CARD));
+
+    assertEquals((await first).stdout, ONE_CARD);
+    assertEquals((await second).stdout, ONE_CARD);
+    assertEquals(calls.length, 1);
+});
+
+Deno.test("nvidia runner — a finished run is not handed out again", async () => {
+    const children = [
+        answered(exited(0, ONE_CARD)),
+        answered(exited(0, TWO_CARDS)),
+    ];
+
+    const run = createRunner(fakeStart(children));
+
+    assertEquals((await run(SMI_PATH, [])).stdout, ONE_CARD);
+    assertEquals((await run(SMI_PATH, [])).stdout, TWO_CARDS);
+});
+
+Deno.test("nvidia runner — with no limits given: 5 s, then 1 s twice", async () => {
+    //  The docs promise an answer or an unknown within five seconds of
+    //  a try, and a stuck program a second to stop and a second to be
+    //  killed. Each wait is caught here as it is asked for, and a short
+    //  one handed back in its place, so the test neither waits seven
+    //  seconds nor can hang.
     const realTimeout = AbortSignal.timeout;
     const asked = [];
 
@@ -468,54 +644,70 @@ Deno.test("nvidia runner — with no limit given, it is 5 s", async () => {
 
     try {
         result = await answerOf(
-            runProgram(SMI_PATH, [], () => new Promise(() => {})),
+            createRunner(fakeStart([fakeChild()]))(SMI_PATH, []),
         );
     } finally {
         AbortSignal.timeout = realTimeout;
     }
 
-    assertEquals(asked, [5000]);
-    assertEquals(result.problem, "gave no answer in 5 s");
+    assertEquals(asked, [5000, 1000, 1000]);
+    assertStringIncludes(result.problem, "gave no answer in 5 s");
 });
 
 Deno.test("nvidia runner — a late failure is held", async () => {
-    //  The program dies after the time ran out. Nobody is waiting for
-    //  it by then, and that must not surface as an unhandled error,
-    //  which would fail this test.
-    const start = () =>
-        new Promise((_resolve, reject) => {
-            setTimeout(() => reject(new Error("died late")), SHORT_MS * 2);
-        });
+    //  The program dies after every wait ran out. Nobody is waiting
+    //  for it by then, and that must not surface as an unhandled
+    //  error, which would fail this test.
+    const child = fakeChild();
 
-    const result = await runProgram(SMI_PATH, [], start, SHORT_MS);
+    child.output = new Promise((_resolve, reject) => {
+        setTimeout(() => reject(new Error("died late")), SHORT_MS * 6);
+    });
 
-    await pause(SHORT_MS * 3);
+    const calls = [];
 
-    assertEquals(result.problem, "gave no answer in 0.01 s");
+    const run = createRunner(
+        fakeStart([child, answered(exited(0, ONE_CARD))], calls),
+        SHORT_LIMITS,
+    );
+
+    const result = await run(SMI_PATH, []);
+
+    assertStringIncludes(result.problem, "gave no answer in 0.01 s");
+
+    await pause(SHORT_MS * 8);
+
+    //  Dead is gone, however it went: the next run is started.
+    assertEquals((await run(SMI_PATH, [])).stdout, ONE_CARD);
+    assertEquals(calls.length, 2);
 });
 
 Deno.test("nvidia runner — a missing program is 'not there'", async () => {
-    const start = () => Promise.reject(new Deno.errors.NotFound("no"));
-    const result = await runProgram(SMI_PATH, [], start);
+    const child = fakeChild();
 
-    assertEquals(result, {
-        code: -1,
-        stdout: "",
-        stderr: "",
-        problem: "is not there",
-    });
+    child.output = Promise.reject(new Deno.errors.NotFound("no"));
+
+    const result = await createRunner(fakeStart([child]))(SMI_PATH, []);
+
+    assertEquals(result, noAnswer("is not there"));
 });
 
 Deno.test("nvidia runner — a program off the run list says so", async () => {
-    const start = () => Promise.reject(new Deno.errors.NotCapable("no"));
-    const result = await runProgram(SMI_PATH, [], start);
+    const start = () => {
+        throw new Deno.errors.NotCapable("no");
+    };
+
+    const result = await createRunner(start)(SMI_PATH, []);
 
     assertEquals(result.problem, "is not on the --allow-run list");
 });
 
 Deno.test("nvidia runner — any other start error is named", async () => {
-    const start = () => Promise.reject(new Deno.errors.PermissionDenied("x"));
-    const result = await runProgram(SMI_PATH, [], start);
+    const start = () => {
+        throw new Deno.errors.PermissionDenied("x");
+    };
+
+    const result = await createRunner(start)(SMI_PATH, []);
 
     assertEquals(result.problem, "could not be started (PermissionDenied)");
 });
@@ -525,7 +717,7 @@ Deno.test("nvidia runner — a start that throws is caught", async () => {
         throw new Deno.errors.NotFound("no");
     };
 
-    const result = await runProgram(SMI_PATH, [], start);
+    const result = await createRunner(start)(SMI_PATH, []);
 
     assertEquals(result.problem, "is not there");
 });
@@ -538,14 +730,9 @@ Deno.test({
         //  and says no, because this test run was not given leave. Deno
         //  checks its run list before it looks for the program, so the
         //  answer is the same whether or not the machine has one.
-        const result = await runProgram(SMI_PATH, ["--version"]);
+        const result = await createRunner()(SMI_PATH, ["--version"]);
 
-        assertEquals(result, {
-            code: -1,
-            stdout: "",
-            stderr: "",
-            problem: "is not on the --allow-run list",
-        });
+        assertEquals(result, noAnswer("is not on the --allow-run list"));
     },
 });
 

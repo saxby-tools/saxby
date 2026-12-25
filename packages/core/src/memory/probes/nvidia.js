@@ -57,6 +57,13 @@
 //  changed PATH cannot swap in another program. A distribution that
 //  keeps nvidia-smi somewhere else gets an unknown that names this
 //  path, and memory.ceiling_gib fills the gap.
+//
+//  ONE AT A TIME, AND NONE LEFT RUNNING. An nvidia-smi that gives no
+//  answer in time is sent SIGTERM, then SIGKILL after a short grace,
+//  by its own handle. Readings that overlap share one run. A program
+//  stuck inside the driver can outlive SIGKILL; while it does, no
+//  other is started, so a card that has dropped off the bus collects
+//  one stuck process and not one per reading (createRunner).
 
 import { BYTES_PER_MIB, formatGib } from "../units.js";
 import { MAX_CARD_BYTES, parseCount, quote } from "./count.js";
@@ -75,7 +82,22 @@ const QUERY_ARGS = [
 //  every budget decision, and the boot, with it.
 const TIMEOUT_MS = 5000;
 
+//  A program out of time is sent SIGTERM. One still running this long
+//  after is sent SIGKILL, and is given this long again to be gone.
+const KILL_GRACE_MS = 1000;
+
 const MS_PER_S = 1000;
+
+const SIGTERM = "SIGTERM";
+const SIGKILL = "SIGKILL";
+
+//  What a wait resolves to when its time ran out first.
+const NO_ANSWER = Symbol("no answer");
+
+//  Why no program is started while one that outlived SIGKILL is still
+//  there. A second one would only get stuck beside it.
+const NOT_STARTED = "was not started: the one before it gave no answer " +
+    "and is still running after SIGKILL";
 
 const FIELDS_PER_CARD = 2;
 
@@ -156,62 +178,52 @@ function describeStartError(err) {
     return `could not be started (${err.name})`;
 }
 
-//  The one place a program is started.
-function startProgram(path, args, signal) {
-    return new Deno.Command(path, {
+//  The one place a program is started. What comes back is the
+//  program's own handle: its output once it ends, and a way to signal
+//  it. Signalling a child through its handle needs no more than the
+//  --allow-run entry that let it start, where Deno.kill(pid) would
+//  need --allow-run with no list at all (AGENTS.md).
+function startProgram(path, args) {
+    const child = new Deno.Command(path, {
         args,
+        stdin: "null",
         stdout: "piped",
         stderr: "piped",
-        signal,
-    }).output();
+    }).spawn();
+
+    return {
+        output: child.output(),
+        kill: (signal) => child.kill(signal),
+    };
 }
 
-/**
- * Runs a program and returns its exit code and output. Never throws
- * and never waits past the time limit: a program that cannot start,
- * is not on the permission list or does not answer in time comes back
- * with `problem` saying which, so one failed reading never stops a
- * budget. Exported for its tests.
- * @param {string} path
- * @param {string[]} args
- * @param {typeof startProgram} [start] - Injected by tests.
- * @param {number} [timeoutMs] - Injected by tests.
- * @returns {Promise<{ code: number, stdout: string, stderr: string,
- *     problem: string | null }>}
- */
-export async function runProgram(
-    path,
-    args,
-    start = startProgram,
-    timeoutMs = TIMEOUT_MS,
-) {
-    //  One signal does both jobs when the time runs out: it ends the
-    //  wait below, and it asks the program to stop. One stuck inside
-    //  the driver may not stop, and is left behind; the wait has ended
-    //  either way.
-    const timeout = AbortSignal.timeout(timeoutMs);
+//  Resolves to NO_ANSWER once `ms` have passed.
+function expiry(ms) {
+    const timeout = AbortSignal.timeout(ms);
 
-    const expired = new Promise((resolve) => {
-        timeout.addEventListener("abort", () => resolve(null), {
+    return new Promise((resolve) => {
+        timeout.addEventListener("abort", () => resolve(NO_ANSWER), {
             once: true,
         });
     });
+}
 
-    let output;
+//  Whether a program ended within `ms`.
+async function endsWithin(ended, ms) {
+    const first = await Promise.race([ended, expiry(ms)]);
 
+    return first !== NO_ANSWER;
+}
+
+function signalChild(child, signal) {
     try {
-        output = await Promise.race([
-            start(path, args, timeout),
-            expired,
-        ]);
-    } catch (err) {
-        return failedRun(describeStartError(err));
+        child.kill(signal);
+    } catch {
+        //  It has already exited.
     }
+}
 
-    if (output === null) {
-        return failedRun(`gave no answer in ${timeoutMs / MS_PER_S} s`);
-    }
-
+function readOutput(output) {
     const decoder = new TextDecoder();
 
     return {
@@ -221,6 +233,127 @@ export async function runProgram(
         problem: null,
     };
 }
+
+/**
+ * Makes the function that runs a program and returns its exit code
+ * and output. That function never throws, and never waits past the
+ * time limit plus two graces: a program that cannot start, is not on
+ * the permission list or does not answer in time comes back with
+ * `problem` saying which, so one failed reading never stops a budget.
+ *
+ * A program out of time is stopped, not left: SIGTERM, then SIGKILL
+ * after the grace, each sent to the child by its own handle. One
+ * stuck inside the driver may outlive SIGKILL too, since no signal
+ * lands until the driver lets go. That one is left behind, and until
+ * it is gone nothing else is started: every run says why instead.
+ *
+ * One run at a time. A caller that asks while a run is in flight is
+ * given that run's answer, so a runner is for one query only, asked
+ * the same way each time.
+ *
+ * Each runner keeps its own state, so a test makes its own. Exported
+ * for the tests.
+ * @param {typeof startProgram} [start] - Injected by tests.
+ * @param {{ timeoutMs?: number, graceMs?: number }} [limits] -
+ *     Injected by tests.
+ * @returns {(path: string, args: string[]) => Promise<{ code: number,
+ *     stdout: string, stderr: string, problem: string | null }>}
+ */
+export function createRunner(start = startProgram, limits = {}) {
+    const timeoutMs = limits.timeoutMs ?? TIMEOUT_MS;
+    const graceMs = limits.graceMs ?? KILL_GRACE_MS;
+
+    //  The run in flight, or null.
+    let running = null;
+
+    //  True while a program that outlived SIGKILL is still there.
+    let leftBehind = false;
+
+    //  Stops a program that ran out of time: asked first, then made
+    //  to. `ended` settles when the program is gone.
+    async function stopChild(child, ended) {
+        signalChild(child, SIGTERM);
+
+        if (await endsWithin(ended, graceMs)) {
+            return;
+        }
+
+        signalChild(child, SIGKILL);
+
+        if (await endsWithin(ended, graceMs)) {
+            return;
+        }
+
+        leftBehind = true;
+
+        ended.then(() => {
+            leftBehind = false;
+        });
+    }
+
+    function describeNoAnswer() {
+        const waited = `gave no answer in ${timeoutMs / MS_PER_S} s`;
+
+        if (leftBehind) {
+            return `${waited} and is still running after SIGKILL`;
+        }
+
+        return waited;
+    }
+
+    async function runOnce(path, args) {
+        if (leftBehind) {
+            return failedRun(NOT_STARTED);
+        }
+
+        let child;
+
+        try {
+            child = start(path, args);
+        } catch (err) {
+            return failedRun(describeStartError(err));
+        }
+
+        //  Settles either way and never rejects, so a program that
+        //  fails after its wait has ended surfaces nowhere.
+        const ended = child.output.then(
+            (output) => ({ output, error: null }),
+            (error) => ({ output: null, error }),
+        );
+
+        const first = await Promise.race([ended, expiry(timeoutMs)]);
+
+        if (first === NO_ANSWER) {
+            await stopChild(child, ended);
+
+            return failedRun(describeNoAnswer());
+        }
+
+        if (first.error !== null) {
+            return failedRun(describeStartError(first.error));
+        }
+
+        return readOutput(first.output);
+    }
+
+    return function run(path, args) {
+        if (running !== null) {
+            return running;
+        }
+
+        running = runOnce(path, args).finally(() => {
+            running = null;
+        });
+
+        return running;
+    };
+}
+
+/**
+ * The runner saxbyd and the CLI read the card with: one for the life
+ * of the program, so the one-at-a-time rule holds across readings.
+ */
+const runProgram = createRunner();
 
 //  Why the run gave nothing to read, or null when it gave output.
 function describeFailure(result) {
