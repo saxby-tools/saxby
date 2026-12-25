@@ -158,7 +158,9 @@ export function registerExplainRoutes(app) {
         );
 
         //  What the decision log's est_tokens would hold: the size the
-        //  fit check weighed, plus the picked model's system_prefix.
+        //  fit check was handed, plus the picked model's system_prefix.
+        //  The check charged each candidate its own prefix, so this is
+        //  the size it weighed for the model it picked.
         const sent = withAddedTokens(
             extracted,
             estimatePrefixTokens(config, decision.model),
