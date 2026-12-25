@@ -204,8 +204,8 @@ How it works:
   copy of the earlier turns back each time. The backend can reuse its
   cached work on a conversation only if those turns arrive exactly as
   they did the turn before.
-- A message with no audio, or with its audio already in front, goes
-  out exactly as it came.
+- A message with no audio, or with its audio already in front, keeps
+  the order it came in.
 
 Three cautions:
 
