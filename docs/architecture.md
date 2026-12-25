@@ -222,7 +222,7 @@ core/src/backends/ollama.js   fetchResidency: what is loaded, how big
 llm-router/src/memory/
   budget.js                   the one formula, pure
   ceiling.js                  the ceiling: measured, configured or
-                              the smaller of the two, pure
+                              the smaller of the two
   ledger.js                   jobs and load holds, synchronous
   broker.js                   waits, the load gate, reaping, logging
   liveness.js                 kill -0
