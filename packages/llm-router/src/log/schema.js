@@ -289,6 +289,15 @@ export const MIGRATIONS = [
     //  what was said. Rows go with their conversation: one idle for
     //  ninety days is dropped whole (db.js).
     //
+    //  A message's hash covers its text and its images, clips and any
+    //  other part (prefix/apply.js), and still one hash a message: no
+    //  column was needed. A build through v0.9.10 hashed the text
+    //  alone, so its rows for a message with media hold the hash of
+    //  that message's text. Nothing marks them. They no longer match
+    //  the message they were written for, and they go with their
+    //  conversation, as every row does. Rows for a message that is
+    //  text alone are the same from every build.
+    //
     //  The two columns say what the model was told: whether the notes
     //  were on, 0 or 1, and the gap in hours the latest note named,
     //  NULL when it named none. Never the note's text, which is
