@@ -40,6 +40,31 @@
 //  `saxby reserve` reads it to tell a shared-memory chip from a card
 //  (isSharedMemoryCeiling in @saxby/core).
 //
+//  WHAT THE CONFIG STANDS IN FOR. When a reading gives no ceiling,
+//  memory.ceiling_gib stands in, as it always has. On a probe whose
+//  ceiling the config may lower, it is then held to the LAST TOTAL
+//  THAT PROBE MEASURED, when there is one: the smaller of the two
+//  counts. Without that, a config value above the card counted in
+//  full whenever a reading failed.
+//
+//  A kept total can go stale: a card can be swapped while its driver
+//  reloads. It is safe to keep because of how it is used. It is never
+//  a ceiling by itself: with no memory.ceiling_gib, an unknown
+//  reading stays unknown, whatever was measured before. It is only
+//  ever one side of a "smaller of", so the result is never above
+//  what the config alone would give, and that is what an unknown
+//  reading always got. A stale total can hold the ceiling lower than
+//  it need be, until the next reading that works, and never higher.
+//
+//  A BLOCKED READING IS NOT FILLED FROM THE CONFIG ALONE. When a
+//  stuck program kept the probe from looking (ceilingBlocked), the
+//  config stands in only when held to a measured total, as above.
+//  With nothing ever measured, the ceiling stays unknown. Until the
+//  NVIDIA probe ran one program at a time, it started a fresh one at
+//  every reading, and that one might have measured a card smaller
+//  than the config's number. Not looking must never admit what
+//  looking would have refused.
+//
 //  THREE KINDS OF UNKNOWN. All admit nothing, and all refuse at once.
 //  They differ in what the operator is told, because what gets a job
 //  running differs:
@@ -107,6 +132,41 @@ function describeBoth(configBytes, measuredBytes) {
     };
 }
 
+//  What counts when a reading gave no ceiling and memory.ceiling_gib
+//  is set. `bound` is the last total the same probe measured, or null
+//  when it has measured none, or when the config may not lower its
+//  ceiling. See WHAT THE CONFIG STANDS IN FOR, in the header.
+function standIn(reading, configBytes, bound) {
+    const filled = `memory.ceiling_gib, because ${reading.ceilingSource}`;
+
+    if (bound === null) {
+        if (reading.ceilingBlocked === true) {
+            return {
+                ...unknown(reading),
+                ceilingSource: `${reading.ceilingSource}; ` +
+                    `memory.ceiling_gib does not stand in for a ceiling ` +
+                    `that was never measured`,
+            };
+        }
+
+        return known(configBytes, filled);
+    }
+
+    if (configBytes <= bound.bytes) {
+        return known(configBytes, filled);
+    }
+
+    const sizes = describeBoth(configBytes, bound.bytes);
+
+    return known(
+        bound.bytes,
+        `${bound.source} as last read, ${sizes.measured}, because ` +
+            `${reading.ceilingSource}; memory.ceiling_gib is ` +
+            `${sizes.config}, and the config can only lower a measured ` +
+            `ceiling`,
+    );
+}
+
 /**
  * The ceiling the budget counts, from one probe reading and the
  * config. See this file's header for the rule.
@@ -114,13 +174,23 @@ function describeBoth(configBytes, measuredBytes) {
  * @param {{ ceiling_gib?: number }} memory - The config's `memory`.
  * @param {boolean} configLowers - Whether the probe that gave the
  *     reading lets memory.ceiling_gib lower its ceiling.
+ * @param {{ bytes: number, source: string } | null} [lastMeasured] -
+ *     The last ceiling the same probe measured, kept by
+ *     createCeilingResolver. Used only to hold memory.ceiling_gib
+ *     down when this reading gave none, and only on a probe the
+ *     config may lower.
  * @returns {{ ceilingBytes: number | null, ceilingSource: string,
  *     ceilingTransient: boolean, ceilingBlocked: boolean }} The two
  *     marks are true only for an unknown ceiling: the first when a
  *     look failed and the next may not, the second when a stuck
  *     program kept the probe from looking.
  */
-export function resolveCeiling(reading, memory, configLowers) {
+export function resolveCeiling(
+    reading,
+    memory,
+    configLowers,
+    lastMeasured = null,
+) {
     const measuredBytes = reading.ceilingBytes;
 
     if (memory.ceiling_gib === undefined) {
@@ -134,9 +204,10 @@ export function resolveCeiling(reading, memory, configLowers) {
     const configBytes = gibToBytes(memory.ceiling_gib);
 
     if (measuredBytes === null) {
-        return known(
+        return standIn(
+            reading,
             configBytes,
-            `memory.ceiling_gib, because ${reading.ceilingSource}`,
+            configLowers ? lastMeasured : null,
         );
     }
 
@@ -163,6 +234,54 @@ export function resolveCeiling(reading, memory, configLowers) {
         `${reading.ceilingSource}; memory.ceiling_gib is ${sizes.config}, ` +
             `and the config can only lower a measured ceiling`,
     );
+}
+
+/**
+ * Makes the function a broker resolves its ceiling with, one for the
+ * broker's life. It is resolveCeiling plus one thing remembered: the
+ * last ceiling the probe measured, which holds memory.ceiling_gib
+ * down when a later reading gives none (this file's header).
+ *
+ * Nothing is remembered for a probe whose ceiling the config may not
+ * lower, so macOS resolves exactly as it did before. A total that is
+ * not a finite number is not remembered either: it could hold
+ * nothing down.
+ * @param {{ ceiling_gib?: number }} memory - The config's `memory`.
+ * @param {boolean} configLowers - Whether the broker's probe lets
+ *     memory.ceiling_gib lower its ceiling.
+ * @returns {(reading: import("@saxby/core").MemoryReading) =>
+ *     ReturnType<typeof resolveCeiling>}
+ */
+export function createCeilingResolver(memory, configLowers) {
+    let lastMeasured = null;
+
+    function remember(reading) {
+        if (!configLowers) {
+            return;
+        }
+
+        if (!Number.isFinite(reading.ceilingBytes)) {
+            return;
+        }
+
+        lastMeasured = {
+            bytes: reading.ceilingBytes,
+            source: reading.ceilingSource,
+        };
+    }
+
+    return function resolve(reading) {
+        const resolved = resolveCeiling(
+            reading,
+            memory,
+            configLowers,
+            lastMeasured,
+        );
+
+        remember(reading);
+
+        return resolved;
+    };
 }
 
 //  ---------------------------------------------------------------------
