@@ -1,8 +1,31 @@
 import { assert, assertEquals } from "@std/assert";
-import { MEMORY_LIMITERS } from "./index.js";
+import { findMemoryLimiters, MEMORY_LIMITERS } from "./index.js";
 
-//  Which limiters findMemoryLimiters() returns depends on the OS the
-//  tests run on, so the whole list is checked instead.
+//  findMemoryLimiters() is given the OS here, so each answer is the
+//  same on whatever machine runs the tests.
+
+function idsFor(os) {
+    return findMemoryLimiters(os).map((limiter) => limiter.id);
+}
+
+Deno.test("limiters — a Mac gets the PyTorch cap and nothing else", () => {
+    assertEquals(idsFor("darwin"), ["pytorch-mps"]);
+});
+
+Deno.test("limiters — Linux gets the systemd-run cap and no other", () => {
+    assertEquals(idsFor("linux"), ["systemd-run"]);
+});
+
+Deno.test("limiters — any other OS gets none", () => {
+    assertEquals(idsFor("windows"), []);
+});
+
+Deno.test("limiters — with no OS given, it is this machine's", () => {
+    assertEquals(
+        findMemoryLimiters().map((limiter) => limiter.id),
+        idsFor(Deno.build.os),
+    );
+});
 
 Deno.test("limiters — both built limiters are registered", () => {
     assertEquals(

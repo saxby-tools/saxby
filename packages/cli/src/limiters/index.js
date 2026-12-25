@@ -44,7 +44,8 @@ export { MpsWatermarkLimiter, SystemdRunLimiter };
  * @typedef {Object} MemoryLimiter
  * @property {string} id
  * @property {string} displayName
- * @property {() => boolean} isSupported - True on this limiter's OS.
+ * @property {(os?: string) => boolean} isSupported - True on this
+ *     limiter's OS. The OS is passed in by tests.
  * @property {(plan: LimitPlan) =>
  *     { env: Record<string, string> } | { problem: string }}
  *     [environment] - The variables that cap the job, or why the cap
@@ -65,8 +66,9 @@ export const MEMORY_LIMITERS = [MpsWatermarkLimiter, SystemdRunLimiter];
 
 /**
  * Every limiter for this platform.
+ * @param {string} [os] - Injected by tests.
  * @returns {MemoryLimiter[]}
  */
-export function findMemoryLimiters() {
-    return MEMORY_LIMITERS.filter((limiter) => limiter.isSupported());
+export function findMemoryLimiters(os = Deno.build.os) {
+    return MEMORY_LIMITERS.filter((limiter) => limiter.isSupported(os));
 }
