@@ -1,7 +1,11 @@
 import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { isAbsolute, join, relative } from "@std/path";
 import { SERVICE_ADAPTERS } from "../../services/index.js";
-import { isDenoInstallWrapper, resolveBinary } from "./install.js";
+import {
+    collectEnvironment,
+    isDenoInstallWrapper,
+    resolveBinary,
+} from "./install.js";
 
 //  =====================================================================
 //  Fixtures
@@ -128,6 +132,22 @@ const PROGRAM_LINE = {
     launchd: (path) => `<string>${path}</string>`,
     systemd: (path) => `ExecStart="${path}"`,
 };
+
+//  The config folder in each kind of service file, with the white
+//  space taken out: a plist puts the key and its value on two lines.
+const CONFIG_HOME_ENTRY = {
+    launchd: (path) => `<key>XDG_CONFIG_HOME</key><string>${path}</string>`,
+    systemd: (path) => `Environment="XDG_CONFIG_HOME=${path}"`,
+};
+
+//  Stands in for the process's environment, so no test changes it.
+function environmentOf(variables) {
+    return (key) => variables[key];
+}
+
+function withoutSpace(text) {
+    return text.replaceAll(/\s+/g, "");
+}
 
 //  =====================================================================
 //  Telling a wrapper from everything else
@@ -468,6 +488,65 @@ Deno.test("service file — a relative entry is written absolute", async () => {
             });
 
             assertStringIncludes(text, PROGRAM_LINE[adapter.id](path));
+        }
+    });
+});
+
+//  =====================================================================
+//  The environment that goes in the service file
+//  =====================================================================
+//  `saxby` reads a relative XDG_CONFIG_HOME against the folder it
+//  runs in. The service starts somewhere else, so the same text there
+//  would name another folder, or none.
+
+Deno.test("environment — a relative XDG_CONFIG_HOME is made absolute", () => {
+    const here = Deno.cwd();
+
+    assertEquals(
+        collectEnvironment(environmentOf({ XDG_CONFIG_HOME: "conf" })),
+        { NO_COLOR: "1", XDG_CONFIG_HOME: join(here, "conf") },
+    );
+
+    assertEquals(
+        collectEnvironment(environmentOf({ XDG_CONFIG_HOME: "." })),
+        { NO_COLOR: "1", XDG_CONFIG_HOME: here },
+    );
+});
+
+Deno.test("environment — an absolute XDG_CONFIG_HOME is kept", () => {
+    assertEquals(
+        collectEnvironment(environmentOf({ XDG_CONFIG_HOME: "/srv/fixture" })),
+        { NO_COLOR: "1", XDG_CONFIG_HOME: "/srv/fixture" },
+    );
+});
+
+Deno.test("environment — with none set, none is forwarded", () => {
+    //  Unset, and set to nothing: `saxby` reads both as not set.
+    assertEquals(collectEnvironment(environmentOf({})), { NO_COLOR: "1" });
+
+    assertEquals(
+        collectEnvironment(environmentOf({ XDG_CONFIG_HOME: "" })),
+        { NO_COLOR: "1" },
+    );
+});
+
+Deno.test("service file — the config folder is written absolute", async () => {
+    await withDirs(({ first }) => {
+        const environment = collectEnvironment(
+            environmentOf({ XDG_CONFIG_HOME: relativeToHere(first) }),
+        );
+
+        for (const adapter of SERVICE_ADAPTERS) {
+            const text = adapter.render({
+                instance: null,
+                binary: join(first, "saxbyd"),
+                environment,
+            });
+
+            assertStringIncludes(
+                withoutSpace(text),
+                withoutSpace(CONFIG_HOME_ENTRY[adapter.id](first)),
+            );
         }
     });
 });
