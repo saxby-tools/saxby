@@ -1241,6 +1241,38 @@ Deno.test({
 });
 
 Deno.test({
+    name: "log — a dropped row's line prints only an id of Saxby's shape",
+    sanitizeResources: false,
+    fn: async () => {
+        const log = await openLog();
+        const shaped = await entryFrom(log, "bad", "req_00000000000000bd");
+        const odd = await entryFrom(log, "bad", `req_${SECRET}`);
+
+        shaped.client = FUNCTION_CLIENT;
+        odd.client = FUNCTION_CLIENT;
+
+        log.record(shaped);
+        log.record(odd);
+
+        const printed = errorsPrintedBy(() => log.flush());
+
+        //  A line for each dropped row, then the count.
+        assertEquals(log.stats().dropped, 2);
+        assertEquals(printed.length, 3);
+
+        //  An id as observability/trace.js makes one is printed.
+        assertMatch(printed[0], /decision_log row \[req_00000000000000bd\]: /);
+
+        //  Any other string in its place is not. The line names the
+        //  kind of row and goes straight to the reason.
+        assertMatch(printed[1], /decision_log row: value 4 /);
+        assertEquals(printed[1].includes(SECRET), false);
+
+        log.close();
+    },
+});
+
+Deno.test({
     name: "log — an outcome that cannot be stored leaves the rest written",
     sanitizeResources: false,
     fn: async () => {
