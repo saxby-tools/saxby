@@ -45,11 +45,18 @@ export {
  * @property {string} ceilingSource - Where the ceiling came from, or
  *     why it is unknown. Shown in messages and logged.
  * @property {boolean} [ceilingTransient] - True when the ceiling is
- *     unknown because this one reading failed, as when a program gave
- *     no answer in time, so the next reading may have it. Left out
- *     when the unknown stands until the machine or the config
- *     changes. It only picks the advice: "try again", or "set
- *     memory.ceiling_gib".
+ *     unknown because this one reading looked and failed, as when a
+ *     program gave no answer in time. The next reading looks again.
+ *     It only picks the advice: try again, and set memory.ceiling_gib
+ *     if it keeps failing.
+ * @property {boolean} [ceilingBlocked] - True when the ceiling is
+ *     unknown because the probe could not look: a program it started
+ *     earlier is stuck, and it starts no other beside it. The broker
+ *     does not let memory.ceiling_gib stand in for such a reading,
+ *     except held to a total this probe measured before, because a
+ *     probe that looked might have measured less. Never set together
+ *     with ceilingTransient. Both are left out when the unknown
+ *     stands until the machine or the config changes.
  * @property {number | null} usedBytes - Memory in use now (wired
  *     pages on macOS, the GPU's memory on a Linux machine with a card
  *     or chip the probe reads). Observed for the log, never budgeted.
