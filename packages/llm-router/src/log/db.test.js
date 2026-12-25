@@ -211,14 +211,15 @@ const SELECT_ESTIMATE = "SELECT * FROM v_token_estimate";
 
 //  Records one request and closes it with the backend's count. With
 //  no `actual`, the row closes the way one does when the backend sent
-//  no usage.
+//  no usage. With no `signature`, the client's name is its signature,
+//  as it is for a client `client_names` does not rename.
 async function recordSized(log, sized) {
     const entry = await entryFor(log, "hello");
 
     entry.receivedAt = sized.receivedAt ?? "2026-11-20T00:00:00.000Z";
     entry.client = {
         id: sized.client,
-        signature: sized.client,
+        signature: sized.signature ?? sized.client,
         userAgent: null,
     };
     entry.decision.tier = sized.tier ?? 2;
@@ -313,6 +314,10 @@ Deno.test({
         //  A routed row the backend sent no count for.
         await recordSized(log, { client: "agent", est: 5000 });
 
+        //  A count of zero is no count either, and nothing divides
+        //  by it.
+        await recordSized(log, { client: "agent", est: 5000, actual: 0 });
+
         await recordSized(log, { client: "agent", est: 5000, actual: 5000 });
         log.flush();
 
@@ -321,6 +326,53 @@ Deno.test({
         assertEquals(rows.length, 1);
         assertEquals(rows[0].requests, 1);
         assertEquals(rows[0].avg_ratio, 1);
+
+        log.close();
+    },
+});
+
+Deno.test({
+    name: "log — the estimate view keeps one name's two signatures apart",
+    sanitizeResources: false,
+    fn: async () => {
+        const log = await openLog();
+
+        //  `client_names` can give two signatures one name. They are
+        //  still two programs, and what one sends says nothing about
+        //  the other, so their ratios must not be averaged.
+        await recordSized(log, {
+            client: "agent",
+            signature: "sdk-python",
+            est: 5000,
+            actual: 10000,
+        });
+        await recordSized(log, {
+            client: "agent",
+            signature: "sdk-js",
+            est: 10000,
+            actual: 10000,
+        });
+        log.flush();
+
+        const rows = log.db.prepare(
+            "SELECT client_id, client_signature, requests, avg_ratio " +
+                "FROM v_token_estimate",
+        ).all();
+
+        assertEquals(rows, [
+            {
+                client_id: "agent",
+                client_signature: "sdk-js",
+                requests: 1,
+                avg_ratio: 1,
+            },
+            {
+                client_id: "agent",
+                client_signature: "sdk-python",
+                requests: 1,
+                avg_ratio: 0.5,
+            },
+        ]);
 
         log.close();
     },
