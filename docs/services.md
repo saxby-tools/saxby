@@ -87,6 +87,15 @@ terminal color codes out of its log.
 On Linux, with `XDG_CONFIG_HOME` set, install writes the unit file
 under that folder, in `systemd/user/`, and not under `~/.config`.
 
+On Linux, the unit file does not always hold a path letter for
+letter. systemd reads `%` as the start of a placeholder, so `%h` is
+your home folder, and a plain percent sign is written `%%`. Install
+writes a folder named `100%local` as `100%%local`, and systemd reads
+back the folder you meant. A quote and a backslash get a backslash in
+front, and a line break is written `\n` or `\r`. Through v0.9.10 a
+`%` and a line break were written as they came. The unit then named
+another path, failed to load, or lost its `XDG_CONFIG_HOME` line.
+
 On macOS, the service file and the logs live under your home folder,
 so the `saxby service` commands need `HOME` and stop with a message
 when it is not set.
