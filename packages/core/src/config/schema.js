@@ -65,6 +65,18 @@ export const USER_HEADER_PREFIX = "x-openwebui-user-";
 //  "leantype". A key in any other shape would never match a client.
 const CLIENT_SIGNATURE = /^[a-z][a-z0-9_.-]*$/;
 
+//  Every part of the config that is a map keyed by a name its author
+//  chooses, as a path from the top. The validator leaves three names
+//  out of such a map (findLeftOutNames).
+const NAMED_MAPS = [
+    ["personas"],
+    ["catalog"],
+    ["client_names"],
+    ["client_defaults"],
+    ["client_routes"],
+    ["semantic", "profiles"],
+];
+
 //  Named so the error can say what a good value looks like.
 const TIMEZONE_EXAMPLE = "America/Chicago";
 
@@ -484,6 +496,77 @@ function validateReferentialIntegrity(config) {
 }
 
 /**
+ * The value at a path of keys, or undefined when the path stops
+ * short. Each step is an own key.
+ */
+function readPath(root, path) {
+    let value = root;
+
+    for (const key of path) {
+        if (value === null) {
+            return undefined;
+        }
+
+        if (typeof value !== "object") {
+            return undefined;
+        }
+
+        if (!Object.hasOwn(value, key)) {
+            return undefined;
+        }
+
+        value = value[key];
+    }
+
+    return value;
+}
+
+/**
+ * One line per name the file gives a map and the validator left out.
+ *
+ * valibot drops a key named `constructor`, `prototype` or `__proto__`
+ * from a record, as its own guard against a file that reaches into
+ * JavaScript's objects. The entry then passed validation and was
+ * gone: a client route that routed nothing, a persona no /command
+ * reached. An entry that cannot take is refused, as an unknown field
+ * is, so the file never says more than the running config does.
+ *
+ * What was written is compared with what came back, so this names
+ * whatever the validator dropped and keeps no list of its own.
+ * @param {Object} rawConfig - The file as parsed.
+ * @param {Object} config - What the schema made of it.
+ * @returns {string[]}
+ */
+function findLeftOutNames(rawConfig, config) {
+    const lines = [];
+
+    for (const path of NAMED_MAPS) {
+        const written = readPath(rawConfig, path);
+
+        if (written === undefined) {
+            continue;
+        }
+
+        const kept = readPath(config, path);
+
+        for (const name of Object.keys(written)) {
+            if (Object.hasOwn(kept, name)) {
+                continue;
+            }
+
+            lines.push(
+                `- ${path.join(".")}.${name}: '${name}' cannot be a name ` +
+                    `here. The config validator leaves that name out, ` +
+                    `so the entry would be dropped with nothing said. ` +
+                    `Use another name.`,
+            );
+        }
+    }
+
+    return lines;
+}
+
+/**
  * One readable line per valibot issue. The raw issue objects name an
  * unknown field "Expected never but received 1" and bury the field
  * name in a nested path dump.
@@ -514,6 +597,15 @@ export function validateConfig(rawConfig) {
         const lines = result.issues.map((issue) => `- ${describeIssue(issue)}`);
 
         throw new Error(lines.join("\n"));
+    }
+
+    //  Before the checks across fields: a catalog entry that was left
+    //  out would otherwise be reported as a model missing from the
+    //  catalog, which sends the reader to the wrong line.
+    const leftOut = findLeftOutNames(rawConfig, result.output);
+
+    if (leftOut.length > 0) {
+        throw new Error(leftOut.join("\n"));
     }
 
     try {
