@@ -434,6 +434,44 @@ entry did not apply, `client` in the answer says who Saxby took the
 caller for, and `abstentions` names the signature it looked up. The
 entry's key must be that signature exactly.
 
+## The decision log
+
+Routing never waits on the log. Both messages below mean rows are
+missing from it, and every request was still served.
+
+### A row was dropped
+
+```
+⚠️  decision log dropped a decision_log row [req_9f2c4e1a7b3d5f60]: value 4 (client_id) is of type function, which SQLite cannot store
+⚠️  decision log stored that batch row by row: 49 of 50 written
+```
+
+SQLite refused one row, and that row is the only one lost. The rows
+queued with it were stored one at a time, and the second line counts
+them. The first line says what was lost, names the request when the
+row has an id, and gives the reason: a column and a type, or SQLite's
+own message. Neither line holds anything from the request, so both
+are safe to paste into an issue. Please open one: a row Saxby builds
+and cannot store is a bug in Saxby.
+
+When the first line says `decision_log outcome`, the request's row
+was stored and only its ending was refused. That row reads as a
+request that never finished.
+
+### A whole batch was dropped
+
+```
+⚠️  decision log flush failed (50 rows dropped): database is locked
+```
+
+The file could not be written at all, so nothing in the batch was
+stored. The words after the colon are SQLite's. `database is locked`
+means another program held the file for writing for more than five
+seconds, as a `VACUUM` or a write left open in `sqlite3` does. Let it
+finish, or close it. `database or disk is full` and `disk I/O error`
+are about the disk the instance's folder is on. Later batches are
+tried as usual, so the log picks up again once the cause is gone.
+
 ## The service
 
 ### install refuses
