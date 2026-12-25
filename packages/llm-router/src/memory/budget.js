@@ -239,17 +239,6 @@ function describePinnedTargetGap(target) {
         `it once, whole, while no job holds memory` + describeAlias(target);
 }
 
-//  True when the terms add up to more than the ceiling less the
-//  margin, so free is below zero. A budget that is unknown is not
-//  called over: nothing says it is.
-function isOverBudget(budget) {
-    if (budget.freeBytes === null) {
-        return false;
-    }
-
-    return budget.freeBytes < 0;
-}
-
 //  Why a number cannot be the ceiling, worded to end "a ceiling of N
 //  bytes ...", or null when it can be one.
 //
@@ -418,6 +407,20 @@ export function computeBudget(given) {
     };
 }
 
+//  The terms of the formula as a refusal shows them, in its order.
+//  Pinned and loaded are the sums of the sizes that are known.
+function describeTerms(budget) {
+    const terms = [
+        `ceiling ${formatGib(budget.ceilingBytes)}`,
+        `margin ${formatGib(budget.marginBytes)}`,
+        `pinned ${formatGib(budget.pinnedBytes)}`,
+        `loaded ${formatGib(budget.loadedBytes)}`,
+        `reserved ${formatGib(budget.reservedBytes)}`,
+    ];
+
+    return terms.join(" - ");
+}
+
 /**
  * "30.2 GiB free (ceiling 96.0 - margin 8.0 - pinned 31.1 - loaded
  * 25.9 - reserved 0.0)". Every message that refuses or waits carries
@@ -430,15 +433,56 @@ export function describeBudget(budget) {
         return `free memory is unknown: ${budget.unknowns.join("; ")}`;
     }
 
-    const terms = [
-        `ceiling ${formatGib(budget.ceilingBytes)}`,
-        `margin ${formatGib(budget.marginBytes)}`,
-        `pinned ${formatGib(budget.pinnedBytes)}`,
-        `loaded ${formatGib(budget.loadedBytes)}`,
-        `reserved ${formatGib(budget.reservedBytes)}`,
-    ];
+    return `${formatGib(budget.freeBytes)} free (${describeTerms(budget)})`;
+}
 
-    return `${formatGib(budget.freeBytes)} free (${terms.join(" - ")})`;
+//  How far over the budget is, in bytes, counting only the terms that
+//  are known. Zero when what is known fits, and when there is no
+//  ceiling to be over.
+//
+//  With every term known this is how far free is below zero. With a
+//  term unknown, free is null, and reading that as "not over" let a
+//  held load go the moment one read of the backend failed: pinned 51
+//  and reserved 60 are 23 GiB over a room of 88 whatever is loaded.
+//  An unknown term is a model or a load, so it can only add to the
+//  terms that are known. If those alone are more than fits, the
+//  budget is over, by at least this much.
+//
+//  It does not run the other way. An unknown is not counted as
+//  anything here, so a budget whose known terms fit is not called
+//  over because a term is missing. That is why an overrun made only
+//  of loaded models goes unseen on a poll where the backend could not
+//  say what is loaded: nothing known says it is there.
+function findOverrun(budget) {
+    if (budget.ceilingBytes === null) {
+        return 0;
+    }
+
+    const left = budget.ceilingBytes - budget.marginBytes -
+        budget.pinnedBytes - budget.loadedBytes - budget.reservedBytes;
+
+    if (left >= 0) {
+        return 0;
+    }
+
+    return -left;
+}
+
+//  The reason a pinned model's load waits on an overrun. With every
+//  term known it gives the budget as any refusal does. With one
+//  unknown, the figure is a least, and the sentence shows the known
+//  terms it comes from before it says what is unknown.
+function describeOverrun(name, budget, overrun) {
+    const over = formatGib(overrun);
+
+    if (budget.unknowns.length === 0) {
+        return `${name} is pinned, but the budget is over by ${over}, ` +
+            `so its space is not free; ${describeBudget(budget)}`;
+    }
+
+    return `${name} is pinned, but the budget is over by at least ` +
+        `${over}, so its space is not free; that counts only what is ` +
+        `known (${describeTerms(budget)}), and ${describeBudget(budget)}`;
 }
 
 function verdict(fits, reason, neverFits = false) {
@@ -485,7 +529,8 @@ export function decideReservation(budget, bytes) {
  * known size never does: no space was held for it, so its load would
  * land in memory nothing set aside, beside a job that is using its
  * own. And while the budget is over, a pinned model's space is held
- * on paper only, so its load waits like any other.
+ * on paper only, so its load waits like any other. Over is judged by
+ * the terms that are known, so an unknown term does not end the wait.
  * @param {ReturnType<typeof computeBudget>} budget
  * @param {{ model: string, pinned: boolean, bytes: number | null,
  *     source: string, runner: string | null, alias?: string,
@@ -513,13 +558,13 @@ export function decideLoad(budget, target) {
         //  model under a running job, after a job registers again
         //  over budget, and after a loaded model grows past the room
         //  left. Waited on, since a job may end or a model unload.
-        if (isOverBudget(budget)) {
-            return verdict(
-                false,
-                `${name} is pinned, but the budget is over by ` +
-                    `${formatGib(-budget.freeBytes)}, so its space is ` +
-                    `not free; ${describeBudget(budget)}`,
-            );
+        //
+        //  The terms that are known settle it (findOverrun), so the
+        //  wait does not end because one of them could not be read.
+        const overrun = findOverrun(budget);
+
+        if (overrun > 0) {
+            return verdict(false, describeOverrun(name, budget, overrun));
         }
 
         return verdict(true, `${name} is pinned; its space is already held`);
