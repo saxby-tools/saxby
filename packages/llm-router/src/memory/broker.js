@@ -356,12 +356,12 @@ export function createBroker(options) {
     const warn = options.warn ?? ((message) => console.warn(message));
 
     const marginBytes = gibToBytes(memory.margin_gib);
+    const heartbeatMs = memory.heartbeat_interval_s * MS_PER_S;
+    const defaultWaitMs = memory.wait_timeout_s * MS_PER_S;
 
     //  Whether memory.ceiling_gib may lower what the probe measures.
     //  The probe says, since the answer is its platform's (ceiling.js).
     const configLowers = options.probe?.configLowersCeiling === true;
-    const heartbeatMs = memory.heartbeat_interval_s * MS_PER_S;
-    const defaultWaitMs = memory.wait_timeout_s * MS_PER_S;
 
     const ledger = createLedger(now);
 
