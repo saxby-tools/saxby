@@ -247,7 +247,8 @@ function applySystemPrefix(body, targetModel, config) {
  * @param {boolean} context.rename - whether the body takes that name
  * @param {{ index: number, text: string } | null} context.strip - the
  *     message a /command was read from, and its text without it
- * @param {string[]} context.conversation - from readConversation
+ * @param {Array<{ text: string, media: Object[] }>} context.conversation
+ *     - from readConversation
  * @param {string} context.receivedAt - the request's arrival, ISO
  * @returns {Promise<{ systemPrefix: string | null,
  *     clientDefaults: Object | null,

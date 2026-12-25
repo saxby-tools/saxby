@@ -54,6 +54,20 @@ function fakeTracer() {
 }
 
 /**
+ * How many conversations and messages the first-seen table holds.
+ */
+function countSeen(log) {
+    log.flush();
+
+    const row = log.db.prepare(
+        "SELECT COUNT(DISTINCT conversation_key) AS conversations, " +
+            "COUNT(*) AS messages FROM message_seen",
+    ).get();
+
+    return { conversations: row.conversations, messages: row.messages };
+}
+
+/**
  * Runs one request through the prefix as the chat route does: the
  * conversation is read, then the body is stamped.
  */
@@ -259,8 +273,8 @@ Deno.test({
     },
 });
 
-//  The time note finds an earlier message by a hash of its text. The
-//  chat route sends a message's clip upstream ahead of that text
+//  The time note finds an earlier message by a hash of what it holds.
+//  The chat route sends a message's clip upstream ahead of its text
 //  (pipeline/audio-first.js), so one message exists in two orders:
 //  the client's own, text first, and the one that went upstream.
 //  Whichever a later request carries, it has to be the same message,
@@ -307,11 +321,7 @@ Deno.test({
 
         //  One conversation, two messages: the other order made no
         //  second key and no third row.
-        log.flush();
-
-        const key = await log.hashPrompt("transcribe this");
-
-        assertEquals(log.findFirstSeen(key).size, 2);
+        assertEquals(countSeen(log), { conversations: 1, messages: 2 });
 
         log.close();
     },
