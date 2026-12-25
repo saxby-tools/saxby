@@ -595,6 +595,44 @@ Deno.test("load — a pinned model of known size fits beside a gap", () => {
     assert(got.fits);
 });
 
+Deno.test("load — a pinned model waits while the budget is over", () => {
+    //  32 GiB free with nothing reserved, so 60 reserved is 28 over.
+    //  The pinned models' 31 GiB are counted, but 28 of what is
+    //  counted is not there.
+    const budget = computeBudget(terms({ reservedBytes: gibToBytes(60) }));
+    const got = decideLoad(budget, target({ pinned: true }));
+
+    assertEquals(budget.freeBytes, gibToBytes(FREE_GIB - 60));
+    assert(!got.fits);
+
+    //  Waited on: a job may end, or a model unload.
+    assert(!got.neverFits);
+    assertEquals(
+        got.reason,
+        "'voxtral:32k' is pinned, but the budget is over by 28.0 GiB, " +
+            "so its space is not free; -28.0 GiB free (ceiling 96.0 GiB - " +
+            "margin 8.0 GiB - pinned 31.0 GiB - loaded 25.0 GiB - " +
+            "reserved 60.0 GiB)",
+    );
+});
+
+Deno.test("load — a pinned model fits with nothing left over", () => {
+    //  Free at exactly zero: everything counted fits, to the byte.
+    const full = computeBudget(terms({
+        reservedBytes: gibToBytes(FREE_GIB),
+    }));
+
+    const over = computeBudget(terms({
+        reservedBytes: gibToBytes(FREE_GIB) + 1,
+    }));
+
+    assertEquals(full.freeBytes, 0);
+    assert(decideLoad(full, target({ pinned: true })).fits);
+
+    assertEquals(over.freeBytes, -1);
+    assert(!decideLoad(over, target({ pinned: true })).fits);
+});
+
 Deno.test("load — a model of unknown size waits", () => {
     const got = decideLoad(
         computeBudget(terms()),
