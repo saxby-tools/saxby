@@ -73,9 +73,9 @@ a field anywhere else, each is an unknown field like any other.
 - client_routes.-agent: no client has this signature: none starts with '-', and only one that starts with a letter ends with '-'
 ```
 
-A key in `client_routes` or `client_defaults` must be a signature a
-client could have. `/saxby/v1/explain` shows the signature Saxby
-reads for a client; see
+A key in `client_names`, `client_routes` or `client_defaults` must be
+a signature a client could have. `/saxby/v1/explain` shows the
+signature Saxby reads for a client; see
 [Requests go to the wrong model](#requests-go-to-the-wrong-model).
 
 ### The port is taken
