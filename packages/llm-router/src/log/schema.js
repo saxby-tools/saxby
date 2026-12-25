@@ -364,11 +364,13 @@ export const VIEWS = `
     --  those rows, and worst_gap is the most tokens one request fell
     --  short by, negative when every row ran over.
     --
-    --  bypass and raw rows are left out: they are never estimated, so
-    --  est_tokens is 0 there. So is a row the backend sent no count
-    --  for. By month, in UTC, because no column says which version
-    --  wrote a row, and an average over every row would hide a fix or
-    --  a regression behind the rows from before it.
+    --  Two kinds of row are left out. bypass and raw rows are never
+    --  estimated, so est_tokens is 0 there. A row with no count from
+    --  the backend, or a count of 0, has nothing to divide by.
+    --
+    --  By month, in UTC, because no column says which version wrote a
+    --  row, and an average over every row would hide a fix or a
+    --  regression behind the rows from before it.
     DROP VIEW IF EXISTS v_token_estimate;
     CREATE VIEW v_token_estimate AS
     SELECT
