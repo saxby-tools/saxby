@@ -633,6 +633,84 @@ Deno.test("load — a pinned model fits with nothing left over", () => {
     assert(!decideLoad(over, target({ pinned: true })).fits);
 });
 
+//  An unknown term leaves free unknown. The terms that are known may
+//  still add up to more than fits, and an unknown one can only add
+//  to them. Each of these makes free null in its own way.
+function unknownTerms() {
+    return [
+        { residencyError: "timed out" },
+        { runnersError: "timed out" },
+        { unknownLoads: [NEVER_SEEN] },
+        { loaded: [terms().loaded[0], BARE_LOADED] },
+        { pinned: [...terms().pinned, BARE_PINNED] },
+    ];
+}
+
+Deno.test("load — a pinned model waits when what is known is over", () => {
+    for (const unknown of unknownTerms()) {
+        //  60 reserved is 28 over, on the known terms alone.
+        const budget = computeBudget(terms({
+            reservedBytes: gibToBytes(60),
+            ...unknown,
+        }));
+
+        const got = decideLoad(budget, target({ pinned: true }));
+
+        assertEquals(budget.freeBytes, null);
+        assert(!got.fits);
+
+        //  Waited on, even where the unknown is a config gap: the
+        //  overrun may end with the job.
+        assert(!got.neverFits);
+        assertStringIncludes(
+            got.reason,
+            "'voxtral:32k' is pinned, but the budget is over by at least " +
+                "28.0 GiB, so its space is not free; that counts only " +
+                "what is known (ceiling 96.0 GiB - margin 8.0 GiB - pinned " +
+                "31.0 GiB - loaded 25.0 GiB - reserved 60.0 GiB), and free " +
+                "memory is unknown: ",
+        );
+    }
+
+    //  The unknown itself closes the sentence.
+    const budget = computeBudget(terms({
+        reservedBytes: gibToBytes(60),
+        residencyError: "timed out",
+    }));
+
+    const got = decideLoad(budget, target({ pinned: true }));
+
+    assert(
+        got.reason.endsWith(
+            "free memory is unknown: the backend could not say what is " +
+                "loaded: timed out",
+        ),
+    );
+});
+
+Deno.test("load — an unknown alone does not hold a pinned model", () => {
+    //  The known terms fit, with 22 GiB to spare. A missing term is
+    //  not counted as anything, so nothing says the budget is over.
+    for (const unknown of unknownTerms()) {
+        const budget = computeBudget(terms({
+            reservedBytes: gibToBytes(10),
+            ...unknown,
+        }));
+
+        assertEquals(budget.freeBytes, null);
+        assert(decideLoad(budget, target({ pinned: true })).fits);
+    }
+});
+
+Deno.test("load — with no ceiling nothing is called over", () => {
+    const budget = computeBudget(terms({
+        ceilingBytes: null,
+        reservedBytes: gibToBytes(500),
+    }));
+
+    assert(decideLoad(budget, target({ pinned: true })).fits);
+});
+
 Deno.test("load — a model of unknown size waits", () => {
     const got = decideLoad(
         computeBudget(terms()),
