@@ -29,8 +29,21 @@
 //  A body Saxby cannot read gets a 400 that names the field that is
 //  wrong (pipeline/body-check.js). Through v0.9.10 a null entry in
 //  `messages`, or a `model` that was not a string, was a 500 here.
+//
+//  It weighs the request the way the chat route does too, with the
+//  same functions (pipeline/added-weight.js): the time note is in the
+//  size the fit check weighs, and the picked model's system_prefix is
+//  in the estimate it reports. Nothing is added to the body here. The
+//  note is only sized, as of now, so a request the note would push
+//  out of a model's window is explained as the chat route would
+//  decide it.
 
 import { checkChatBody } from "../../../pipeline/body-check.js";
+import {
+    estimateNoteTokens,
+    estimatePrefixTokens,
+    withAddedTokens,
+} from "../../../pipeline/added-weight.js";
 import { extractIntent } from "../../../pipeline/extract.js";
 import { resolvePipeline } from "../../../pipeline/resolve.js";
 import { classifyModel } from "../../../pipeline/model-name.js";
@@ -132,13 +145,23 @@ export function registerExplainRoutes(app) {
 
         const semantic = c.get("semantic");
 
-        const extracted = extractIntent(body, config);
+        const extracted = withAddedTokens(
+            extractIntent(body, config),
+            estimateNoteTokens(body, config, new Date().toISOString()),
+        );
 
         const decision = await resolvePipeline(
             extracted,
             config,
             semantic,
             client,
+        );
+
+        //  What the decision log's est_tokens would hold: the size the
+        //  fit check weighed, plus the picked model's system_prefix.
+        const sent = withAddedTokens(
+            extracted,
+            estimatePrefixTokens(config, decision.model),
         );
 
         return c.json({
@@ -162,7 +185,7 @@ export function registerExplainRoutes(app) {
             },
             evidence: {
                 features: extracted.features,
-                metrics: extracted.metrics,
+                metrics: sent.metrics,
                 histogram: extracted.histogram,
                 request_shape: extracted.shape,
             },
