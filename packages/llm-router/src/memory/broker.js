@@ -181,6 +181,15 @@ function listPinned(config, canonicalName) {
 }
 
 /**
+ * Each pinned model's size_gib by name, undefined where it has none.
+ * Every pinned name is a key, so the map also says which names are
+ * pinned.
+ */
+function mapPinnedSizes(pinned) {
+    return new Map(pinned.map((term) => [term.model, term.sizeGib]));
+}
+
+/**
  * Every model the config names, with its size_gib where it has one:
  * the catalog, then the active embedder. These are the models an
  * operator can give a size, so they are the ones the broker can name
@@ -385,6 +394,7 @@ export function createBroker(options) {
     //  every decision reads them fresh, so none sees half of each.
     let pinned = listPinned(config, backend.canonicalName);
     let pinnedNames = new Set(pinned.map((term) => term.model));
+    let pinnedSizes = mapPinnedSizes(pinned);
     let configured = listConfigured(config, backend.canonicalName);
     let catalogSizes = mapCatalogSizes(config, backend.canonicalName);
     let profileSizes = mapProfileSizes(config, backend.canonicalName);
@@ -499,10 +509,27 @@ export function createBroker(options) {
         }
     }
 
+    //  What the backend holds now, by name. The backend can list one
+    //  name twice (see runnerMap), and the largest of its rows is
+    //  kept: the bytes are read for a pinned model's own term, and
+    //  the last row's could be the smaller. Every other row of such a
+    //  name is counted on its own (budgetFrom), so none is lost here.
     function loadedMap(machine) {
-        const loaded = machine.loaded ?? [];
+        const byName = new Map();
 
-        return new Map(loaded.map((model) => [model.name, model.bytes]));
+        for (const row of machine.loaded ?? []) {
+            const held = byName.get(row.name);
+
+            if (held !== undefined) {
+                if (held >= row.bytes) {
+                    continue;
+                }
+            }
+
+            byName.set(row.name, row.bytes);
+        }
+
+        return byName;
     }
 
     //  Each model's runner, by name, for whatever is sized by name: a
@@ -588,15 +615,62 @@ export function createBroker(options) {
         return Math.max(catalogGib, profileGib);
     }
 
-    //  One /api/ps row that is not pinned, as the budget counts it:
-    //  from the row itself, its own bytes and its own runner, and
-    //  never looked up by name. When the backend lists one name twice,
-    //  a lookup by name counts both rows at the last one's bytes and
-    //  judges both by the last one's runner, which undercounts the
-    //  pair and can skip the MLX rule for one of them.
-    function sizeRow(row, runners) {
+    //  The size_gib that floors one /api/ps row: for a pinned name,
+    //  the one its pinned term is sized by, so every row of the name
+    //  is held to the same floor; for any other, sizeGibOfRow.
+    function floorGibOfRow(row) {
+        if (pinnedSizes.has(row.name)) {
+            return pinnedSizes.get(row.name);
+        }
+
+        return sizeGibOfRow(row);
+    }
+
+    //  The one /api/ps row each pinned model's own term is sized from:
+    //  the largest row of its name, the same one loadedMap keeps. A
+    //  pinned term is one model at full size, held whether it is
+    //  loaded or not. When the backend lists the name twice, each
+    //  build holds memory of its own, and the pinned term covers only
+    //  one of them. So the largest row backs the pinned term and
+    //  every further row is counted as loaded, like the second row of
+    //  a name that is not pinned. Counted as loaded, not as pinned: a
+    //  second build goes when the backend unloads it, so a job may
+    //  wait for its space.
+    //
+    //  Before this, a pinned name counted once, at its last row's
+    //  bytes, however many rows it had. Two builds at 40 and 5 GiB
+    //  read as 5 or 40, by the order they were listed in.
+    function findPinnedRows(loaded) {
+        const largest = new Map();
+
+        for (const row of loaded) {
+            if (!pinnedSizes.has(row.name)) {
+                continue;
+            }
+
+            const held = largest.get(row.name);
+
+            if (held !== undefined) {
+                if (held.bytes >= row.bytes) {
+                    continue;
+                }
+            }
+
+            largest.set(row.name, row);
+        }
+
+        return largest;
+    }
+
+    //  One /api/ps row as the budget counts it: from the row itself,
+    //  its own bytes and its own runner, and never looked up by name.
+    //  When the backend lists one name twice, a lookup by name counts
+    //  both rows at one row's bytes and judges both by one runner,
+    //  which undercounts the pair and can skip the MLX rule for one
+    //  of them. `sizeGib` is the floor the config gives the row's
+    //  model.
+    function sizeRow(row, runners, sizeGib) {
         const runner = runnerOfRow(row, runners);
-        const sizeGib = sizeGibOfRow(row);
 
         if (isUnsized(runner, sizeGib)) {
             return { model: row.name, runner, bytes: null, source: "unknown" };
@@ -665,15 +739,18 @@ export function createBroker(options) {
             sizeTerm(term.model, term.sizeGib, loadedByName, runners)
         );
 
-        //  A pinned model is in pinnedTerms, floored there, and is
-        //  left out here so it counts once. Every other loaded row is
-        //  counted on its own (sizeRow), floored by its model's
-        //  size_gib; a model the catalog does not know keeps the
-        //  backend's number, unless it is on the MLX runner, where
-        //  that number is no size and its bytes are null (isUnsized).
+        const pinnedRows = findPinnedRows(loaded);
+
+        //  A pinned model is in pinnedTerms, floored there, and the
+        //  row that term was sized from is left out here so it counts
+        //  once. Every other loaded row is counted on its own
+        //  (sizeRow), floored by its model's size_gib; a model the
+        //  catalog does not know keeps the backend's number, unless
+        //  it is on the MLX runner, where that number is no size and
+        //  its bytes are null (isUnsized).
         const others = loaded
-            .filter((row) => !pinnedNames.has(row.name))
-            .map((row) => sizeRow(row, runners));
+            .filter((row) => pinnedRows.get(row.name) !== row)
+            .map((row) => sizeRow(row, runners, floorGibOfRow(row)));
 
         return computeBudget({
             ...readCeiling(machine.reading, memory),
@@ -1316,6 +1393,7 @@ export function createBroker(options) {
     function reconfigure(next) {
         pinned = listPinned(next, backend.canonicalName);
         pinnedNames = new Set(pinned.map((term) => term.model));
+        pinnedSizes = mapPinnedSizes(pinned);
         configured = listConfigured(next, backend.canonicalName);
         catalogSizes = mapCatalogSizes(next, backend.canonicalName);
         profileSizes = mapProfileSizes(next, backend.canonicalName);
