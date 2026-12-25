@@ -908,3 +908,98 @@ Deno.test("client route — a model outside the catalog refuses", async () => {
     assertEquals(decision.model, null);
     assert(decision.refusal.includes("'ghost-model' is not in the catalog"));
 });
+
+//  ---------------------------------------------------------------------
+//  Names every object answers to
+//  ---------------------------------------------------------------------
+//  `catalog` and `personas` are plain objects, and a name such as
+//  `constructor` or `toString` is a key every one of them answers to.
+//  Read as a plain property, such a name passed for a model with no
+//  context limit, or for a persona with no model. validateConfig and
+//  extractIntent keep these names out; the reads here hold on their
+//  own, for a config or a request built some other way.
+
+const BUILT_INS = ["constructor", "toString", "hasOwnProperty", "valueOf"];
+
+Deno.test("own keys — a built-in's name is not a catalog model", () => {
+    const config = makeConfig();
+
+    for (const name of BUILT_INS) {
+        const intent = { candidates: [name, "generalist-coder"] };
+        const result = selectModel(intent, 10, config);
+
+        assertEquals(result.model, "generalist-coder", name);
+
+        assertEquals(result.skipped, [
+            { modelId: name, reason: "not in catalog" },
+        ], name);
+    }
+});
+
+Deno.test("own keys — a built-in's name is not the global default", () => {
+    for (const name of BUILT_INS) {
+        const config = makeConfig({ global_default_model: name });
+        const result = selectModel(
+            { candidates: ["tiny-model"] },
+            5000,
+            config,
+        );
+
+        assert(result.model !== name, name);
+        assert(Object.hasOwn(config.catalog, result.model), name);
+    }
+});
+
+Deno.test("own keys — a built-in's name is not a persona", () => {
+    const config = makeConfig();
+    const extracted = makeExtracted([], { override: "constructor" });
+
+    const intent = resolveIntent(extracted, config);
+
+    assertEquals(intent.tier, "fallback");
+    assertEquals(intent.candidates, ["fallback-model"]);
+
+    const tier1 = intent.abstentions.find((a) => a.tier === 1);
+
+    assertEquals(tier1.reason, "/constructor names no persona");
+});
+
+//  Tier 3's labels come from the vector cache, which can outlive the
+//  persona they were cached for.
+Deno.test("own keys — a cached label is no persona by its name", async () => {
+    const config = makeConfig();
+    const semantic = makeSemantic(CODER_VECTOR);
+
+    semantic.candidates = [
+        { label: "constructor", exemplar: "refactor", vector: CODER_VECTOR },
+    ];
+
+    const decision = await resolvePipeline(
+        makeExtracted([]),
+        config,
+        semantic,
+    );
+
+    assertEquals(decision.tier, "fallback");
+    assertEquals(decision.model, "fallback-model");
+    assertEquals(decision.exhausted, false);
+
+    const tier3 = decision.abstentions.find((a) => a.tier === 3);
+
+    assert(tier3.reason.includes("'constructor' no longer exists"));
+});
+
+Deno.test("own keys — a route to a built-in's name refuses", async () => {
+    for (const name of BUILT_INS) {
+        const decision = await resolvePipeline(
+            makeExtracted([]),
+            routedConfig(name),
+            null,
+            CHECKER,
+        );
+
+        assertEquals(decision.tier, "refused", name);
+        assertEquals(decision.model, null, name);
+        assert(decision.refusal.includes("is not in the catalog"), name);
+    }
+});
