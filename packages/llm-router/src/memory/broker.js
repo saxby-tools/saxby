@@ -67,9 +67,12 @@ const STALE_READS = `a load finished during each of ${SETTLED_READS} ` +
 //  trackLoad sizes a model with no reading of the backend in hand.
 const NOTHING_LOADED = new Map();
 
-//  No runner is known for any model: before the backend has been
-//  asked, and for a backend that names none.
+//  No runner is known for any model: for a backend that names none,
+//  and when it could not be asked.
 const NO_RUNNERS = new Map();
+
+//  trackLoad has no runner in hand either: it may not ask the backend.
+const NO_RUNNER = null;
 
 const MS_PER_S = 1000;
 
@@ -353,10 +356,6 @@ export function createBroker(options) {
     /** @type {{ atMs: number, promise: Promise<Object> } | null} */
     let runnersReading = null;
 
-    //  The backend's last answer about runners, for trackLoad, which
-    //  may not wait for a new one.
-    let knownRunners = NO_RUNNERS;
-
     //  ---- Reading the machine ---------------------------------------
 
     function readProbe() {
@@ -390,8 +389,6 @@ export function createBroker(options) {
     async function askRunners() {
         try {
             const runners = await backend.fetchRunners(upstreamUrl);
-
-            knownRunners = runners;
 
             return { runners, runnersError: null };
         } catch (err) {
@@ -536,10 +533,10 @@ export function createBroker(options) {
     //  not again here; a pinned model's space is already held. A hold
     //  with no known size is an unknown term.
     //
-    //  A hold's bytes were worked out when it was taken, with the
-    //  runners known then, which is none before the backend has been
-    //  asked. So a hold is judged again with the runners read for this
-    //  decision: bytes remembered from an MLX runner never count.
+    //  A hold's bytes were worked out when it was taken, on the path
+    //  that may not ask the backend, so with no runner in hand. Each
+    //  hold is judged here with the runners read for this decision:
+    //  bytes remembered from an MLX runner never count.
     function reservedFrom(loadedByName, runners) {
         let reservedBytes = 0;
         const unknownLoads = [];
@@ -1068,11 +1065,13 @@ export function createBroker(options) {
      * gateLoad. The model is counted at its known size, the largest
      * measured with the catalog's size_gib as its floor, until the
      * backend lists it or the hold is released; with neither size it
-     * is counted as unknown, which makes a job wait. So is a model on
-     * the MLX runner with no size_gib, by the runners the backend
-     * last named; every decision checks the hold again with fresh
-     * ones (reservedFrom). A model loading for another request shares
-     * its hold. A pinned model needs none.
+     * is counted as unknown, which makes a job wait. No runner is
+     * known on this path, so the hold's bytes say nothing about the
+     * MLX runner: every decision judges the hold again with the
+     * runners it reads, and counts a model on that runner with no
+     * size_gib as unknown whatever the hold says (reservedFrom). A
+     * model loading for another request shares its hold. A pinned
+     * model needs none.
      * @param {string} model - The model the request will be sent to.
      * @param {{ requestId: string }} context
      * @returns {{ release: () => void } | null}
@@ -1099,7 +1098,7 @@ export function createBroker(options) {
         const size = sizeModel(
             name,
             catalogSizes.get(name),
-            knownRunners.get(name) ?? null,
+            NO_RUNNER,
             NOTHING_LOADED,
             options.sizes,
         );
@@ -1242,7 +1241,6 @@ export function createBroker(options) {
 
         //  The runners in hand came from the old address.
         runnersReading = null;
-        knownRunners = NO_RUNNERS;
     }
 
     //  ---- Reading the state -----------------------------------------

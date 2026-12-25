@@ -1246,14 +1246,7 @@ Deno.test("mlx — a forwarded load with no size_gib is unknown", async () => {
         },
     });
 
-    //  The broker has asked the backend once, so it knows the runner.
-    await broker.snapshot();
-
     hold = track(broker, BARE);
-
-    const held = await broker.snapshot();
-
-    assertEquals(held.holds[0].bytes, null);
 
     const got = await reserve(broker, 1);
 
@@ -1266,20 +1259,42 @@ Deno.test("mlx — a forwarded load with no size_gib is unknown", async () => {
     assertStringIncludes(events[0].reason, UNSIZED_FIX);
 });
 
-Deno.test("mlx — a hold taken before the runner was known", async () => {
+Deno.test("mlx — a hold's remembered bytes are not its size", async () => {
     const { broker } = bareHarness({ sizes: remembered(BARE, 17) });
 
-    //  Nothing has asked the backend yet, so the load is held at the
-    //  17 GiB an earlier saxbyd remembered from the MLX runner...
+    //  The path that notes a load may not ask the backend, so it has
+    //  no runner in hand: the hold takes the 17 GiB that was
+    //  remembered from the MLX runner...
     track(broker, BARE);
 
-    //  ...and the decision that reads the runners counts it as unknown.
+    //  ...and the decision, which does read the runners, does not
+    //  count them. Counted, the 17 GiB would leave 70 GiB free.
     const { budget, holds } = await broker.snapshot();
 
     assertEquals(holds[0].bytes, gibToBytes(17));
     assertEquals(budget.reservedBytes, 0);
     assertEquals(budget.freeBytes, null);
     assertStringIncludes(budget.unknowns[0], `'${BARE}' is loading on`);
+
+    const got = await reserve(broker, 60, { timeoutMs: 0 });
+
+    assertEquals(got.admitted, false);
+});
+
+Deno.test("mlx — a hold keeps no runner from an earlier read", async () => {
+    const { broker } = bareHarness({ sizes: remembered(BARE, 17) });
+
+    //  Asking first changes nothing: no answer is kept for the path
+    //  that notes a load, and the decision reads its own.
+    await broker.snapshot();
+
+    track(broker, BARE);
+
+    const { budget, holds } = await broker.snapshot();
+
+    assertEquals(holds[0].bytes, gibToBytes(17));
+    assertEquals(budget.reservedBytes, 0);
+    assertEquals(budget.freeBytes, null);
 });
 
 Deno.test("mlx — a gated load waits, then fails with the fix", async () => {
