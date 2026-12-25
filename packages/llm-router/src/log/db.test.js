@@ -1429,3 +1429,55 @@ Deno.test({
         await Deno.remove(dir, { recursive: true });
     },
 });
+
+//  The line a stopped pass prints, in two halves: how many rows it
+//  had stored, and how many it dropped and why.
+const PARTWAY_KEPT = /flush failed partway \((\d+) of 20 rows written, /;
+const PARTWAY_LOST = /, last (\d+) dropped\): database or disk is full$/;
+
+Deno.test({
+    name: "log — a file that fills partway keeps its rows and counts them",
+    sanitizeResources: false,
+    fn: async () => {
+        const { dir, log } = await openCramped(12);
+        const bad = await bulkyEntry(log, "bad", 0, 9000);
+
+        bad.client = FUNCTION_CLIENT;
+
+        //  The bad row comes first, so the batch is stored row by row.
+        //  The file then fills some rows in. How many fit is SQLite's
+        //  business; the line must agree with the table either way.
+        log.record(bad);
+
+        for (let n = 1; n < 20; n++) {
+            log.record(await bulkyEntry(log, "agent", n, 9000));
+        }
+
+        const printed = errorsPrintedBy(() => log.flush());
+
+        const stored = log.db.prepare(
+            "SELECT COUNT(*) AS n FROM decision_log",
+        ).get().n;
+
+        //  Some rows fit and some did not, or this tests nothing.
+        assertEquals(stored > 0, true);
+        assertEquals(stored < 19, true);
+
+        //  One line for the bad row, one for where the pass stopped.
+        assertEquals(printed.length, 2);
+        assertMatch(printed[0], /req_0000000000000000/);
+
+        const kept = printed[1].match(PARTWAY_KEPT);
+        const lost = printed[1].match(PARTWAY_LOST);
+
+        assertEquals(Number(kept?.[1]), stored);
+        assertEquals(Number(lost?.[1]), 19 - stored);
+
+        assertEquals(log.stats().written, stored);
+        assertEquals(log.stats().dropped, 20 - stored);
+
+        log.db.exec(`PRAGMA max_page_count = ${UNLIMITED_PAGES}`);
+        log.close();
+        await Deno.remove(dir, { recursive: true });
+    },
+});
