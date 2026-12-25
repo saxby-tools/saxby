@@ -516,7 +516,7 @@ export function registerChatRoutes(app) {
         //  The memory broker's note of this request's model load. Freed
         //  at the first byte, when the backend lists the model and its
         //  size counts as loaded instead, or when the request ends.
-        const loadHold = createLoadHold();
+        const loadHold = createLoadHold(c.env?.completed);
 
         function closeRow(outcome) {
             loadHold.release();
