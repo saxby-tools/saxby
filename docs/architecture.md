@@ -112,8 +112,8 @@ once the guard has let it through:
    step 1 answers between tiers 1 and 2 and ends routing there, with
    one model and no fallback.
 4. **Select.** The first candidate whose context window fits wins.
-   Requests nothing can serve are refused with a 400 here, without
-   touching the backend.
+   A request that no model routing may pick can serve is refused with
+   a 400 here, without touching the backend.
 5. **Record.** The decision is queued for the log.
 6. **Gate** ([`memory/broker.js`](../packages/llm-router/src/memory/broker.js)).
    Only while a `saxby reserve` job holds memory, and only for a model
