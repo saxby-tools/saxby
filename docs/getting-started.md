@@ -86,10 +86,18 @@ Deno will not install a version published in the last 24 hours, so
 right after a release, wait a day. Completions do not come with it;
 `saxby completions --help` shows how to load them.
 
-To run Saxby as a service, use one of the other ways instead. The
-`deno install` wrapper finds `deno` through `PATH`, and a service may
-start with a `PATH` that does not include it
-([#31](https://github.com/saxby-tools/saxby/issues/31)).
+A `saxbyd` installed this way runs in a terminal. It cannot run as a
+service. `deno install` writes a small script that runs `deno`, not a
+compiled program, and `saxby service install` refuses it:
+
+```
+❌ /Users/you/.deno/bin/saxbyd is a 'deno install' wrapper script, not a compiled saxbyd.
+```
+
+The script finds `deno` through `PATH`, and a service starts with a
+short `PATH` that may not include it. To run Saxby as a service,
+install it one of the other ways. [Services](services.md) has the
+whole message and the reasons.
 
 ### From a release
 
