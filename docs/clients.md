@@ -38,7 +38,10 @@ choose can be let in too; see
 [A browser extension](#a-browser-extension).
 
 Use `saxby/<model>` to skip routing and reach one model directly.
-See [Routing](routing.md).
+See [Routing](routing.md). A client that has no model setting to
+change can be sent to one model from Saxby's side instead, with a
+`client_routes` entry; see
+[Client routes](configuration.md#client-routes).
 
 ## Open WebUI
 
@@ -284,6 +287,13 @@ This extension checks on every pause in typing and sends no
 `client_defaults` entry under its `ext-<id>` signature, or every
 pause costs a full round of reasoning.
 
+A grammar checker's text is about whatever you are writing, not
+about the job. A paragraph that talks about code can be routed as
+code and land on your coder model. To send everything this extension
+asks `saxby` for to one model, add a `client_routes` entry under the
+same `ext-<id>` signature; see
+[Client routes](configuration.md#client-routes).
+
 As with a keyboard, what it sends is stored if `log_prompts` is on:
 here that is the text of whatever field you are typing in.
 
@@ -322,10 +332,10 @@ one hyphen: `X-Title: OpenClaw` logs as `openclaw`, and `My Agent
 row, and Saxby does not pass the header on to the backend on chat
 requests.
 
-`client_names` and `client_defaults` key on the signature, so
-`{"openclaw": "OpenClaw"}` still applies. Rows written before a
-client started sending the header keep the signature they were
-written with.
+`client_names`, `client_defaults` and `client_routes` key on the
+signature, so `{"openclaw": "OpenClaw"}` still applies. Rows written
+before a client started sending the header keep the signature they
+were written with.
 
 **OpenClaw** takes a `headers` map on each provider,
 `models.providers.<id>.headers`

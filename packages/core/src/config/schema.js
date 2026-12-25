@@ -381,6 +381,24 @@ export const SaxbyConfigSchema = v.strictObject({
         ),
         {},
     ),
+    //  Keyed by client signature, as client_defaults is. A client
+    //  named here goes to this one catalog model whenever it asks for
+    //  `saxby`, and tiers 2 and 3 do not run for it. What the request
+    //  says still wins: a `saxby/<model>` name or a /command.
+    //  validateConfig checks the model is one the catalog holds.
+    client_routes: v.optional(
+        v.record(
+            v.pipe(
+                v.string(),
+                v.regex(
+                    CLIENT_SIGNATURE,
+                    "a client signature is lowercase, such as 'leantype'",
+                ),
+            ),
+            v.string("a client route names one catalog model"),
+        ),
+        {},
+    ),
     //  Every user message gets a note saying when it was first seen,
     //  in the user's zone. Applied on save, like client_defaults.
     message_prefix: v.optional(MessagePrefixSchema, {}),
@@ -440,6 +458,17 @@ function validateReferentialIntegrity(config) {
             throw new Error(
                 `semantic.active '${config.semantic.active}' is not ` +
                     `one of semantic.profiles`,
+            );
+        }
+    }
+
+    // 4. Check each client route's model. The message names the
+    //    signature, since that is the line to fix.
+    for (const [signature, modelId] of Object.entries(config.client_routes)) {
+        if (!catalogKeys.has(modelId)) {
+            throw new Error(
+                `client_routes.${signature} '${modelId}' is not in ` +
+                    `the catalog`,
             );
         }
     }

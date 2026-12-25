@@ -45,6 +45,7 @@ appears, sorts beside it.
 | Tier | Mechanism                                        | Resolves to             |
 | ---- | ------------------------------------------------ | ----------------------- |
 | 1    | `/coder`, `saxby/<model>` bypass, raw model name | exactly what was asked  |
+| —    | `client_routes` entry for the client signature   | the model it names      |
 | 2a   | structural tags ∩ catalog `capabilities`         | best-scoring model      |
 | 2b   | structural tags ∩ persona `tags`                 | persona `default_model` |
 | 3    | embedding similarity vs persona exemplars        | persona `default_model` |
@@ -502,6 +503,36 @@ the client's template every time, and one miss brings back a
 13-second answer with nothing to show why; the `User-Agent` is known
 on every request. The request's own value always wins, and what Saxby
 added is stored on the row.
+
+**A client is sent to one model when `client_routes` names it, keyed
+by client signature.** In the month to Dec. 24, 2026, one grammar
+checker sent 11,988 of 13,106 requests, and 1,200 of its checks went
+to the coder because the text being checked talked about code.
+Routing by content reads the text, and from a client like that the
+text says nothing about the job. Per client, as with
+`client_defaults`: the `User-Agent` is known on every request, and
+the other fix, asking for `saxby/<model>`, lives in the client, where
+some have no model setting to change. The route applies when the
+client asks for `saxby`, after Tier 1 and before Tier 2. What the
+request says still wins: a `saxby/<model>` bypass or a `/command`
+beats the route, and a raw name is passed through. With a route in
+force tiers 2 and 3 do not run and the embedder is not called. **A
+request the route's model cannot take is refused, never moved.** The
+context-fit check and the `TAG_VISION` and `TAG_AUDIO` requirements
+still hold, and the 400 names the `client_routes` line. Every other
+tier falls back to a model that fits; here a quiet move to another
+model is the misroute the route exists to stop, and nobody would
+hear of it. **A route names a catalog model, never a backend or a
+URL**: the catalog entry is where the context window and the
+capabilities those checks read are written down, and where a model
+is served is not the route's business. A route to a model missing
+from the catalog stops the boot and declines a reload, with the
+signature and the model in the message. The log keeps these rows a
+GROUP BY apart, as tier `client` and route `client:<signature>`; a
+refusal keeps tier `refused` and the same route. `/saxby/v1/explain`
+names its caller the way the chat route does, since the decision now
+depends on who asks. The signature is a header any client can set,
+so a route is a preference, not a restriction.
 
 **Every user message is stamped with the time Saxby first saw it, in
 the user's zone, when `message_prefix` is on.** Lab report 003,

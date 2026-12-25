@@ -318,6 +318,218 @@ Deno.test("defaults — nothing added is logged as nothing", async () => {
 });
 
 //  =====================================================================
+//  Client routes
+//  =====================================================================
+//  pipeline/resolve.test.js pins the decision. These pin the route's
+//  side of it: the routed model is what the backend gets, the row
+//  carries a tier and route of its own, a request that names its model
+//  still wins, and a refusal answers 400 with the row closed and
+//  nothing sent.
+
+const CHECKER = "GrammarCheck/2.1";
+const CHECKER_ROUTE = "client:grammarcheck";
+
+//  Prose about code, which is what a grammar checker is handed. The
+//  fence gives it TAG_CODER, so content routing picks `code-model`.
+const CODE_TALK = "Is this right?\n```js\nconst total = 1;\n```";
+
+function routesConfig(routedModel) {
+    return {
+        upstream_url: "http://ollama.test",
+        global_default_model: "plain-model",
+        catalog: {
+            "plain-model": { name: "plain-model", max_context: 32768 },
+            "code-model": {
+                name: "code-model",
+                max_context: 32768,
+                capabilities: ["TAG_CODER"],
+            },
+            "tiny-model": { name: "tiny-model", max_context: 8 },
+        },
+        personas: {
+            coder: { default_model: "code-model", tags: ["TAG_CODER"] },
+        },
+        client_names: {},
+        client_routes: { grammarcheck: routedModel },
+    };
+}
+
+function recordingLog() {
+    const entries = [];
+    const completed = [];
+
+    const log = {
+        record: (entry) => {
+            entries.push(entry);
+
+            return `log-${entries.length}`;
+        },
+        complete: (logId, result) => {
+            completed.push({ logId, outcome: result.outcome });
+        },
+        hashPrompt: () => Promise.resolve("hash"),
+    };
+
+    return { log, entries, completed };
+}
+
+function appWithRoutes(config, log) {
+    const server = new Hono();
+    const { broker } = fakeBroker({ hasJobs: false });
+
+    server.use("*", async (c, next) => {
+        c.set("config", config);
+        c.set("log", log);
+        c.set("semantic", null);
+        c.set("broker", broker);
+        await next();
+    });
+
+    registerChatRoutes(server);
+
+    return server;
+}
+
+//  One request as `userAgent`, and everything it left behind: the
+//  answer, what reached the backend, and what the log was told.
+async function askAs(userAgent, config, body) {
+    const upstream = stubUpstream();
+    const { log, entries, completed } = recordingLog();
+
+    try {
+        const res = await quietly(() =>
+            appWithRoutes(config, log).request("/v1/chat/completions", {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    "User-Agent": userAgent,
+                },
+                body: JSON.stringify({
+                    model: "saxby",
+                    messages: [{ role: "user", content: CODE_TALK }],
+                    ...body,
+                }),
+            })
+        );
+
+        const answer = await res.json();
+
+        return {
+            status: res.status,
+            answer,
+            sent: upstream.requests.map((request) => request.body),
+            decision: entries[0].decision,
+            completed,
+        };
+    } finally {
+        upstream.restore();
+    }
+}
+
+Deno.test("routes — the named client reaches its model", async () => {
+    const got = await askAs(CHECKER, routesConfig("plain-model"));
+
+    assertEquals(got.status, 200);
+    assertEquals(got.sent.length, 1);
+    assertEquals(got.sent[0].model, "plain-model");
+
+    //  A tier and route of its own: a GROUP BY apart from tiers 1 to
+    //  3 and from bypass rows.
+    assertEquals(got.decision.tier, "client");
+    assertEquals(got.decision.route, CHECKER_ROUTE);
+    assertEquals(got.decision.model, "plain-model");
+});
+
+Deno.test("routes — any other client is routed by content", async () => {
+    const got = await askAs("curl/8.7.1", routesConfig("plain-model"));
+
+    assertEquals(got.sent[0].model, "code-model");
+    assertEquals(got.decision.tier, 2);
+});
+
+Deno.test("routes — a model the request names beats the route", async () => {
+    const cases = [
+        ["saxby/code-model", "bypass"],
+        ["code-model", "raw"],
+    ];
+
+    for (const [model, tier] of cases) {
+        const got = await askAs(CHECKER, routesConfig("plain-model"), {
+            model,
+        });
+
+        assertEquals(got.sent[0].model, "code-model", model);
+        assertEquals(got.decision.tier, tier, model);
+        assertEquals(got.decision.route, tier, model);
+    }
+});
+
+Deno.test("routes — a /command beats the route", async () => {
+    const got = await askAs(CHECKER, routesConfig("plain-model"), {
+        messages: [{ role: "user", content: "/coder is this right" }],
+    });
+
+    assertEquals(got.sent[0].model, "code-model");
+    assertEquals(got.sent[0].messages[0].content, "is this right");
+    assertEquals(got.decision.tier, 1);
+    assertEquals(got.decision.route, "override:coder");
+});
+
+//  `tiny-model` holds 8 tokens. Routed by content, this request would
+//  move on to a model that fits. Routed by client, it is refused.
+Deno.test("routes — too large for the model is a 400, not a move", async () => {
+    const got = await askAs(CHECKER, routesConfig("tiny-model"));
+
+    assertEquals(got.status, 400);
+    assertEquals(got.answer.error.type, "invalid_request_error");
+    assertEquals(got.answer.error.code, "unmet_requirement");
+    assertStringIncludes(
+        got.answer.error.message,
+        "client_routes.grammarcheck",
+    );
+    assertStringIncludes(got.answer.error.message, "'tiny-model'");
+    assertStringIncludes(got.answer.error.message, "context window is 8");
+    assertEquals(got.sent, []);
+
+    //  Logged and closed at once, as every refusal is.
+    assertEquals(got.decision.tier, "refused");
+    assertEquals(got.decision.route, CHECKER_ROUTE);
+    assertEquals(got.decision.model, null);
+    assertEquals(got.completed, [{ logId: "log-1", outcome: "refused" }]);
+});
+
+//  `plain-model` claims neither requirement, so it can take neither
+//  part. No other model is tried.
+Deno.test("routes — an image or audio the model lacks is a 400", async () => {
+    const parts = [
+        [{ type: "image_url", image_url: { url: "data:x" } }, "TAG_VISION"],
+        [{ type: "input_audio", input_audio: { data: "x" } }, "TAG_AUDIO"],
+    ];
+
+    for (const [part, tag] of parts) {
+        const got = await askAs(CHECKER, routesConfig("plain-model"), {
+            messages: [{
+                role: "user",
+                content: [{ type: "text", text: "what is this" }, part],
+            }],
+        });
+
+        assertEquals(got.status, 400, tag);
+        assertEquals(got.answer.error.code, "unmet_requirement", tag);
+        assertStringIncludes(got.answer.error.message, tag);
+        assertStringIncludes(
+            got.answer.error.message,
+            "client_routes.grammarcheck",
+        );
+        assertEquals(got.sent, [], tag);
+        assertEquals(got.decision.tier, "refused", tag);
+        assertEquals(got.decision.route, CHECKER_ROUTE, tag);
+        assertEquals(got.completed.length, 1, tag);
+        assertEquals(got.completed[0].outcome, "refused", tag);
+    }
+});
+
+//  =====================================================================
 //  The API token stops at Saxby
 //  =====================================================================
 //  main.js flags a request that carried Saxby's own token. The route

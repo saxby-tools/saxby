@@ -308,6 +308,95 @@ Deno.test("config — a signature that could never match is refused", () => {
 });
 
 //  =====================================================================
+//  Client routes
+//  =====================================================================
+//  A route names a client by signature and a model by catalog key. A
+//  model the catalog does not hold is refused at load, with both names
+//  in the message, since that is the line to fix.
+
+Deno.test("config — no client is routed unless one is set", () => {
+    const parsed = validateConfig(config());
+
+    assertEquals(parsed.client_routes, {});
+});
+
+Deno.test("config — a client may be sent to one catalog model", () => {
+    const parsed = validateConfig(config({
+        client_routes: { "grammar-check": "model-a" },
+    }));
+
+    assertEquals(parsed.client_routes, { "grammar-check": "model-a" });
+});
+
+Deno.test("config — a route to a missing model names both", () => {
+    const message = messageFor(config({
+        client_routes: { "grammar-check": "ghost" },
+    }));
+
+    assert(message.includes("client_routes.grammar-check 'ghost'"));
+    assert(message.includes("is not in the catalog"));
+});
+
+//  The catalog is the only check on a route's model. A profile may
+//  name any model, and `config generate` offers every one for it, so
+//  a profile that names this model does not make the route wrong.
+//  Keeping embedders out of the catalog is a rule nothing here checks.
+Deno.test("config — a route may name a model a profile also names", () => {
+    const parsed = validateConfig(config({
+        semantic: {
+            active: "real",
+            profiles: {
+                real: { model: "embed-model", dim: 3, threshold: 0.6 },
+                stray: { model: "model-a", dim: 3, threshold: 0.6 },
+            },
+        },
+        client_routes: { "grammar-check": "model-a" },
+    }));
+
+    assertEquals(parsed.client_routes, { "grammar-check": "model-a" });
+});
+
+Deno.test("config — a route's signature must be one a client sends", () => {
+    for (const key of ["GrammarCheck", "Grammar/1.0", "grammar check"]) {
+        const message = messageFor(config({
+            client_routes: { [key]: "model-a" },
+        }));
+
+        assert(message.includes("a client signature is lowercase"), key);
+    }
+});
+
+Deno.test("config — a route names a model, and nothing else", () => {
+    const values = [
+        { model: "model-a" },
+        ["model-a"],
+        "http://127.0.0.1:11434",
+        null,
+    ];
+
+    for (const value of values) {
+        const message = messageFor(config({
+            client_routes: { "grammar-check": value },
+        }));
+
+        assert(
+            message.includes("client_routes.grammar-check"),
+            JSON.stringify(value),
+        );
+    }
+});
+
+Deno.test("config — an extension may have a client route", () => {
+    const parsed = validateConfig(config({
+        client_routes: {
+            "ext-abcdefghijklmnopabcdefghijklmnop": "model-a",
+        },
+    }));
+
+    assertEquals(Object.keys(parsed.client_routes).length, 1);
+});
+
+//  =====================================================================
 //  Allowed origins
 //  =====================================================================
 

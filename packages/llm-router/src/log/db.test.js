@@ -3,6 +3,7 @@ import { join } from "@std/path";
 import { DatabaseSync } from "node:sqlite";
 import { openDecisionLog } from "./db.js";
 import { MIGRATIONS } from "./schema.js";
+import { resolvePipeline } from "../pipeline/resolve.js";
 
 //  An in-memory database needs no file permission and leaves nothing
 //  behind. The writer adds signal listeners for a clean shutdown, so
@@ -620,6 +621,144 @@ Deno.test({
 
         assertEquals(JSON.parse(rows[0]), { reasoning_effort: "none" });
         assertEquals(rows[1], null);
+
+        log.close();
+    },
+});
+
+//  =====================================================================
+//  Client routes
+//  =====================================================================
+//  A client route's rows carry a tier and a route of their own, so the
+//  funnel counts them apart from bypass rows and from the tiers, and
+//  one WHERE finds everything a route decided, refusals included.
+//
+//  The decisions come from resolvePipeline, not from literals here.
+//  The values under test are the ones the resolver writes, so this
+//  fails if it ever writes another tier or route. Only the bypass row
+//  is made by hand, in the shape the chat route gives it.
+
+const ROUTED_CLIENT = {
+    id: "grammar-check",
+    signature: "grammar-check",
+    userAgent: "GrammarCheck/2.1",
+};
+
+const OTHER_CLIENT = { id: "curl", signature: "curl", userAgent: "curl/8.0" };
+
+//  `model-a` holds 8,192 tokens. `code-model` claims TAG_CODER, so
+//  content routing sends code-shaped text there.
+const ROUTE_CONFIG = {
+    global_default_model: "model-a",
+    catalog: {
+        "model-a": { name: "model-a", max_context: 8192 },
+        "code-model": {
+            name: "code-model",
+            max_context: 8192,
+            capabilities: ["TAG_CODER"],
+        },
+    },
+    personas: {},
+    client_routes: { "grammar-check": "model-a" },
+};
+
+//  What extractIntent hands the resolver for code-shaped text of a
+//  given size. The log reads its row's evidence from the same object.
+function extractedOf(estimatedTokens) {
+    return {
+        override: null,
+        tags: ["TAG_CODER"],
+        cleanPrompt: "hello",
+        promptIndex: 0,
+        features: {},
+        histogram: {},
+        shape: {},
+        metrics: { estimatedTokens, chars: 5, lines: 1, codeRatio: 0 },
+    };
+}
+
+//  Resolves one request as `client` and records the decision as made.
+async function recordResolved(log, client, estimatedTokens) {
+    const extracted = extractedOf(estimatedTokens);
+
+    const decision = await resolvePipeline(
+        extracted,
+        ROUTE_CONFIG,
+        null,
+        client,
+    );
+
+    const entry = await entryFor(log, "hello");
+
+    entry.client = client;
+    entry.decision = decision;
+    entry.intent = extracted;
+
+    log.record(entry);
+}
+
+Deno.test({
+    name: "log — a client route's rows are a GROUP BY apart",
+    sanitizeResources: false,
+    fn: async () => {
+        const log = await openLog();
+
+        //  Two the route's model takes, one too large for it, and the
+        //  same text from a client with no route.
+        await recordResolved(log, ROUTED_CLIENT, 10);
+        await recordResolved(log, ROUTED_CLIENT, 10);
+        await recordResolved(log, ROUTED_CLIENT, 9000);
+        await recordResolved(log, OTHER_CLIENT, 10);
+
+        const bypass = await entryFor(log, "hello");
+
+        bypass.client = ROUTED_CLIENT;
+        bypass.decision = {
+            ...bypass.decision,
+            tier: "bypass",
+            route: "bypass",
+        };
+
+        log.record(bypass);
+        log.flush();
+
+        const funnel = log.db.prepare(
+            "SELECT tier, requests FROM v_routing_funnel ORDER BY tier",
+        ).all();
+
+        assertEquals(funnel, [
+            { tier: "2", requests: 1 },
+            { tier: "bypass", requests: 1 },
+            { tier: "client", requests: 2 },
+            { tier: "refused", requests: 1 },
+        ]);
+
+        const routed = log.db.prepare(
+            "SELECT tier, selected_model AS model, COUNT(*) AS requests " +
+                "FROM decision_log WHERE route = ? GROUP BY tier ORDER BY tier",
+        ).all("client:grammar-check");
+
+        assertEquals(routed, [
+            { tier: "client", model: "model-a", requests: 2 },
+            { tier: "refused", model: "", requests: 1 },
+        ]);
+
+        //  The other client's row went where the content pointed.
+        const other = log.db.prepare(
+            "SELECT tier, selected_model AS model FROM decision_log " +
+                "WHERE client_signature = ?",
+        ).all(OTHER_CLIENT.signature);
+
+        assertEquals(other, [{ tier: "2", model: "code-model" }]);
+
+        //  A routed row is not a fallback in the client mix.
+        const mix = log.db.prepare(
+            "SELECT requests, fell_back FROM v_client_mix " +
+                "WHERE client_signature = ?",
+        ).get(ROUTED_CLIENT.signature);
+
+        assertEquals(mix.requests, 4);
+        assertEquals(mix.fell_back, 0);
 
         log.close();
     },

@@ -169,6 +169,7 @@ live, like any other saxbyd.
 | `forward_user_headers`   | `false`                  | Pass Open WebUI's user headers to the backend; see [User headers](#user-headers)        |
 | `client_names`           | `{}`                     | Friendly names for client signatures                                                    |
 | `client_defaults`        | `{}`                     | Request fields filled in for a client; see [Client defaults](#client-defaults)          |
+| `client_routes`          | `{}`                     | One model for one client; see [Client routes](#client-routes)                           |
 | `message_prefix`         | off                      | A time note on every user message; see [Message prefix](#message-prefix)                |
 | `log_path`               | instance folder          | Where the decision log lives                                                            |
 | `memory`                 | all defaults             | Memory broker settings; see [Memory](#memory)                                           |
@@ -637,6 +638,57 @@ reasoning to turn down, and routing may pick such a model.
 The signature comes from the `User-Agent`, which any client can set.
 That is fine for a preference like this one. It is not a way to
 restrict what a client may do.
+
+### Client routes
+
+`client_routes` sends one client to one model whenever it asks for
+`saxby`. It is for a client whose text says nothing about the job. A
+grammar checker is handed prose about code, routing by content reads
+that as code, and the check lands on the coder. The key is the same
+signature `client_names` uses, and the value is a catalog key:
+
+```jsonc
+"client_routes": {
+    "leantype": "gemma4:31b"
+}
+```
+
+Four rules:
+
+- What the request says still wins. A `saxby/<model>` name goes to
+  that model, and a `/command` goes to its persona. A raw model name
+  is passed through, as always.
+- The text is not read for intent. Tiers 2 and 3 do not run and no
+  embedding is made. A `stream: false` request from that client goes
+  to the route's model too, not to the background model.
+- The model must be able to take the request. The context-fit check
+  and the image and audio requirements still apply, and a request the
+  model cannot take is refused with a 400 that names the route. It is
+  never moved to another model; see
+  [Routing](routing.md#the-client-route).
+- The row is logged with tier `client` and route
+  `client:<signature>`, so a `GROUP BY tier` counts these rows apart
+  from `bypass` rows and from tiers 1 to 3. A refused one has tier
+  `refused` and the same route.
+
+A route names a catalog model, never a backend or a URL. A model
+that is not in the catalog is an error, at boot and on save, and the
+message names the client and the model:
+
+```
+❌ Invalid config in ~/.config/saxby/config.jsonc:
+- client_routes.leantype 'gemma4:13b' is not in the catalog
+```
+
+Edits apply on save. `saxby config generate` writes the key empty,
+with a comment, since it knows no client to name; add the entry by
+hand. To check a route, ask `explain` as that client; see
+[Seeing why](routing.md#seeing-why).
+
+The signature comes from the `User-Agent`, which any client can set.
+So a client route is a preference, not a restriction, the same as a
+[client default](#client-defaults). It does not stop a client from
+reaching another model, and any client can send another's name.
 
 `log_path` moves the decision log. Leave it unset in a named instance:
 its log then stays in the instance's folder. See
