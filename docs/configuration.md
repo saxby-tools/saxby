@@ -221,8 +221,11 @@ backend.
 one, or added as a new first message. Several local models honor
 only the first system message. Whatever was applied is recorded in
 the decision log, so a response shaped by an injected prompt is never
-invisible. Its size is added to the request's logged estimate, but
-the check that a request fits a model does not count it yet; see
+invisible. Its size counts against this model's `max_context`: a
+request is checked against each model with that model's own prefix
+added, and a long prefix leaves that much less room on every request.
+The logged estimate holds the prefix of the model that was picked;
+see
 [Fitting the context window](routing.md#fitting-the-context-window).
 
 **An embedding model must never be in the catalog.** Anything in the
