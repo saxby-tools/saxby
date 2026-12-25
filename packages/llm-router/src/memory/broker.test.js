@@ -1202,6 +1202,35 @@ Deno.test("mlx — the runner holding a model wins over its tag", async () => {
     );
 });
 
+Deno.test("mlx — a row naming no runner hides nothing", async () => {
+    //  /api/ps names no runner for the row; /api/tags says MLX. The
+    //  silent row must not wipe what the inventory said.
+    for (const silent of [undefined, null, ""]) {
+        const row = { name: BARE, bytes: gibToBytes(17), runner: silent };
+
+        const loose = bareHarness({ loaded: [row] });
+        const pinned = bareHarness({
+            config: { catalog: { [BARE]: { pinned: true } } },
+            loaded: [row],
+        });
+
+        const asLoaded = (await loose.broker.snapshot()).budget;
+        const asPinned = (await pinned.broker.snapshot()).budget;
+
+        assertEquals(asLoaded.freeBytes, null);
+        assertEquals(asLoaded.loaded[0].runner, "mlx");
+        assertEquals(asLoaded.loaded[0].bytes, null);
+
+        assertEquals(asPinned.freeBytes, null);
+        assertEquals(asPinned.pinned[0], {
+            model: BARE,
+            runner: "mlx",
+            bytes: null,
+            source: "unknown",
+        });
+    }
+});
+
 Deno.test("mlx — a model outside the config is unknown too", async () => {
     const { broker } = bareHarness({
         loaded: [onMlx("fixture-stray:7b", 7)],
@@ -1257,6 +1286,36 @@ Deno.test("mlx — what needs size_gib is listed before it loads", async () => {
 
     assertEquals(held.unsized[0].loaded, true);
     assertEquals(held.unsized[1].loaded, false);
+});
+
+Deno.test("mlx — an embedder that needs size_gib is listed", async () => {
+    const runners = new Map([[EMBEDDER, "mlx"]]);
+
+    //  The active embedder is pinned without asking, so it is listed
+    //  as refusing jobs whether it is loaded or not.
+    const bare = harness({
+        config: {
+            catalog: {},
+            semantic: {
+                active: "bge-m3",
+                profiles: { "bge-m3": { model: "bge-m3" } },
+            },
+        },
+        loaded: [],
+        runners,
+    });
+
+    assertEquals((await bare.broker.snapshot()).unsized, [{
+        model: EMBEDDER,
+        runner: "mlx",
+        pinned: true,
+        loaded: false,
+    }]);
+
+    //  With its profile's size_gib, it needs nothing.
+    const sized = harness({ config: { catalog: {} }, loaded: [], runners });
+
+    assertEquals((await sized.broker.snapshot()).unsized, []);
 });
 
 Deno.test("mlx — a forwarded load with no size_gib is unknown", async () => {
@@ -1412,6 +1471,54 @@ Deno.test("mlx — runners that cannot be read refuse jobs", async () => {
 
     assert(got.admitted);
     assertEquals(control.sleeps.length, 2);
+});
+
+Deno.test("mlx — the load gate refuses when runners go unread", async () => {
+    const control = bareHarness();
+
+    //  The job is admitted while the backend still answers.
+    await reserve(control.broker, 1);
+
+    control.setRunners(new Error("Ollama returned HTTP 500 for /api/tags"));
+    control.advance(1000);
+
+    //  44 GiB by size_gib, and it would fit. But with no answer on
+    //  runners there is no budget to judge it by.
+    const got = await gate(control.broker, MLX);
+
+    assertEquals(got.admitted, false);
+    assertEquals(kinds(control.events), [
+        "job:admit",
+        "load:wait",
+        "load:refuse",
+    ]);
+    assertStringIncludes(got.reason, `loading '${MLX}' needs a budget`);
+    assertStringIncludes(
+        got.reason,
+        "the backend could not say which runner serves each model: " +
+            "Ollama returned HTTP 500 for /api/tags",
+    );
+});
+
+Deno.test("mlx — the load gate goes on once runners are read", async () => {
+    const control = bareHarness({
+        onSleep: (count) => {
+            if (count === 2) {
+                control.setRunners(MLX_RUNNERS);
+            }
+        },
+    });
+
+    await reserve(control.broker, 1);
+
+    control.setRunners(new Error("Ollama returned HTTP 500 for /api/tags"));
+    control.advance(1000);
+
+    const got = await gate(control.broker, MLX);
+
+    assert(got.admitted);
+    assertEquals(got.waitedMs, 2000);
+    assertEquals(control.events.at(-1).bytes, gibToBytes(44));
 });
 
 Deno.test("mlx — one answer on runners serves a poll", async () => {
