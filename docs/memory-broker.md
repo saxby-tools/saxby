@@ -404,9 +404,9 @@ treated as unknown for that poll, which makes the job or load wait.
 
 The decision-log row of a refused request has the outcome
 `memory_refused`. Its `request_id` matches a row in `memory_events`
-that says why. The row is written when the gate answers, so a request
-that is still waiting has none yet; its `wait` row in `memory_events`
-is written when the wait begins. A refused request was never
+that says why. The row is written before the wait begins, so a
+request that is still waiting when saxbyd stops has left an open row.
+A request the gate refuses, or one that never gets past it, was never
 rewritten, and its row says nothing was added to it
 ([Routing](routing.md#in-the-decision-log)).
 
