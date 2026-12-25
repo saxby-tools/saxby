@@ -985,6 +985,20 @@ Deno.test("audio — the decision log is told how many moved", async () => {
     }
 });
 
+//  docs/routing.md says so: with the note on, a message that is audio
+//  alone has the note's text put in front of it, and moving the clip
+//  ahead of that counts like any other move.
+Deno.test("audio — a clip moved ahead of its note is counted", async () => {
+    const { log, entries } = fakeLog();
+
+    await sentWithNotes(noteConfig(AUDIO_CONFIG), {
+        model: "saxby",
+        messages: [{ role: "user", content: [CLIP_A] }],
+    }, log);
+
+    assertEquals(entries[0].audioMoved, 1);
+});
+
 Deno.test("audio — nothing moved is logged as none", async () => {
     const cases = {
         "audio already first": [CLIP_A, words("transcribe this")],
