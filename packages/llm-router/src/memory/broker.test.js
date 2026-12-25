@@ -329,6 +329,99 @@ Deno.test("broker — ceiling_gib fills an unknown ceiling", async () => {
     assertStringIncludes(got.budget.ceilingSource, "memory.ceiling_gib");
 });
 
+//  A ceiling that cannot be one. The probe's own checks are the first
+//  guard; these hold the broker's, for a number that got past them.
+//  NaN, Infinity and 1.93e25 bytes each admitted a job of any size.
+const BROKEN_CEILINGS = [NaN, Infinity, 1.93e25, -Infinity, 0, -1];
+
+Deno.test("broker — a ceiling that cannot be one refuses jobs", async () => {
+    for (const ceilingBytes of BROKEN_CEILINGS) {
+        const { broker, sleeps, events } = harness({ ceilingBytes });
+
+        for (const gib of [1, 500]) {
+            const got = await reserve(broker, gib);
+
+            assertEquals(got.admitted, false);
+            assertEquals(got.budget.ceilingBytes, null);
+            assertEquals(got.budget.freeBytes, null);
+            assertStringIncludes(got.reason, "the memory ceiling is unknown");
+            assertStringIncludes(got.reason, "it came from fixture");
+        }
+
+        //  A config gap: refused at once, and the row says why.
+        assertEquals(sleeps, []);
+        assertEquals(kinds(events), ["job:refuse", "job:refuse"]);
+        assertEquals(events[0].budget.ceilingBytes, null);
+    }
+});
+
+Deno.test("broker — ceiling_gib does not fill in for a bad one", async () => {
+    //  memory.ceiling_gib stands in for a probe that cannot measure.
+    //  One that measured wrong is not that: with 96 GiB in the config
+    //  a job would run against a number nothing checked.
+    for (const ceilingBytes of BROKEN_CEILINGS) {
+        const { broker } = harness({
+            ceilingBytes,
+            config: {
+                memory: {
+                    margin_gib: 8,
+                    wait_timeout_s: 10,
+                    heartbeat_interval_s: 10,
+                    ceiling_gib: 96,
+                },
+            },
+        });
+
+        const got = await reserve(broker, 1);
+
+        assertEquals(got.admitted, false);
+        assertStringIncludes(got.reason, "it came from fixture");
+    }
+});
+
+Deno.test("broker — a ceiling_gib that cannot be one is unknown", async () => {
+    //  JSON reads 1e999 as Infinity, and the schema asks only for a
+    //  number above 0.
+    for (const ceilingGib of [Infinity, 65537]) {
+        const { broker, sleeps } = harness({
+            ceilingBytes: null,
+            config: {
+                memory: {
+                    margin_gib: 8,
+                    wait_timeout_s: 10,
+                    heartbeat_interval_s: 10,
+                    ceiling_gib: ceilingGib,
+                },
+            },
+        });
+
+        const got = await reserve(broker, 500);
+
+        assertEquals(got.admitted, false);
+        assertEquals(sleeps, []);
+        assertStringIncludes(got.reason, "the memory ceiling is unknown");
+        assertStringIncludes(got.reason, "it came from memory.ceiling_gib");
+    }
+});
+
+Deno.test("broker — a ceiling that cannot be one gates loads", async () => {
+    for (const ceilingBytes of BROKEN_CEILINGS) {
+        const { broker, events } = harness({ ceilingBytes });
+
+        //  No job is admitted against such a ceiling, so this one is
+        //  a wrapper registering again after saxbyd restarted.
+        await broker.reregister(job());
+
+        //  10 GiB by its size_gib. Against NaN or Infinity it "fits".
+        const got = await gate(broker, "voxtral:32k");
+
+        assertEquals(got.admitted, false);
+        assertEquals(kinds(events), ["job:reregister", "load:refuse"]);
+        assertStringIncludes(got.reason, "loading 'voxtral:32k' needs a");
+        assertStringIncludes(got.reason, "the memory ceiling is unknown");
+    }
+});
+
 Deno.test("broker — a backend that cannot answer refuses jobs", async () => {
     const { broker, setLoaded, sleeps } = harness();
 
