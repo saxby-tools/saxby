@@ -239,7 +239,9 @@ export const MemorySchema = v.strictObject({
         ),
         DEFAULT_HEARTBEAT_INTERVAL_S,
     ),
-    //  Used only when the memory probe cannot measure the ceiling.
+    //  Fills in when the memory probe cannot measure the ceiling. On
+    //  Linux it also lowers a measured one: the smaller of the two
+    //  counts, and it never raises one (router memory/ceiling.js).
     ceiling_gib: v.optional(SizeGibSchema),
 });
 
