@@ -536,12 +536,19 @@ block by hand.
 
 Known limits, all named in the report: a user who moves zones without
 saying so; half-hour offsets; a daylight saving change inside one
-conversation; any model but Gemma 4. Two of Saxby's own: a client
-that drops the oldest message from the history is treated as a new
-conversation, so every message gets that request's time; and a client
-that states the user's zone itself (Open WebUI puts the browser's
-zone in its prompt variables) is not read yet. That is a separate
-issue once a client sends it in a header.
+conversation; any model but Gemma 4.
+
+Three more are Saxby's own. A client that drops the oldest message
+from the history is treated as a new conversation, so every message
+gets that request's time. Two conversations that open with the same
+first message are one conversation to Saxby, which knows a
+conversation by that message and nothing else: a new chat that opens
+with "hello", three weeks after another one did, has that message
+stamped with the old date on its second turn, and can be told it
+resumed after 3 weeks away. And a client that states the user's zone
+itself (Open WebUI puts the browser's zone in its prompt variables)
+is not read yet. That is a separate issue once a client sends it in a
+header.
 
 "Any model but Gemma 4" has a number for one more model. On Dec. 25,
 2026, an audio model, Voxtral Mini 3B, was sent 20 short spoken
