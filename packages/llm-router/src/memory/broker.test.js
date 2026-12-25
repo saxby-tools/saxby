@@ -98,6 +98,12 @@ function harness(options = {}) {
         },
     };
 
+    //  An adapter for a backend with no runners to tell apart has no
+    //  such method at all.
+    if (options.noRunnerMethod) {
+        delete backend.fetchRunners;
+    }
+
     let probeReads = 0;
 
     const probe = {
@@ -1156,6 +1162,24 @@ Deno.test("mlx — a backend naming no runner is sized as before", async () => {
     assertEquals(budget.loadedBytes, gibToBytes(17));
     assertEquals(budget.freeBytes, gibToBytes(96 - 8 - 1 - 17));
     assertEquals(unsized, []);
+});
+
+Deno.test("mlx — an adapter with no runner method is as before", async () => {
+    //  The fixture's usual budget: 32 GiB free with Qwen loaded.
+    const { broker, sleeps } = harness({ noRunnerMethod: true });
+
+    const { budget, unsized } = await broker.snapshot();
+
+    assertEquals(budget.runnersError, null);
+    assertEquals(budget.unknowns, []);
+    assertEquals(budget.freeBytes, gibToBytes(32));
+    assertEquals(unsized, []);
+
+    //  Read as "names no runner", never as a read that failed.
+    const got = await reserve(broker, 1);
+
+    assert(got.admitted);
+    assertEquals(sleeps.length, 0);
 });
 
 Deno.test("mlx — the runner holding a model wins over its tag", async () => {
