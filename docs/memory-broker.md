@@ -794,7 +794,7 @@ the environment, so an MLX job sets it from `SAXBY_RESERVED_BYTES`
   which kind of number it reports. The check is not made at all on a
   backend that does not name the runner, such as Ollama before
   v0.40.0.
-  [Issue #45](https://github.com/saxby-tools/saxby/issues/45).
+  [Issue #102](https://github.com/saxby-tools/saxby/issues/102).
 - **A model outside the config has nowhere to carry a `size_gib`.**
   Jobs are refused while one is loaded on the MLX runner, until it
   unloads or is given a size. For a chat model that is a catalog
