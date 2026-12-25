@@ -256,7 +256,7 @@ Deno.test("amd — one unread device leaves the sum unknown", async () => {
 Deno.test("amd — an NVIDIA driver loaded later voids the chip", async () => {
     //  A hybrid laptop that started in integrated mode. The chip's
     //  120 GiB GTT would stand as the ceiling while the backend loads
-    //  on a far smaller NVIDIA card, and the config could not lower it.
+    //  on a far smaller NVIDIA card, and nothing would say so.
     const reading = await read({ card0: CHIP }, MEMINFO, NVIDIA_HERE);
 
     assertEquals(reading.ceilingBytes, null);
