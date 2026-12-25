@@ -58,8 +58,11 @@ const MLX_GAP = `what Ollama reports for that runner may be only ` +
  * @property {number | null} ceilingBytes
  * @property {string} ceilingSource
  * @property {boolean} [ceilingTransient] - True when the ceiling is
- *     unknown because one reading failed, so the refusal says to try
- *     again (ceiling.js).
+ *     unknown because one reading looked and failed, so the refusal
+ *     says to try again (ceiling.js).
+ * @property {boolean} [ceilingBlocked] - True when it is unknown
+ *     because a stuck program kept the probe from looking, so the
+ *     refusal says when it will be read again (ceiling.js).
  * @property {number} marginBytes
  * @property {ModelTerm[]} pinned
  * @property {ModelTerm[]} loaded - Not pinned.
@@ -163,10 +166,10 @@ function describeTargetGap(target) {
 //  and a loaded model the budget cannot count goes when the backend
 //  unloads it, so those are waited on.
 //
-//  A ceiling reading that failed this once is refused at once too,
-//  with the first kind: the probe has already tried twice, and the
-//  refusal says to try again where the other says the ceiling is
-//  unknown (ceiling.js).
+//  A ceiling reading that failed this once, or that a stuck program
+//  blocked, is refused at once too, with the first kind. The probe
+//  has tried what it can by then, and each gets a sentence of its
+//  own that says what to do (ceiling.js).
 function findConfigGaps(terms) {
     const gaps = [];
 
