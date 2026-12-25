@@ -98,54 +98,68 @@ which Node's own `fetch` sends from server code.
 [`routes/v1/chat.js`](../packages/llm-router/src/routes/v1/chat.js),
 once the guard has let it through:
 
-1. **Identify the client** from app headers or the `User-Agent`
+1. **Check the body**
+   ([`pipeline/body-check.js`](../packages/llm-router/src/pipeline/body-check.js)).
+   A body Saxby cannot read is refused with a 400 before anything
+   reads it, and the refusal is recorded.
+2. **Identify the client** from app headers or the `User-Agent`
    ([`log/client.js`](../packages/llm-router/src/log/client.js)).
-2. **Extract intent**
+3. **Extract intent**
    ([`pipeline/extract.js`](../packages/llm-router/src/pipeline/extract.js)).
    Intent comes from the last user message; weight comes from the whole
-   payload. Image and audio parts are counted, never stringified.
-3. **Resolve**
+   payload. Image and audio parts are counted, never stringified. The
+   time note, when it is on, is sized and added to the weight here
+   ([`pipeline/added-weight.js`](../packages/llm-router/src/pipeline/added-weight.js)),
+   so step 5 weighs the request as it will be sent.
+4. **Resolve**
    ([`pipeline/resolve.js`](../packages/llm-router/src/pipeline/resolve.js)).
    Tiers 1 and 2 are synchronous and cost microseconds. Tier 3 makes one
    embedding call, so it runs only when both abstain. Every tier that
    declines records why. A `client_routes` entry for the client from
-   step 1 answers between tiers 1 and 2 and ends routing there, with
+   step 2 answers between tiers 1 and 2 and ends routing there, with
    one model and no fallback.
-4. **Select.** The first candidate whose context window fits wins.
+5. **Select.** The first candidate whose context window fits wins.
    Requests nothing can serve are refused with a 400 here, without
    touching the backend.
-5. **Record.** The decision is queued for the log.
 6. **Gate** ([`memory/broker.js`](../packages/llm-router/src/memory/broker.js)).
    Only while a `saxby reserve` job holds memory, and only for a model
    that is not loaded: wait until it fits, or answer 503. With no job
    held this is one synchronous check. See
    [Memory broker](memory-broker.md).
-7. **Proxy.** The request goes upstream with only `Content-Type` and
+7. **Rewrite.** Only now is the body made what goes upstream: the
+   client's defaults, the `/command` strip, the model's
+   `system_prefix`, the time note and the audio move. A request
+   stopped at step 5 or 6 is never rewritten.
+8. **Record.** The decision is queued for the log, with what step 7
+   added. A request stopped at step 1, 5 or 6 is recorded as it stops,
+   with nothing added.
+9. **Proxy.** The request goes upstream with only `Content-Type` and
    `Authorization`, asking the backend to report token usage.
-8. **Observe**
-   ([`observability/stream.js`](../packages/llm-router/src/observability/stream.js)).
-   Each chunk is passed to the client first and inspected second, so
-   watching the stream never delays it. Time to first byte and token
-   counts are read on the way past.
-9. **Complete.** When the stream ends, the log row is updated with
-   the outcome and timings.
+10. **Observe**
+    ([`observability/stream.js`](../packages/llm-router/src/observability/stream.js)).
+    Each chunk is passed to the client first and inspected second, so
+    watching the stream never delays it. Time to first byte and token
+    counts are read on the way past.
+11. **Complete.** When the stream ends, the log row is updated with
+    the outcome and timings.
 
-`saxby/<model>` and other model names skip steps 2 to 4 but are still
+`saxby/<model>` and other model names skip steps 3 to 5 but are still
 recorded, as `bypass` and `raw`.
 
-In all three modes, the last change made to the body before step 5 is
-to move each message's audio parts ahead of its other parts
+In all three modes, the last change step 7 makes to the body is to
+move each message's audio parts ahead of its other parts
 ([`pipeline/audio-first.js`](../packages/llm-router/src/pipeline/audio-first.js)).
 It runs after the `/command` strip, the catalog's `system_prefix` and
 the time note, so nothing can put text back in front of a clip.
-[Routing](routing.md#audio-goes-first) has the reason.
+[Routing](routing.md#audio-goes-first) has the reason. No other route
+rewrites a body.
 
 ## The other routes
 
 | Route                    | What it does                                       |
 | ------------------------ | -------------------------------------------------- |
 | `GET /v1/models`         | Lists `saxby` and `saxby/<model>`                  |
-| `POST /saxby/v1/explain` | Runs steps 1 to 4 only; returns the decision       |
+| `POST /saxby/v1/explain` | Runs steps 1 to 5 only; returns the decision       |
 | `GET /saxby/v1/status`   | Instance, port, pid and version                    |
 | `/saxby/v1/reservations` | The memory broker's API, for `saxby reserve`       |
 | anything else            | Proxied to the backend unchanged, minus management |
@@ -169,9 +183,11 @@ body names ([Memory broker](memory-broker.md#which-paths-are-gated)).
 through Deno's built-in `node:sqlite`, so there is no dependency and
 nothing that complicates cross-compiling.
 
-**Two-phase.** A row is inserted when the decision is made and
-updated when the response finishes. A row that never got its update
-is a request that never finished, which is worth counting.
+**Two-phase.** A row is inserted when the request goes upstream, or
+when Saxby stops it, and updated when the response finishes. A row
+that never got its update is a request that never finished, which is
+worth counting. A request waiting at the memory gate has no row until
+the gate answers; its wait is a row in `memory_events` meanwhile.
 
 **Off the request path.** `DatabaseSync` is synchronous, so writes
 are queued and flushed in batches — every 50 rows or 500 ms,
