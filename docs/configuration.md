@@ -219,14 +219,16 @@ loaded. `size_gib` is a floor: a loaded model is counted at the
 larger of what the backend reports and this number.
 
 **A model on Ollama's MLX runner needs `size_gib` if you use
-`saxby reserve`.** For such a model Ollama reports what the runner
-holds when it is asked, which is the weights after a load and grows
-with every conversation. That is not a size, so with no `size_gib`
-the model's size is unknown, and jobs are refused while it is pinned
-or loaded. Set it to the most the model holds at the context length
-it is loaded with. `config generate` cannot work that number out and
-writes none; it names the models that need one in the comment above
-the catalog, and saxbyd names them at boot. See
+`saxby reserve`.** For such a model stock Ollama reports the runner's
+last reading of what it holds, which is the weights after a load and
+grows with every conversation. Some builds report the larger of that
+and a prediction instead, and nothing in the API says which. Saxby
+takes neither for a size, so with no `size_gib` the model's size is
+unknown, and jobs are refused while it is pinned or loaded. Set it to
+the most the model holds at the context length it is loaded with.
+`config generate` cannot work that number out and writes none; it
+names the models that need one in the comment above the catalog, and
+saxbyd names them at boot. See
 [Memory broker](memory-broker.md#the-budget).
 
 ## Capability tags
@@ -385,7 +387,9 @@ The active profile's model is pinned for the memory broker without
 being asked, since Tier 3 loads it. A profile may carry `size_gib`
 like a catalog entry, and an embedder on Ollama's MLX runner needs
 it for the same reason a catalog model does
-([The catalog](#the-catalog)).
+([The catalog](#the-catalog)). A profile that is not the active one
+is not pinned, but its `size_gib` still counts while its model is
+loaded.
 
 ## Message prefix
 
