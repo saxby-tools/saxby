@@ -394,13 +394,21 @@ export const VIEWS = `
     GROUP BY tier
     ORDER BY requests DESC;
 
+    --  requests counts every row, bypass and raw included: they are
+    --  traffic. avg_est_tokens averages only the rows that were
+    --  estimated. A bypass or raw row is never estimated, so its
+    --  est_tokens is 0, and averaging those in read a client's prompts
+    --  as smaller the more of its requests named a model. NULL means
+    --  none of the client's rows was estimated, which is not 0.
     DROP VIEW IF EXISTS v_client_mix;
     CREATE VIEW v_client_mix AS
     SELECT
         client_id,
         client_signature,
         COUNT(*)                AS requests,
-        ROUND(AVG(est_tokens))  AS avg_est_tokens,
+        ROUND(AVG(
+            CASE WHEN tier NOT IN ('bypass', 'raw') THEN est_tokens END
+        ))                      AS avg_est_tokens,
         SUM(CASE WHEN tier = 'fallback' THEN 1 ELSE 0 END) AS fell_back
     FROM decision_log
     GROUP BY client_id, client_signature
