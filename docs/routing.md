@@ -135,10 +135,12 @@ to turn it off.
 After a tier picks its candidates, Saxby checks that the request
 fits. It estimates the size of the **whole** request — system prompt
 and every earlier turn, not just the last message — at roughly four
-characters per token, with code charged at a denser rate. The tool
-schemas sent with the request and the tool calls on earlier assistant
-turns are JSON, so they count at the code rate too. Any candidate
-whose `max_context` is smaller is skipped, with the reason recorded.
+characters per token. Code blocks in the last user message are
+charged at a denser rate, three characters per token. Earlier turns
+count at four whatever they hold. The tool schemas sent with the
+request and the tool calls on earlier assistant turns are JSON, so
+they count at the code rate too. Any candidate whose `max_context` is
+smaller is skipped, with the reason recorded.
 
 If every candidate is too small, Saxby falls back to the global
 default, but only if it fits and meets any requirement. Otherwise it
@@ -146,8 +148,22 @@ uses the capable model with the largest context window. If no model
 in the catalog can take the request, it refuses with the size it
 needed and the largest window available.
 
-Images and audio are counted in the request but do not yet add to
-its size.
+The estimate reads three things: the text of every message, the
+`tools` array, and the name and arguments of every tool call. Nothing
+else adds to it:
+
+- Images and audio are counted in the request but do not yet add to
+  its size.
+- No other field of a message is read, such as reasoning text a
+  client sends back with an earlier turn.
+- The estimate is made before Saxby adds a model's `system_prefix` or
+  the [time note](configuration.md#message-prefix), so neither is in
+  it.
+- The backend wraps the request in its own chat template, which adds
+  tokens Saxby never sees.
+
+[Checking the estimate](#checking-the-estimate) shows how close it
+runs on your own traffic.
 
 ## Seeing why
 
@@ -190,6 +206,73 @@ For many prompts at once, `saxby probe` prints Tier 3 scores and
 margins for a list of prompts. Running the daemon with `--trace`
 prints every decision and every abstention reason as requests arrive.
 Every decision is also stored in the instance's decision log.
+
+## In the decision log
+
+Every chat request is one row in the `decision_log` table. The tiers
+read the last user message and the fit check weighs the whole
+request, so some columns describe one and some the other:
+
+| Column                               | Describes                                                   |
+| ------------------------------------ | ----------------------------------------------------------- |
+| `tags`                               | The last user message, plus `stream: false` on the request  |
+| `features`, `histogram`              | The last user message                                       |
+| `lines`, `code_ratio`                | The last user message                                       |
+| `confidence`                         | The last user message: Tier 3's best score, when it ran     |
+| `prompt_hash`, `prompt`              | The last user message                                       |
+| `chars`                              | The text of every message, and nothing else                 |
+| `est_tokens`                         | The whole request: message text, `tools` and tool calls     |
+| `prompt_tokens`, `completion_tokens` | The backend's own count: the prompt it built, and its reply |
+
+So `chars` and `lines` do not go together. A one-line question at the
+end of a long conversation has 1 in `lines` and tens of thousands in
+`chars`. Tool JSON is not text, so it is in `est_tokens` and not in
+`chars`, and a request with many tools can show an estimate larger
+than its `chars`. What the estimate leaves out is listed under
+[Fitting the context window](#fitting-the-context-window). The last
+user message is measured and hashed after a Tier 1 `/command` is
+removed.
+
+A request for `saxby/<model>`, or for any other model by name, is
+never read. Its row, tier `bypass` or `raw`, holds zeros and empty
+values in every column above, except the backend's two counts and
+`prompt_hash`, which is the hash of an empty prompt.
+
+### Checking the estimate
+
+`est_tokens` is Saxby's guess, made before the request is sent.
+`prompt_tokens` is what the backend counted afterward. The
+`v_token_estimate` view divides the first by the second, for every
+routed request the backend counted:
+
+```bash
+sqlite3 -header -column ~/.config/saxby/decision-log.db \
+    "SELECT * FROM v_token_estimate;"
+```
+
+Each row is one client, in one month, at one prompt size:
+
+| Column                                | Meaning                                                              |
+| ------------------------------------- | -------------------------------------------------------------------- |
+| `month`                               | From `received_at`, in UTC                                           |
+| `client_id`, `client_signature`       | The client, as the log names it                                      |
+| `prompt_size`                         | By the backend's count: `<1k`, `1k-10k`, `10k-50k` or `50k+` tokens  |
+| `requests`                            | How many requests the row adds up                                    |
+| `avg_ratio`, `min_ratio`, `max_ratio` | `est_tokens` divided by `prompt_tokens`                              |
+| `under`                               | Requests whose estimate was lower than the count                     |
+| `worst_gap`                           | The most tokens one estimate fell short by; negative if all ran over |
+
+A ratio of 1 is an exact estimate. Above 1, Saxby guessed high, which
+can send a request to a larger model than it needed. Below 1 is the
+unsafe side: the fit check passed a number smaller than the prompt.
+Read `min_ratio` and `worst_gap` before `avg_ratio`. A good average
+can hide a few requests that ran far under.
+
+`bypass` and `raw` rows are left out, since they are never
+estimated. The view is split by month because the log does not record
+which version of Saxby wrote a row. A fix, or a client that changed
+what it sends, shows up as a change from one month to the next. One
+average over every row would blur it.
 
 ## Examples
 
