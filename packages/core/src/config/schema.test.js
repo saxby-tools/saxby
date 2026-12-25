@@ -1,5 +1,9 @@
 import { assert, assertEquals, assertThrows } from "@std/assert";
-import { hostTimeZone, validateConfig } from "./schema.js";
+import {
+    describeCatalogEmbedders,
+    hostTimeZone,
+    validateConfig,
+} from "./schema.js";
 
 function config(overrides = {}) {
     return {
@@ -505,7 +509,8 @@ Deno.test("config — a route to a missing model names both", () => {
 //  The catalog is the only check on a route's model. A profile may
 //  name any model, and `config generate` offers every one for it, so
 //  a profile that names this model does not make the route wrong.
-//  Keeping embedders out of the catalog is a rule nothing here checks.
+//  Keeping embedders out of the catalog is a warning, not a refusal
+//  (describeCatalogEmbedders, below).
 Deno.test("config — a route may name a model a profile also names", () => {
     const parsed = validateConfig(config({
         semantic: {
@@ -659,4 +664,101 @@ Deno.test("config — a misspelled message_prefix field is named", () => {
     );
 
     assert(message.includes("unknown field 'message_prefix.time_zone'"));
+});
+
+//  =====================================================================
+//  An embedder in the catalog
+//  =====================================================================
+//  A catalog model can be sent a chat request, and an embedding model
+//  cannot answer one. The only place a config says a model is an
+//  embedder is a semantic profile, so a model named both there and in
+//  the catalog is warned about. A warning, not an error: a config
+//  that ran before an upgrade must still run after it.
+
+function embedderConfig(profiles, catalog = {}) {
+    return validateConfig(config({
+        catalog: {
+            "model-a": { name: "model-a", max_context: 4096 },
+            ...catalog,
+        },
+        semantic: { active: Object.keys(profiles)[0], profiles },
+    }));
+}
+
+const EMBEDDER = { name: "embed-model", max_context: 8192 };
+
+Deno.test("embedder — a config with no Tier 3 has nothing to warn of", () => {
+    assertEquals(describeCatalogEmbedders(validateConfig(config())), []);
+});
+
+Deno.test("embedder — one outside the catalog is as it should be", () => {
+    const parsed = embedderConfig({
+        real: { model: "embed-model", dim: 3, threshold: 0.6 },
+    });
+
+    assertEquals(describeCatalogEmbedders(parsed), []);
+});
+
+Deno.test("embedder — one in the catalog still passes validation", () => {
+    const parsed = embedderConfig(
+        { real: { model: "embed-model", dim: 3, threshold: 0.6 } },
+        { "embed-model": EMBEDDER },
+    );
+
+    assert(Object.hasOwn(parsed.catalog, "embed-model"));
+});
+
+Deno.test("embedder — one in the catalog is named, with the reason", () => {
+    const parsed = embedderConfig(
+        { real: { model: "embed-model", dim: 3, threshold: 0.6 } },
+        { "embed-model": EMBEDDER },
+    );
+
+    const warnings = describeCatalogEmbedders(parsed);
+
+    assertEquals(warnings.length, 1);
+    assert(warnings[0].includes("Catalog model 'embed-model'"));
+    assert(warnings[0].includes("semantic.profiles.real"));
+    assert(warnings[0].includes("cannot answer a chat request"));
+});
+
+Deno.test("embedder — a profile that is not active counts too", () => {
+    const parsed = embedderConfig(
+        {
+            real: { model: "other-embedder", dim: 3, threshold: 0.6 },
+            spare: { model: "embed-model", dim: 3, threshold: 0.6 },
+        },
+        { "embed-model": EMBEDDER },
+    );
+
+    const warnings = describeCatalogEmbedders(parsed);
+
+    assertEquals(warnings.length, 1);
+    assert(warnings[0].includes("semantic.profiles.spare"));
+});
+
+Deno.test("embedder — two profiles on one model are one warning", () => {
+    const parsed = embedderConfig(
+        {
+            strict: { model: "embed-model", dim: 3, threshold: 0.8 },
+            loose: { model: "embed-model", dim: 3, threshold: 0.5 },
+        },
+        { "embed-model": EMBEDDER },
+    );
+
+    const warnings = describeCatalogEmbedders(parsed);
+
+    assertEquals(warnings.length, 1);
+    assert(warnings[0].includes("semantic.profiles.strict"));
+    assert(warnings[0].includes("semantic.profiles.loose"));
+});
+
+//  A profile's model is its author's text. `toString` is a key every
+//  plain object answers to, and it is not a catalog model.
+Deno.test("embedder — a built-in's name is not a catalog model", () => {
+    const parsed = embedderConfig({
+        real: { model: "toString", dim: 3, threshold: 0.6 },
+    });
+
+    assertEquals(describeCatalogEmbedders(parsed), []);
 });
