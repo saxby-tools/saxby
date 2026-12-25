@@ -352,8 +352,12 @@ export class OllamaAdapter {
                 signal: AbortSignal.timeout(RUNNERS_TIMEOUT_MS),
             });
         } catch (err) {
+            //  Names the call, as the HTTP error below does: /api/ps
+            //  can answer while this one times out, and the reason
+            //  must say which of the two did not.
             throw new Error(
-                `Could not reach Ollama at ${url}: ${describeFetchError(err)}`,
+                `Could not reach Ollama at ${url} for /api/tags: ` +
+                    describeFetchError(err),
             );
         }
 
