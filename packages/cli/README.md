@@ -21,6 +21,11 @@ Release binaries, a Homebrew tap, an AUR package and a Docker image
 are listed in
 [Getting started](https://github.com/saxby-tools/saxby/blob/main/docs/getting-started.md).
 
+`saxby service install` needs a compiled `saxbyd`: one from a
+release, Homebrew or the AUR. It refuses a `saxbyd` that came from
+`deno install`, since that file is a script that runs `deno`, and a
+service may not find `deno` on its `PATH`.
+
 ## Example
 
 Write a config from the models your backend has, then run the daemon
