@@ -70,9 +70,9 @@
 //  `ceilingBlocked`: the card was not looked at. Before this rule a
 //  fresh nvidia-smi was started at every reading and might have
 //  answered, so the broker must not treat "did not look" as it treats
-//  "looked and failed": it does not let memory.ceiling_gib stand in
-//  for a blocked reading, except held to a total measured earlier
-//  (router memory/ceiling.js).
+//  "looked and failed": nothing stands in for a blocked reading, not
+//  memory.ceiling_gib and not a total measured earlier, which may be
+//  another card's (router memory/ceiling.js).
 //
 //  ONE MORE TRY. A run that gives no answer in time, or exits with an
 //  error, is run once more inside the same reading: a card woken from
