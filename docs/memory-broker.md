@@ -250,14 +250,14 @@ Each state below can turn away a job or a load that releases through
 v0.9.10 let in. Three give a reason of their own. Three show only in
 the arithmetic, so the table says where to look.
 
-| State                                                                                            | Turned away                                           | What the reason says                                                                                                                                                                   |
-| ------------------------------------------------------------------------------------------------ | ----------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| The ceiling handed over cannot be one                                                            | Every job, at once, and every load that is not pinned | `the memory ceiling is unknown: a ceiling of … bytes …; it came from …`. It does not name `memory.ceiling_gib`, which is not used in its place                                         |
-| A pinned model has no known size, and a request names it while a job holds memory                | That request, at once                                 | `'x' is pinned, but no space is held for it: …`, then the fix                                                                                                                          |
-| The budget is over, and a request names a pinned model that is not loaded                        | That request, after the wait                          | `'x' is pinned, but the budget is over by N GiB, so its space is not free; …`, then the arithmetic                                                                                     |
-| A pinned name is on two rows of `/api/ps`                                                        | A job or load that fit when one row was counted       | The arithmetic only. `pinned` holds the largest row and `loaded` each further one. Both rows are in `GET /saxby/v1/reservations`                                                       |
-| A `size_gib` sits under another spelling of a model that is loaded, loading or pinned            | A job or load that fit at the backend's number        | The arithmetic only. The model counts at the `size_gib`, and its entry in `pinned` or `loaded` reads `"source": "size_gib"`. The other spelling is named only when the size is unknown |
-| The active embedder is also a catalog key, and the catalog's `size_gib` is the larger of the two | A job or load that fit at the profile's `size_gib`    | The arithmetic only. `pinned` counts the larger, and the embedder's entry reads `"source": "size_gib"`                                                                                 |
+| State                                                                                              | Turned away                                           | What the reason says                                                                                                                                                                                                                             |
+| -------------------------------------------------------------------------------------------------- | ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| The ceiling handed over cannot be one                                                              | Every job, at once, and every load that is not pinned | `the memory ceiling is unknown: a ceiling of … bytes …; it came from …`, naming whichever gave the number, the probe's setting or `memory.ceiling_gib`. It does not say that a bad number from the probe is not replaced by `memory.ceiling_gib` |
+| A pinned model has no known size, and a request names it while a job holds memory                  | That request, at once                                 | `'x' is pinned, but no space is held for it: …`, then the fix                                                                                                                                                                                    |
+| The budget is over, and a request names a pinned model that is not loaded while a job holds memory | That request, after the wait                          | `'x' is pinned, but the budget is over by N GiB, so its space is not free; …`, then the arithmetic. `by at least N GiB` when a term is unknown, with the known terms and then the unknown one                                                    |
+| A pinned name is on two rows of `/api/ps`                                                          | A job or load that fit when one row was counted       | The arithmetic only. `pinned` holds the largest row and `loaded` each further one. Both rows are in `GET /saxby/v1/reservations`                                                                                                                 |
+| A `size_gib` sits under another spelling of a model that is loaded, loading or pinned              | A job or load that fit at the backend's number        | The arithmetic only. The model counts at the `size_gib`, and its entry in `pinned` or `loaded` reads `"source": "size_gib"`. The other spelling is named only when the size is unknown                                                           |
+| The active embedder is also a catalog key, and the catalog's `size_gib` is the larger of the two   | A job or load that fit at the profile's `size_gib`    | The arithmetic only. `pinned` counts the larger, and the embedder's entry reads `"source": "size_gib"`                                                                                                                                           |
 
 The current budget, in bytes:
 
@@ -423,15 +423,20 @@ still load that way beside a running job ([Limits](#limits)).
 
 **A pinned model's space is held only while the budget is not over.**
 `free` already has every pinned model taken out. So when `free` is
-below 0, that much of what is counted is not there. Three things put
-it there while a job runs:
+below 0, that much of what is counted is not there. A new job is
+admitted only when it fits, so the budget goes over only when a term
+rises, or the ceiling falls, after that. While a job runs, any of
+these does it:
 
-- a saved config pins a model, or raises a `size_gib`, under a job
-  that was admitted before
+- a saved config pins a model, or raises a `size_gib`
 - a job registers again after saxbyd restarts, beside a model that
   loaded while no job was known
+- a client that skips Saxby loads a model straight through Ollama
 - a loaded model is reported larger than it was counted at when the
-  job was admitted
+  job was admitted. For a pinned model the larger size is remembered,
+  so it still counts once the model has unloaded
+- the measured ceiling drops, as when `iogpu.wired_limit_mb` is
+  lowered
 
 A request for a pinned model that is not loaded then waits, up to
 `memory.wait_timeout_s`, for a job to end or a model to unload, and
@@ -441,10 +446,57 @@ gets the 503 if neither happens:
 Saxby is holding GPU memory for a running job: waited 120 s; 'gemma4:31b' is pinned, but the budget is over by 23.0 GiB, so its space is not free; -23.0 GiB free (ceiling 96.0 GiB - margin 8.0 GiB - pinned 51.0 GiB - loaded 0.0 GiB - reserved 60.0 GiB)
 ```
 
-A pinned model that is already loaded still passes, since it holds
-its memory. With `free` at 0 or more a pinned model passes at once,
-and so it does while the budget is unknown, where nothing says it is
-over.
+An overrun too small to show in GiB is given in bytes, as is `free`
+below 0: "over by 1 byte ... -1 byte free".
+
+**The terms that are known decide whether the budget is over.** When
+one term cannot be known, `free` is unknown. The rest can still add
+up to more than fits, and an unknown term is a model or a load, so it
+can only add to them. The broker sums what it does know. If that
+alone is over, the load keeps waiting, and the reason gives the
+figure as a least, then the terms it comes from, then what is
+unknown:
+
+```
+Saxby is holding GPU memory for a running job: waited 120 s; 'gemma4:31b' is pinned, but the budget is over by at least 23.0 GiB, so its space is not free; that counts only what is known (ceiling 96.0 GiB - margin 8.0 GiB - pinned 51.0 GiB - loaded 0.0 GiB - reserved 60.0 GiB), and free memory is unknown: the backend could not say what is loaded: Could not reach Ollama at http://127.0.0.1:11434: Connection refused (os error 61)
+```
+
+So one read of the backend that fails in the middle of a wait does
+not end the wait. It does not run the other way: a term that is
+missing is not counted as anything. If what is known fits, a pinned
+model of known size passes at once, whatever is unknown, and with no
+ceiling at all nothing is called over. One overrun goes unseen that
+way. When the backend cannot say what is loaded, the loaded models
+are out of the sum for that poll, so an overrun that only they make
+is missed, and the load goes through.
+
+A pinned model that is already loaded always passes, since it holds
+its memory.
+
+**If a pinned model gets this 503.** While a job holds a reservation
+and the budget is over, by even one byte, a request for a pinned
+model that is not loaded waits and then gets the 503, on every try,
+until the job ends or the budget fits again. A job that itself needs
+that model gets the 503 on each try too. It can stall that way: it
+cannot finish without the model, and the model cannot load until it
+finishes.
+
+To get out of it, read `GET /saxby/v1/reservations` for the term that
+is larger than you expect. Unload a model that does not need to be
+loaded, with `ollama stop <model>`, or end the job. With no job held
+nothing is checked.
+
+To stay out of it:
+
+- Load the pinned models a job needs before you start the job, and
+  keep them loaded. A loaded model always passes.
+- Set each pinned model's `size_gib` to its size at the largest
+  context it is loaded with. A job is then admitted against the real
+  number, not one the model outgrows while the job runs.
+- Do not pin a model, or raise a `size_gib`, in the config while a
+  job runs.
+- Point every client at Saxby, so no model loads beside a job unseen
+  ([Limits](#limits)).
 
 With no job held, requests are not checked, so the model loads. Its
 size is recorded the next time the broker reads what the backend
