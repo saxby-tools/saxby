@@ -80,9 +80,12 @@
 //                    GTT cannot be checked, and is not trusted.
 //
 //  Devices of other vendors, such as an Intel card0 beside an AMD
-//  card1, are skipped by the PCI vendor id. The probe is picked only
-//  where some device has AMD's id (probes/detect.js), checked once,
-//  when it is picked.
+//  card1, are skipped by the PCI vendor id. So is a card with no
+//  vendor file, which is no PCI device. A card whose vendor file
+//  cannot be read is not skipped: it might be a second AMD device,
+//  so the whole reading is unknown. The probe is picked only where
+//  some device has AMD's id (probes/detect.js), checked once, when it
+//  is picked.
 //
 //  AN NVIDIA DRIVER THAT LOADS LATER. The registry tries the NVIDIA
 //  probe first, but only once. Take a machine with an AMD chip and an
@@ -98,6 +101,7 @@
 import { BYTES_PER_GIB, formatGib } from "../units.js";
 import { MAX_CARD_BYTES, parseCount, quote } from "./count.js";
 import {
+    describeVendorError,
     devicePath,
     DRM_PATH,
     isAmdVendor,
@@ -139,13 +143,22 @@ async function listDrmNames(path) {
     return names;
 }
 
-async function isAmdCard(card, readText) {
+/**
+ * Whether a card is AMD's. A card with no vendor file is no PCI
+ * device, and so not AMD's. One whose vendor file cannot be read
+ * might be: `problem` says why it could not be told.
+ * @returns {Promise<{ amd: boolean, problem: string | null }>}
+ */
+async function readVendor(card, readText) {
+    let text;
+
     try {
-        return isAmdVendor(await readText(vendorPath(card)));
-    } catch {
-        //  No vendor file, so not a PCI device and not an AMD one.
-        return false;
+        text = await readText(vendorPath(card));
+    } catch (err) {
+        return { amd: false, problem: describeVendorError(card, err) };
     }
+
+    return { amd: isAmdVendor(text), problem: null };
 }
 
 function describeReadError(path, err) {
@@ -527,7 +540,18 @@ export class AmdMemoryProbe {
         const devices = [];
 
         for (const card of listCards(names)) {
-            if (!await isAmdCard(card, readText)) {
+            const vendor = await readVendor(card, readText);
+
+            //  An unread card might be a second AMD device, and two
+            //  devices are an unknown. Skipping it would be a guess.
+            if (vendor.problem !== null) {
+                return unknown(
+                    `${vendor.problem}, so Saxby cannot tell whether ` +
+                        `${card} is an AMD device`,
+                );
+            }
+
+            if (!vendor.amd) {
                 continue;
             }
 

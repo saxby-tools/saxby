@@ -184,6 +184,34 @@ Deno.test("amd — an Intel card0 is skipped for the AMD card1", async () => {
     assertEquals(reading.ceilingSource, "amdgpu card1 mem_info_vram_total");
 });
 
+Deno.test("amd — a card with no vendor file is skipped", async () => {
+    //  A device that is not on the PCI bus has no vendor file.
+    const reading = await read({ card0: {}, card1: CARD });
+
+    assertEquals(reading.ceilingBytes, 24 * GIB);
+    assertEquals(reading.ceilingSource, "amdgpu card1 mem_info_vram_total");
+});
+
+Deno.test("amd — a card whose vendor can't be read is no skip", async () => {
+    //  It might be a second AMD device: here it is the card, and the
+    //  chip's GTT alone would have stood as the ceiling.
+    const reading = await read({
+        card0: CHIP,
+        card1: { ...CARD, vendor: new Deno.errors.PermissionDenied("no") },
+    });
+
+    assertEquals(reading.ceilingBytes, null);
+    assertEquals(reading.usedBytes, null);
+    assertStringIncludes(
+        reading.ceilingSource,
+        "/sys/class/drm/card1/device/vendor could not be read",
+    );
+    assertStringIncludes(
+        reading.ceilingSource,
+        "cannot tell whether card1 is an AMD device",
+    );
+});
+
 Deno.test("amd — a vendor id in capitals is still AMD's", async () => {
     const reading = await read({ card0: { ...CARD, vendor: "0X1002\n" } });
 
