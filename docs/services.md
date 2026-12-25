@@ -117,10 +117,13 @@ ln -s "/home/you/it's here/saxbyd" ~/.local/bin/saxbyd
 saxby service install --bin ~/.local/bin/saxbyd
 ```
 
-The rule is not in systemd's man pages. It was read in systemd's
-source at version 257. Through v0.9.10 install wrote the unit for
-such a path and systemd refused it. `XDG_CONFIG_HOME` may hold any of
-these characters.
+systemd's man pages give part of this rule. systemd.service(5) says
+"control characters are not allowed" in the command a service runs.
+The quotes and the backslash are not in the man pages. That part, and
+that DEL is refused as well, was read in systemd's source at version
+257. Through v0.9.10 install wrote the unit for such a path and
+systemd refused it. `XDG_CONFIG_HOME` may hold any of these
+characters.
 
 On macOS, the service file and the logs live under your home folder,
 so the `saxby service` commands need `HOME` and stop with a message
