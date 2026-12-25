@@ -39,6 +39,7 @@ import { watchConfig } from "./config/watch.js";
 import { openDecisionLog } from "./log/db.js";
 import { createBroker } from "./memory/broker.js";
 import { describeLoadedGap, describePinnedGap } from "./memory/budget.js";
+import { describeBootCeiling } from "./memory/ceiling.js";
 import { isProcessAlive } from "./memory/liveness.js";
 import { announceNeighbours } from "./memory/neighbours.js";
 import { createSizeCache } from "./memory/sizes.js";
@@ -227,7 +228,10 @@ function isUnsizedAtRest(entry) {
  * default, and on a Linux box with no one card or chip Saxby can
  * read, it is the normal state, and it only matters to someone about
  * to run `saxby reserve`. A backend that did not answer is noted too;
- * it is read again at every request.
+ * it is read again at every request. So is a ceiling reading that
+ * failed this once, as when nvidia-smi gives no answer: that line
+ * asks for no setting, since the next reading may work
+ * (memory/ceiling.js).
  *
  * A model on Ollama's MLX runner with no size_gib gets the same two
  * kinds of line. Pinned or loaded, it is refusing jobs now and is
@@ -238,13 +242,8 @@ function isUnsizedAtRest(entry) {
 async function announceBroker(broker) {
     const { budget, unsized } = await broker.snapshot();
 
-    const ceiling = budget.ceilingBytes === null
-        ? `unknown (${budget.ceilingSource}); set memory.ceiling_gib ` +
-            `before using saxby reserve`
-        : `${formatGib(budget.ceilingBytes)} (${budget.ceilingSource})`;
-
     console.log(
-        `🧮 Memory broker: ceiling ${ceiling}, ` +
+        `🧮 Memory broker: ceiling ${describeBootCeiling(budget)}, ` +
             `margin ${formatGib(budget.marginBytes)}`,
     );
 
