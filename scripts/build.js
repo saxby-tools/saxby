@@ -23,9 +23,10 @@
 //  broker needs, each by absolute path and per OS (SAXBYD_RUN below):
 //  a bug in request handling cannot launch anything else, and a
 //  changed PATH cannot swap one out. The CLI runs osascript,
-//  launchctl, systemctl, sysctl and the jobs `saxby reserve` wraps, so
-//  it gets --allow-run whole, and reads the uid to address the user's
-//  launchd domain.
+//  launchctl, systemctl, systemd-run, sysctl, nvidia-smi and the jobs
+//  `saxby reserve` wraps, so it gets --allow-run whole. It reads the
+//  uid to address the user's launchd domain and, on Linux, to find
+//  the systemd user manager's cgroup.
 //
 //  `deno compile` IGNORES the "unstable" list in deno.json, and an
 //  explicit --unstable-no-legacy-abort is accepted but has no effect
