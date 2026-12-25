@@ -128,8 +128,8 @@ export function estimatePrefixTokens(config, model) {
 /**
  * What extractIntent read, with `tokens` more on its estimate. Always
  * a new object: the extraction it was given is left as it was, so the
- * size the fit check weighed and the size the row holds can both be
- * kept. `chars` is not changed. It counts the text the client sent.
+ * size the fit check was handed and the size the row holds can both
+ * be kept. `chars` is not changed. It counts the text the client sent.
  *
  * @param {Object} extracted - from extractIntent
  * @param {number} tokens - whole tokens to add
