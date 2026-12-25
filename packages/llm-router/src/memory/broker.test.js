@@ -2199,20 +2199,22 @@ Deno.test("case — a larger report still wins over the floor", async () => {
 Deno.test("case — the largest floor of any spelling counts", async () => {
     //  Two entries Ollama reads as one model. Whichever spelling the
     //  backend lists, the row is never counted below the larger.
-    for (const name of [CASED, LISTED, SHOUTED]) {
-        const { broker } = harness({
-            config: {
-                catalog: {
-                    [CASED]: { pinned: false, size_gib: 10 },
-                    [SHOUTED]: { pinned: false, size_gib: 30 },
-                },
-            },
-            loaded: [{ name, bytes: gibToBytes(5) }],
-        });
+    //  In both orders the catalog can hold them, so neither the first
+    //  entry read nor the last is what wins.
+    const small = [CASED, { pinned: false, size_gib: 10 }];
+    const large = [SHOUTED, { pinned: false, size_gib: 30 }];
 
-        const { budget } = await broker.snapshot();
+    for (const entries of bothOrders(small, large)) {
+        for (const name of [CASED, LISTED, SHOUTED]) {
+            const { broker } = harness({
+                config: { catalog: Object.fromEntries(entries) },
+                loaded: [{ name, bytes: gibToBytes(5) }],
+            });
 
-        assertEquals(budget.loadedBytes, gibToBytes(30));
+            const { budget } = await broker.snapshot();
+
+            assertEquals(budget.loadedBytes, gibToBytes(30));
+        }
     }
 });
 
@@ -2382,7 +2384,11 @@ Deno.test("case — a model loaded in another case is still gated", async () => 
 });
 
 Deno.test("case — a reload reads the floors again", async () => {
-    const { broker } = caseHarness({}, [listedRow(17)]);
+    const control = caseHarness({}, [listedRow(17)], {
+        sizes: remembered(LISTED, 17),
+    });
+
+    const { broker } = control;
 
     assertEquals((await broker.snapshot()).budget.loadedBytes, gibToBytes(17));
 
@@ -2394,7 +2400,81 @@ Deno.test("case — a reload reads the floors again", async () => {
 
     broker.reconfigure(next);
 
+    //  The loaded row's floor...
     assertEquals((await broker.snapshot()).budget.loadedBytes, gibToBytes(44));
+
+    //  ...and, once it has unloaded, the floor of a load noted by name.
+    control.setLoaded([]);
+    track(broker, LISTED);
+
+    assertEquals((await broker.snapshot()).holds[0].bytes, gibToBytes(44));
+});
+
+Deno.test("case — the embedder's profile floors a load by name", async () => {
+    //  The active embedder is pinned by its profile, 1 GiB, and is
+    //  asked for here in another case, so it is a load like any
+    //  other. Seen loaded at half a GiB under that spelling, it is
+    //  held at the profile's 1.
+    const SHOUTED_EMBEDDER = "BGE-M3:latest";
+
+    const half = createSizeCache({
+        rows: [{
+            model: SHOUTED_EMBEDDER,
+            bytes: gibToBytes(0.5),
+            measuredAt: "2026-10-30T00:00:00.000Z",
+        }],
+    });
+
+    const seen = harness({ loaded: [], sizes: half });
+
+    track(seen.broker, SHOUTED_EMBEDDER);
+
+    assertEquals(
+        (await seen.broker.snapshot()).holds[0].bytes,
+        gibToBytes(1),
+    );
+
+    //  Never seen, its size is unknown, and the reason names the
+    //  spelling the profile uses.
+    const unseen = harness({ loaded: [] });
+
+    track(unseen.broker, SHOUTED_EMBEDDER);
+
+    const { budget } = await unseen.broker.snapshot();
+
+    assertEquals(budget.freeBytes, null);
+    assertStringIncludes(
+        budget.unknowns[0],
+        `the config gives size_gib to '${EMBEDDER}', which differs only`,
+    );
+});
+
+Deno.test("case — a name is never its own other spelling", async () => {
+    //  The embedder is pinned by its profile, which gives no size_gib,
+    //  and a catalog entry of the very same name gives one. On the MLX
+    //  runner the pinned model is unknown, and the catalog's entry is
+    //  no other spelling of it: there is none to name.
+    const { broker } = harness({
+        config: {
+            catalog: { [EMBEDDER]: { pinned: false, size_gib: 5 } },
+            semantic: {
+                active: "bge-m3",
+                profiles: { "bge-m3": { model: "bge-m3" } },
+            },
+        },
+        loaded: [],
+        runners: new Map([[EMBEDDER, "mlx"]]),
+    });
+
+    const { budget } = await broker.snapshot();
+
+    assertEquals(budget.pinned, [{
+        model: EMBEDDER,
+        runner: "mlx",
+        bytes: null,
+        source: "unknown",
+    }]);
+    assert(!budget.unknowns[0].includes("differs only in case"));
 });
 
 //  =====================================================================
@@ -2605,6 +2685,46 @@ Deno.test("twin — a pinned name's rows keep their own runners", async () => {
             source: "size_gib",
         }]);
     }
+});
+
+Deno.test("twin — a pinned name's smaller MLX row is sized too", async () => {
+    //  The other way round: the larger row is llama.cpp's and backs
+    //  the pinned term, and the smaller, counted as loaded, is the
+    //  MLX one. It has the name's size_gib, so it is sized by it.
+    const pairs = bothOrders(twinRow(40, "llamacpp"), twinRow(5, "mlx"));
+
+    for (const rows of pairs) {
+        const { broker } = twinHarness(rows, { pinned: true, size_gib: 10 });
+        const { budget } = await broker.snapshot();
+
+        assertEquals(budget.unknowns, []);
+        assertEquals(pinnedTwin(budget).bytes, gibToBytes(40));
+        assertEquals(budget.loaded, [{
+            model: TWIN,
+            runner: "mlx",
+            bytes: gibToBytes(10),
+            source: "size_gib",
+        }]);
+    }
+});
+
+Deno.test("twin — a reload that pins the name splits its rows", async () => {
+    const { broker } = twinHarness([twinRow(40), twinRow(5)]);
+
+    assertEquals((await broker.snapshot()).budget.loadedBytes, gibToBytes(45));
+
+    const next = testConfig({ catalog: { [TWIN]: { pinned: true } } });
+
+    next.upstream_url = "http://ollama.test";
+
+    broker.reconfigure(next);
+
+    //  The same 45 GiB, now 40 pinned and 5 loaded, and no row twice.
+    const { budget } = await broker.snapshot();
+
+    assertEquals(pinnedTwin(budget).bytes, gibToBytes(40));
+    assertEquals(budget.loaded.map((term) => term.bytes), [gibToBytes(5)]);
+    assertEquals(budget.freeBytes, gibToBytes(96 - 8 - 1 - 45));
 });
 
 Deno.test("twin — a pinned name loaded once still counts once", async () => {
