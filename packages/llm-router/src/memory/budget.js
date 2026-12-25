@@ -407,6 +407,39 @@ export function computeBudget(given) {
     };
 }
 
+//  A size for a message, where it must not read as nothing.
+//  formatGib keeps one decimal, so anything under about 51 MiB prints
+//  as 0.0 GiB. A budget one byte over then read "over by 0.0 GiB ...
+//  -0.0 GiB free", with every figure rounding to a budget that fits.
+//  A size that is not zero and would print as zero is given in bytes.
+function formatExact(bytes) {
+    const text = formatGib(bytes);
+
+    if (bytes === 0) {
+        return text;
+    }
+
+    if (Number.parseFloat(text) !== 0) {
+        return text;
+    }
+
+    if (Math.abs(bytes) === 1) {
+        return `${bytes} byte`;
+    }
+
+    return `${bytes} bytes`;
+}
+
+//  Free memory for a message. Below zero it is why something was
+//  refused, so it is never rounded away to "-0.0 GiB".
+function formatFree(bytes) {
+    if (bytes < 0) {
+        return formatExact(bytes);
+    }
+
+    return formatGib(bytes);
+}
+
 //  The terms of the formula as a refusal shows them, in its order.
 //  Pinned and loaded are the sums of the sizes that are known.
 function describeTerms(budget) {
@@ -433,7 +466,7 @@ export function describeBudget(budget) {
         return `free memory is unknown: ${budget.unknowns.join("; ")}`;
     }
 
-    return `${formatGib(budget.freeBytes)} free (${describeTerms(budget)})`;
+    return `${formatFree(budget.freeBytes)} free (${describeTerms(budget)})`;
 }
 
 //  How far over the budget is, in bytes, counting only the terms that
@@ -473,7 +506,7 @@ function findOverrun(budget) {
 //  unknown, the figure is a least, and the sentence shows the known
 //  terms it comes from before it says what is unknown.
 function describeOverrun(name, budget, overrun) {
-    const over = formatGib(overrun);
+    const over = formatExact(overrun);
 
     if (budget.unknowns.length === 0) {
         return `${name} is pinned, but the budget is over by ${over}, ` +
