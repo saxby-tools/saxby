@@ -315,7 +315,23 @@ Deno.test("an HTTP error from /api/tags throws", async () => {
 });
 
 Deno.test("an unreachable backend never reads as no runners", async () => {
-    await assertRejects(() => runners(new TypeError("connection refused")));
+    //  The reason names the call: /api/ps can answer while this one
+    //  does not, and both say "Could not reach Ollama".
+    await assertRejects(
+        () => runners(new TypeError("connection refused")),
+        Error,
+        `Could not reach Ollama at ${URL} for /api/tags: connection refused`,
+    );
+});
+
+Deno.test("a timed-out /api/tags says which call timed out", async () => {
+    const timeout = new DOMException("Signal timed out.", "TimeoutError");
+
+    await assertRejects(
+        () => runners(timeout),
+        Error,
+        `Could not reach Ollama at ${URL} for /api/tags: Signal timed out.`,
+    );
 });
 
 Deno.test("a tags answer with no models list throws", async () => {
