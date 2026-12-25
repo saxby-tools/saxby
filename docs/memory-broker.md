@@ -673,24 +673,137 @@ logs it but has no API for it, so the broker calls the ceiling
 unknown and uses `memory.ceiling_gib`; the boot line says so, and
 the PyTorch cap is then not set (see [The cap inside a job](#the-cap-inside-a-job)). Usage is wired pages from `vm_stat`.
 
-saxbyd may start exactly three programs, by absolute path, for this:
-`/bin/kill`, `/usr/sbin/sysctl` and `/usr/bin/vm_stat`. It may start
-nothing else.
+On macOS, saxbyd may start exactly three programs, by absolute path,
+for this: `/bin/kill`, `/usr/sbin/sysctl` and `/usr/bin/vm_stat`. It
+may start nothing else there.
 
-**Linux** is minimal. The probe reads `/proc/meminfo` for usage but
-reports no ceiling, because nothing there is one. A GPU card's memory
-is separate, and Strix Halo's GPU share is set at boot. **Set
-`memory.ceiling_gib` on Linux, or every job is refused.** saxbyd may
-start only `/usr/bin/kill` there. That path has not been run on Linux
-yet.
+**Linux is built, and has not run on real hardware.** Everything in
+this part was written from documentation and tested on a Mac against
+made-up readings. No NVIDIA card, no AMD chip and no `systemd-run`
+has been part of a test, and neither has `kill -0` on Linux
+([#36](https://github.com/saxby-tools/saxby/issues/36)). Until that
+run, take what Saxby reports on Linux as unchecked.
 
-Not built yet:
+When saxbyd starts, it looks at the machine once and picks what to
+read. A driver that loads later is seen at the next start.
 
-- an NVIDIA probe reading `nvidia-smi`
-- an AMD probe reading the `amdgpu` sysfs files, including Strix
-  Halo's GTT size
-- a Linux limiter that runs the job in a `systemd-run --scope` with
-  `MemoryMax`
+| The machine has                                        | The ceiling             | Read from             |
+| ------------------------------------------------------ | ----------------------- | --------------------- |
+| The NVIDIA driver and one card                         | The card's total memory | `nvidia-smi`          |
+| One AMD card, on the `amdgpu` driver                   | Its VRAM                | `mem_info_vram_total` |
+| One AMD shared-memory chip, such as Strix Halo         | Its GTT size            | `mem_info_gtt_total`  |
+| More than one NVIDIA card, or more than one AMD device | Unknown                 | —                     |
+| Anything else                                          | Unknown                 | —                     |
+
+**An unknown ceiling means every job is refused until you set
+`memory.ceiling_gib`.** The boot line and every refusal say why it is
+unknown.
+
+**NVIDIA** is checked first, and only when `/proc/driver/nvidia`
+exists, so a machine without the driver never starts `nvidia-smi`.
+saxbyd runs `/usr/bin/nvidia-smi` and reads each card's total and
+used memory. It runs that path and no other. If your system keeps
+`nvidia-smi` somewhere else, the ceiling is unknown and the reason
+names the path. A driver that is not loaded, a card that reports
+`[N/A]` and an `nvidia-smi` that gives no answer in five seconds are
+unknowns too, never zero. The total includes what the driver keeps
+for itself, so the margin has to cover that.
+
+**AMD** is read when there is no NVIDIA driver and a device under
+`/sys/class/drm` has AMD's vendor id. Saxby reads the `amdgpu`
+driver's `mem_info_*` files, so saxbyd starts no program for it. A
+GPU card's ceiling is its VRAM. On a shared-memory chip the VRAM
+figure is a small carve-out, and the GPU's real share is its GTT
+size, which kernel parameters set at boot, so the ceiling is the GTT.
+An AMD device on another driver has none of those files, so its
+ceiling is unknown and the reason names the missing file. **This
+probe has never run on AMD hardware**; it follows the kernel's
+description of those files.
+
+The files do not say which kind a device is, so Saxby goes by size: a
+device with less than 1 GiB of VRAM is read as a shared-memory chip.
+That gets two cases wrong:
+
+- A chip whose firmware sets aside 1 GiB or more is read as a card,
+  and its ceiling is that carve-out: too low, never too high.
+  `memory.ceiling_gib` cannot raise it, because a measured ceiling
+  wins. A smaller carve-out in the firmware's settings can.
+- A card with less than 1 GiB of VRAM would be read as a chip, and
+  its ceiling would be too high.
+
+**More than one card is an unknown.** The broker keeps one budget.
+The cards' sum is too much for a job that uses one card, and one
+card's size is too little for a backend that spreads a model across
+them, so Saxby reports neither and lists each card's size in the
+reason. Set `memory.ceiling_gib` to one card's size, the smaller if
+they differ, unless every job and model you run can use all of them.
+On a machine with an NVIDIA card and an AMD device, only the NVIDIA
+card is read.
+
+**With neither**, such as an Intel chip or no GPU, the probe reads
+`/proc/meminfo` for usage and reports no ceiling.
+
+**Lower the margin for a card.** `memory.margin_gib` defaults to 8,
+sized for a large machine. A card of 8 GiB or less has no room left
+under it, and every job is refused as one that can never fit. Set it
+to what else holds memory on the card: the driver, the desktop, a
+browser. The budget cannot see those, and the `used_gib` column in
+[the log](#the-log) shows what the card held at each decision.
+
+Usage, logged beside every decision, is the card's used memory with
+NVIDIA, VRAM used with an AMD card, and VRAM plus GTT used with a
+shared-memory chip. With more than one card it is their sum.
+
+On Linux, saxbyd may start two programs, by absolute path:
+`/usr/bin/kill` and `/usr/bin/nvidia-smi`. It may start nothing else
+there.
+
+### The cap on Linux
+
+**It limits the job's system RAM. It does not limit memory on a GPU
+card.** `saxby reserve` starts the job like this:
+
+```
+/usr/bin/systemd-run --user --scope --property=MemoryMax=<bytes> -- <command>
+```
+
+`MemoryMax` is a cgroup limit on system RAM, set to the
+reservation's size in bytes. It does not count a card's memory, so a
+job on an NVIDIA or AMD card can still grow past its reservation
+there. On a shared-memory chip the GPU's memory is system RAM, but
+whether it is counted against the job's cgroup depends on the kernel
+and the driver, so do not rely on the cap there either. On Linux the
+ledger is what keeps a reservation, and nothing caps what a job holds
+on a card.
+
+What the cap does stop is the job's own RAM. The limit is the size
+you reserved for the GPU, so a job that needs more system RAM than
+that is stopped by the kernel at the cap, whatever it holds on the
+card.
+
+The cap is set only when all of these hold. Otherwise
+`saxby reserve` says which one failed and runs the job without the
+cap, still under its reservation:
+
+- `/usr/bin/systemd-run` exists.
+- A systemd user manager is running: `XDG_RUNTIME_DIR` is set and
+  holds the manager's socket.
+- The memory controller is handed to that manager, which needs the
+  unified (v2) cgroup hierarchy. Without it systemd would make the
+  scope and the kernel would enforce nothing. This must list
+  `memory`:
+
+```bash
+cat /sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/cgroup.controllers
+```
+
+With `--scope`, `systemd-run` does not start the job as a child. It
+becomes the job. So the process `saxby reserve` holds, and saxbyd
+checks with `kill -0`, is the job itself, and its exit code and
+signals pass straight through, as on macOS. Two things differ. A
+command that cannot be started is reported by `systemd-run` with its
+own exit code, not 127. And `systemd-run` prints the scope's name
+before the job starts.
 
 There is no MLX cap to build: MLX takes its limit from a call, not
 the environment, so an MLX job sets it from `SAXBY_RESERVED_BYTES`
@@ -735,7 +848,8 @@ the environment, so an MLX job sets it from `SAXBY_RESERVED_BYTES`
 - **Waiters are not in line.** Each waiting job or load checks again
   once a second. A big job can be passed by smaller ones that fit
   sooner. [Issue #35](https://github.com/saxby-tools/saxby/issues/35).
-- **Linux is minimal**, as described under Platforms.
+- **Linux has not run on real hardware**, and nothing there caps
+  what a job holds on a GPU card, as described under Platforms.
   [Issue #36](https://github.com/saxby-tools/saxby/issues/36).
 - **Instances do not share a ledger.** Each instance's broker is its
   own, so a job reserved through the dev instance is invisible to the
