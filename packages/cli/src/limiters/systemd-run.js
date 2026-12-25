@@ -12,8 +12,13 @@
 //
 //  The cap's size is the reservation's, a number chosen for GPU
 //  memory. A job that needs more system RAM than it reserved on the
-//  GPU reaches the cap, and the kernel's out-of-memory killer stops
-//  it, whatever it holds on the card.
+//  GPU reaches the cap, whatever it holds on the card. What happens
+//  there depends on swap. With swap on, the kernel first pushes the
+//  job's memory out to swap: the job slows down and keeps growing
+//  there. Only when nothing more can be pushed out, or with no swap
+//  at all, does the out-of-memory killer stop it. A hard stop at the
+//  cap would need MemorySwapMax=0 beside it, which this limiter does
+//  not set.
 //
 //  NOT YET RUN. Built from systemd's documentation and source and
 //  checked against fixtures only: the checks, the arguments and the
@@ -36,10 +41,16 @@
 //    environment   and the terminal are inherited, so the job sees
 //                  SAXBY_RESERVED_BYTES and keeps its own stdout.
 //
-//  Two differences from a job started without it:
+//  Three differences from a job started without it:
 //
 //    a command that cannot be started is reported by systemd-run,
 //    with its own exit code, where `saxby reserve` alone exits 127.
+//
+//    systemd-run can fail before there is a job: the checks below
+//    pass and the manager still refuses the scope. The job then never
+//    runs, and `saxby reserve` exits with systemd-run's code, which
+//    reads as the job's own. Only systemd-run's message on stderr
+//    tells the two apart.
 //
 //    the scope belongs to the systemd user manager, which stops when
 //    the user's last session ends. A job left running after logout is
