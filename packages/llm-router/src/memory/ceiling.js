@@ -242,10 +242,10 @@ export function resolveCeiling(
  * last ceiling the probe measured, which holds memory.ceiling_gib
  * down when a later reading gives none (this file's header).
  *
- * Nothing is remembered for a probe whose ceiling the config may not
- * lower, so macOS resolves exactly as it did before. A total that is
- * not a finite number is not remembered either: it could hold
- * nothing down.
+ * The kept total is used only for a probe whose ceiling the config
+ * may lower (resolveCeiling), so macOS resolves exactly as it did
+ * before. A total that is not a finite number is not kept: it could
+ * hold nothing down.
  * @param {{ ceiling_gib?: number }} memory - The config's `memory`.
  * @param {boolean} configLowers - Whether the broker's probe lets
  *     memory.ceiling_gib lower its ceiling.
@@ -256,10 +256,6 @@ export function createCeilingResolver(memory, configLowers) {
     let lastMeasured = null;
 
     function remember(reading) {
-        if (!configLowers) {
-            return;
-        }
-
         if (!Number.isFinite(reading.ceilingBytes)) {
             return;
         }
