@@ -27,10 +27,51 @@ const UNIT_BASE = "saxbyd";
 const UNIT_DIR = "systemd/user";
 const RESTART_SEC = 5;
 
-//  systemd splits ExecStart on whitespace and reads `"` and `\`, so
-//  every argument and assignment is quoted with those escaped.
+//  One ExecStart= argument or Environment= assignment, written so
+//  systemd reads back the text it was given. What systemd reads
+//  specially in those two settings is from its own man pages
+//  (systemd 263, read Dec. 25, 2026). What systemd 257 did was seen
+//  the same day with `systemd --test` in a container: units were
+//  loaded, and no service was started.
+//
+//    white space   splits one item from the next, so each item is
+//                  wrapped in double quotes (systemd.syntax(7),
+//                  "Quoting")
+//    `"` and `\`   end the item and start an escape inside quotes,
+//                  so they are written `\"` and `\\` (the same page)
+//    a line break  ends the unit's line. Inside quotes `\n` and `\r`
+//                  are a newline and a carriage return (the same
+//                  page). Written raw, either one cost the unit its
+//                  whole Environment= line: systemd 257 loaded the
+//                  unit without the forwarded folder, and read what
+//                  followed the break as a line of its own.
+//    `%`           starts a specifier in both settings: `%h` is the
+//                  home folder and `%l` the host's short name. `%%`
+//                  is a plain percent sign (systemd.unit(5),
+//                  "Specifiers"). Through v0.9.10 a `%` was written
+//                  as it came, so a folder named `100%local` became
+//                  another path in the unit, and a letter that is no
+//                  specifier stopped the unit from loading.
+//    `$`           written as it comes. It means nothing in
+//                  Environment= (systemd.exec(5)). In ExecStart= it
+//                  starts a variable and `$$` is a plain dollar sign
+//                  (systemd.service(5), "Command lines"), but the
+//                  page does not say that holds for the first
+//                  argument, the program, and that is the only one
+//                  written here that can hold a `$`: an instance
+//                  name cannot. systemd 257 took the program's path
+//                  as written, and given `$$` there it looked for a
+//                  file with `$$` in its name.
+//
+//  The backslash goes first, so the ones the other escapes add are
+//  not doubled.
 function quote(value) {
-    const escaped = value.replaceAll("\\", "\\\\").replaceAll('"', '\\"');
+    const escaped = value
+        .replaceAll("\\", "\\\\")
+        .replaceAll('"', '\\"')
+        .replaceAll("\n", "\\n")
+        .replaceAll("\r", "\\r")
+        .replaceAll("%", "%%");
 
     return `"${escaped}"`;
 }
