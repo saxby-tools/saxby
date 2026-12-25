@@ -281,13 +281,17 @@ function floorSize(bytes, source, sizeGib) {
 //  upstream's prediction reports the larger of the reading and a
 //  forecast made at load.
 //
-//  Nothing in the API says which kind of number this is, so the
-//  broker takes neither for a size, on either build. It makes no
-//  estimate of its own: the backend does not report the attention
-//  layout a KV estimate needs (docs/memory-broker.md), and a rule of
-//  thumb in its place would be a guess the budget then trusts. So the
-//  only size for such a model is the one the operator sets, and with
-//  none the size is unknown, which admits nothing.
+//  /api/ps reads the same on both, so nothing the broker reads says
+//  which kind of number this is, and it takes neither for a size, on
+//  either build. A patched build's /api/version carries a private
+//  build stamp, which names no capability and is not read.
+//
+//  The broker makes no estimate of its own: the backend does not
+//  report the attention layout a KV estimate needs
+//  (docs/memory-broker.md), and a rule of thumb in its place would be
+//  a guess the budget then trusts. So the only size for such a model
+//  is the one the operator sets, and with none the size is unknown,
+//  which admits nothing.
 //
 //  That is stricter than a backend which books a good prediction
 //  deserves. Whether to trust such a backend, and how to know it is
