@@ -193,7 +193,9 @@ export const SemanticProfileSchema = v.strictObject({
     //  The active embedder is pinned without asking, since Tier 3
     //  loads it for routed requests, and embedders never sit in the
     //  catalog where `pinned` lives. A floor, as in the catalog, and
-    //  the only size there is for an embedder on the MLX runner.
+    //  the only size the broker takes for an embedder on the MLX
+    //  runner. A profile that is not active still floors its model
+    //  while that model is loaded.
     size_gib: v.optional(SizeGibSchema),
 });
 
