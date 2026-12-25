@@ -73,6 +73,12 @@ async function isExecutableFile(path) {
 //  comes back is the one that was checked. Through v0.9.10 a relative
 //  entry came back relative and went into the service file that way,
 //  and a supervisor does not start a service from this folder.
+//
+//  Two places this is not what a shell does. An empty entry, which a
+//  shell reads as the current folder, is skipped. And `..` in an
+//  entry is folded as text, so `link/..` names the folder that holds
+//  the link, where a shell would go to the parent of what the link
+//  points at.
 async function findOnPath(name, searchPath) {
     const dirs = searchPath.split(":");
 
@@ -163,16 +169,20 @@ function describeWrapper(path) {
  * An absolute path to the binary the service will run, fixed at
  * install time. A service never searches PATH at boot. A relative
  * `--bin`, and a relative entry on PATH, count from the folder the
- * command runs in. A link is kept as the link, never traded for the
- * file it points at: Homebrew's `bin/saxbyd` is one, and an upgrade
- * repoints it.
+ * command runs in. A file that is a link is kept as the link, never
+ * traded for the file it points at: Homebrew's `bin/saxbyd` is one,
+ * and an upgrade repoints it. The folder a relative path counts from
+ * is another matter. It is the real folder, as the system names it,
+ * so from a folder entered through a link the path written holds the
+ * link's target.
  *
  * Refuses a `deno install` wrapper, found on PATH or named by
  * `--bin`. The wrapper runs `deno` through PATH, and a supervisor
  * starts a service with a short PATH of its own. PATH is searched as
  * before: a wrapper found first is refused, never skipped for a
  * binary further along, so the service runs the same saxbyd a
- * terminal would.
+ * terminal would, but for an empty entry on PATH, which is skipped
+ * where a shell would look in the current folder.
  *
  * A file that cannot be read is let through, with the reason handed
  * back for the caller to print. A shell cannot run a script it cannot
