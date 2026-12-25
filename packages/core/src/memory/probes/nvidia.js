@@ -24,11 +24,11 @@
 //
 //    their sum       overstates free memory for any job or backend
 //                    that uses a single card.
-//    the smallest    cannot overstate. But a measured ceiling always
-//                    wins over memory.ceiling_gib, so a machine whose
-//                    backend spreads one model across its cards would
-//                    count more loaded than the ceiling, refuse every
-//                    job, and have no setting to change that.
+//    the smallest    cannot overstate. But the config can only lower
+//                    a measured ceiling, never raise one, so a machine
+//                    whose backend spreads one model across its cards
+//                    would count more loaded than the ceiling, refuse
+//                    every job, and have no setting to change that.
 //
 //  An unknown admits nothing until memory.ceiling_gib is set, by
 //  someone who knows whether their jobs use one card or all of them.
@@ -44,8 +44,9 @@
 //  So is a number too large to be a card: one JavaScript cannot hold
 //  exactly, such as a -1 printed as an unsigned 64-bit number, or one
 //  past the 1 TiB a card is taken to hold (probes/count.js). Too high
-//  is the error that cannot be undone, since a measured ceiling wins
-//  over memory.ceiling_gib.
+//  is the worse error: jobs are admitted into memory that is not
+//  there, and the config lowers a measured ceiling only for someone
+//  who already knows it is wrong.
 //
 //  The probe is picked only where the driver is loaded, by a file
 //  check on /proc/driver/nvidia (probes/detect.js), so a machine
