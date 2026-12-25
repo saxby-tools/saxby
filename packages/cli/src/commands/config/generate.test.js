@@ -4,6 +4,9 @@ import { PROXY_KIND_TAILSCALE_SERVE, validateConfig } from "@saxby/core";
 import {
     buildTrustedProxies,
     checkProxyHost,
+    describeMlxCatalog,
+    describeMlxEmbedder,
+    listMlxModels,
     renderJsoncConfig,
 } from "./generate.js";
 
@@ -156,3 +159,115 @@ for (const value of REFUSED) {
         assert(answer.length > 0, "the reason is empty");
     });
 }
+
+//  =====================================================================
+//  Models on the MLX runner get a comment, never a size
+//  =====================================================================
+//  The memory broker cannot size a model on Ollama's MLX runner from
+//  the backend, and generate cannot either. So it writes no size_gib
+//  and says which models need one, where the operator will set it.
+
+const MLX_MODEL = "fixture-mlx:27b";
+const MLX_EMBEDDER = "fixture-embed";
+
+const MLX_PAYLOAD = {
+    ...FRESH_PAYLOAD,
+    catalog: {
+        ...FRESH_PAYLOAD.catalog,
+        [MLX_MODEL]: { name: MLX_MODEL, max_context: 8192, capabilities: [] },
+    },
+    semantic: {
+        active: MLX_EMBEDDER,
+        profiles: {
+            [MLX_EMBEDDER]: { model: MLX_EMBEDDER, dim: 1024, threshold: 0.5 },
+        },
+    },
+};
+
+//  Keyed the way the backend adapter spells names.
+const RUNNERS = new Map([
+    [MLX_MODEL, "mlx"],
+    [`${MLX_EMBEDDER}:latest`, "mlx"],
+    [`${MODEL}:latest`, "llamacpp"],
+]);
+
+function canonicalName(name) {
+    return name.includes(":") ? name : `${name}:latest`;
+}
+
+Deno.test("mlx — only models on the MLX runner are picked", () => {
+    const picked = listMlxModels(
+        [MODEL, MLX_MODEL, MLX_EMBEDDER, "fixture-unlisted:1b"],
+        RUNNERS,
+        canonicalName,
+    );
+
+    assertEquals(picked, [MLX_MODEL, MLX_EMBEDDER]);
+});
+
+Deno.test("mlx — a backend that names no runner picks none", () => {
+    assertEquals(
+        listMlxModels([MODEL, MLX_MODEL], new Map(), canonicalName),
+        [],
+    );
+    assertEquals(describeMlxCatalog([]), []);
+});
+
+Deno.test("mlx — the catalog's comment names each model", () => {
+    const rendered = renderJsoncConfig(MLX_PAYLOAD, {
+        catalog: describeMlxCatalog([MLX_MODEL]),
+    });
+
+    const comments = commentAbove(rendered, "catalog");
+
+    //  The fixed comment stays, with the note under it.
+    assertEquals(comments[0], "// Hardware model catalog.");
+    assert(comments.includes(`//   ${MLX_MODEL}`));
+    assert(comments.some((line) => line.includes("Ollama's MLX runner")));
+    assert(comments.some((line) => line.includes('"size_gib"')));
+});
+
+Deno.test("mlx — no size_gib is written, and the file loads", () => {
+    const rendered = renderJsoncConfig(MLX_PAYLOAD, {
+        catalog: describeMlxCatalog([MLX_MODEL]),
+        semantic: describeMlxEmbedder(MLX_EMBEDDER),
+    });
+
+    const config = validateConfig(parseJsonc(rendered));
+
+    assertEquals(config.catalog[MLX_MODEL].size_gib, undefined);
+    assertEquals(config.semantic.profiles[MLX_EMBEDDER].size_gib, undefined);
+});
+
+Deno.test("mlx — an embedder on the MLX runner is named too", () => {
+    const rendered = renderJsoncConfig(MLX_PAYLOAD, {
+        semantic: describeMlxEmbedder(MLX_EMBEDDER),
+    });
+
+    const comments = commentAbove(rendered, "semantic");
+
+    assertEquals(comments[0], "// Semantic fallback routing configuration.");
+    assert(comments.some((line) => line.startsWith(`// ${MLX_EMBEDDER} runs`)));
+    assert(comments.some((line) => line.includes('"size_gib"')));
+});
+
+Deno.test("mlx — with nothing found the file is as it always was", () => {
+    assertEquals(
+        renderJsoncConfig(MLX_PAYLOAD, { catalog: describeMlxCatalog([]) }),
+        renderJsoncConfig(MLX_PAYLOAD),
+    );
+});
+
+Deno.test("mlx — every comment line fits in 80 columns", () => {
+    const rendered = renderJsoncConfig(MLX_PAYLOAD, {
+        catalog: describeMlxCatalog([MLX_MODEL]),
+        semantic: describeMlxEmbedder(MLX_EMBEDDER),
+    });
+
+    const long = rendered
+        .split("\n")
+        .filter((line) => line.trim().startsWith("//"))
+        .filter((line) => line.length > 80);
+
+    assertEquals(long, []);
+});
