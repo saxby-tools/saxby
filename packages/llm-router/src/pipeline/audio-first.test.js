@@ -124,6 +124,30 @@ Deno.test("audio — an earlier message moves the same as the last", () => {
     assertEquals(secondTurn.messages[2].content, [CLIP_B, text("and this")]);
 });
 
+//  Every message means every role. A clip in a user message is the
+//  usual case, but the rule is about the parts, not about who wrote
+//  them: a tool result or an assistant turn that carries one is moved
+//  too.
+Deno.test("audio — a message of any role is moved", () => {
+    const body = {
+        messages: [
+            { role: "system", content: [text("be brief"), CLIP_A] },
+            { role: "assistant", content: [text("here it is"), CLIP_A] },
+            {
+                role: "tool",
+                tool_call_id: "call_1",
+                content: [text("recorded"), CLIP_B],
+            },
+        ],
+    };
+
+    assertEquals(moveAudioFirst(body), 3);
+    assertEquals(body.messages[0].content, [CLIP_A, text("be brief")]);
+    assertEquals(body.messages[1].content, [CLIP_A, text("here it is")]);
+    assertEquals(body.messages[2].content, [CLIP_B, text("recorded")]);
+    assertEquals(body.messages[2].tool_call_id, "call_1");
+});
+
 //  ---------------------------------------------------------------------
 //  What stays
 //  ---------------------------------------------------------------------
