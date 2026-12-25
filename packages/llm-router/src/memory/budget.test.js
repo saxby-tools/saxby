@@ -458,6 +458,58 @@ Deno.test("load — a pinned model fits even with no budget", () => {
     assert(got.fits);
 });
 
+Deno.test("load — a pinned model with no known size is refused", () => {
+    const gemma = {
+        model: "gemma4:31b-128k",
+        bytes: null,
+        source: "unknown",
+        runner: null,
+    };
+
+    const budget = computeBudget(terms({ pinned: [gemma] }));
+    const got = decideLoad(budget, target({ ...gemma, pinned: true }));
+
+    //  No space was held for it, so "its space is already held" would
+    //  be false. A config gap, refused at once.
+    assert(!got.fits);
+    assert(got.neverFits);
+    assertEquals(
+        got.reason,
+        "'gemma4:31b-128k' is pinned, but no space is held for it: it " +
+            "has no known size; give it size_gib, or load it once, whole, " +
+            "while no job holds memory",
+    );
+});
+
+Deno.test("load — a pinned MLX model with no size_gib is refused", () => {
+    const budget = computeBudget(terms({ pinned: [BARE_PINNED] }));
+    const got = decideLoad(budget, target({ ...BARE_PINNED, pinned: true }));
+
+    assert(!got.fits);
+    assert(got.neverFits);
+    assertEquals(
+        got.reason,
+        `'${BARE}' is pinned, but no space is held for it: ` +
+            describeMlxGap(BARE),
+    );
+
+    //  No load ever measures a model on the MLX runner.
+    assert(!got.reason.includes("load it once"));
+});
+
+Deno.test("load — a pinned model of known size fits beside a gap", () => {
+    //  Another pinned model has no size, so the budget is unknown.
+    //  This one's own space is still held, and it is let through.
+    const budget = computeBudget(terms({
+        pinned: [...terms().pinned, BARE_PINNED],
+    }));
+
+    const got = decideLoad(budget, target({ pinned: true }));
+
+    assertEquals(budget.freeBytes, null);
+    assert(got.fits);
+});
+
 Deno.test("load — a model of unknown size waits", () => {
     const got = decideLoad(
         computeBudget(terms()),
