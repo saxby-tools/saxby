@@ -266,9 +266,11 @@ Deno.test("config — an embedder profile may carry a size", () => {
 
 //  `profiles` is a plain object, and `constructor` is a key every one
 //  answers to. Read as a plain property it passed for a profile, and
-//  saxbyd then tried to embed with a function for a profile.
+//  saxbyd then tried to embed with a function for a profile. An empty
+//  name was never looked up at all, and saxbyd stopped at boot on the
+//  profile it did not find.
 Deno.test("config — semantic.active must name a profile in the file", () => {
-    for (const active of ["missing", "constructor", "toString"]) {
+    for (const active of ["missing", "constructor", "toString", ""]) {
         const message = messageFor(config({
             semantic: {
                 active,
