@@ -158,6 +158,24 @@ function readUserAgentProduct(userAgent) {
 }
 
 /**
+ * The friendly name the config gives a signature, or the signature
+ * itself when it gives none.
+ *
+ * Read as an own key only. The signature comes from a header, and
+ * `constructor` is a key every plain object answers to. Read as a
+ * plain property it gave back a function for `User-Agent:
+ * constructor/1.0`, the decision log could not store that as a
+ * client id, and the batch holding the row was dropped whole.
+ */
+function nameFor(signature, names) {
+    if (!Object.hasOwn(names, signature)) {
+        return signature;
+    }
+
+    return names[signature] || signature;
+}
+
+/**
  * Identifies the calling client.
  *
  * @param {(name: string) => string|undefined} getHeader
@@ -179,7 +197,7 @@ export function identifyClient(getHeader, config) {
 
     if (fromOrigin) {
         return {
-            id: names[fromOrigin] || fromOrigin,
+            id: nameFor(fromOrigin, names),
             signature: fromOrigin,
             source: "origin",
             userAgent,
@@ -191,7 +209,7 @@ export function identifyClient(getHeader, config) {
 
     if (fromApp) {
         return {
-            id: names[fromApp] || fromApp,
+            id: nameFor(fromApp, names),
             signature: fromApp,
             source: "app_header",
             userAgent,
@@ -203,7 +221,7 @@ export function identifyClient(getHeader, config) {
 
     if (product) {
         return {
-            id: names[product] || product,
+            id: nameFor(product, names),
             signature: product,
             source: "user_agent",
             userAgent,
