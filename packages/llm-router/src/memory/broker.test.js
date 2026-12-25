@@ -818,6 +818,121 @@ Deno.test("load — the pinned embedder passes at its own size", async () => {
     assertStringIncludes(events.at(-1).reason, "is already held");
 });
 
+//  A pinned model of known size passes because its space is held.
+//  That holds only while everything counted fits. When the budget is
+//  over, free is below zero and some of the pinned model's space is
+//  in use by something else, so its load waits like any other.
+
+const BIG = "fixture-big:1";
+
+function bigHarness(options = {}) {
+    return harness({
+        config: { catalog: { [BIG]: { pinned: false, size_gib: 50 } } },
+        loaded: [],
+        ...options,
+    });
+}
+
+function pinBig(broker) {
+    const next = testConfig({
+        catalog: { [BIG]: { pinned: true, size_gib: 50 } },
+    });
+
+    next.upstream_url = "http://ollama.test";
+
+    broker.reconfigure(next);
+}
+
+Deno.test("load — a model pinned under a job waits for its space", async () => {
+    const { broker, events } = bigHarness();
+
+    //  96 - 8 - 1 for the embedder leaves 87; the job takes 60.
+    const held = await reserve(broker, 60);
+
+    assert(held.admitted);
+
+    //  Not pinned, its 50 GiB do not fit in the 27 left.
+    assertEquals((await gate(broker, BIG)).admitted, false);
+
+    //  A saved edit pins it. Its 50 GiB are now counted as held, but
+    //  the job is using 23 of them.
+    pinBig(broker);
+
+    const { budget } = await broker.snapshot();
+
+    assertEquals(budget.freeBytes, gibToBytes(96 - 8 - 51 - 60));
+
+    const got = await gate(broker, BIG);
+
+    assertEquals(got.admitted, false);
+    assertEquals(got.code, "memory_unavailable");
+    assertEquals(
+        got.reason,
+        `waited 10 s; '${BIG}' is pinned, but the budget is over by ` +
+            `23.0 GiB, so its space is not free; -23.0 GiB free (ceiling ` +
+            `96.0 GiB - margin 8.0 GiB - pinned 51.0 GiB - loaded 0.0 GiB ` +
+            `- reserved 60.0 GiB)`,
+    );
+    assertEquals(kinds(events).slice(-2), ["load:wait", "load:refuse"]);
+
+    //  Once the job ends nothing is gated, and the model loads.
+    broker.release(held.reservation.id);
+
+    assert((await gate(broker, BIG)).admitted);
+});
+
+Deno.test("load — a pinned model passes once the budget is back", async () => {
+    //  A 30 GiB job registers again after a restart, beside a 40 GiB
+    //  model that loaded while no job was known: 96 - 8 - 51 - 40 - 30
+    //  is 33 over. The model unloads during the wait, which leaves 7
+    //  free, and the pinned model's space is its own again.
+    const STRAY = { name: "fixture-stray:7b", bytes: gibToBytes(40) };
+
+    const control = bigHarness({
+        config: { catalog: { [BIG]: { pinned: true, size_gib: 50 } } },
+        loaded: [STRAY],
+        onSleep: (count) => {
+            if (count === 1) {
+                control.setLoaded([]);
+            }
+        },
+    });
+
+    await control.broker.reregister({ ...job(), bytes: gibToBytes(30) });
+
+    const got = await gate(control.broker, BIG);
+
+    assert(got.admitted);
+    assertEquals(got.waitedMs, 1000);
+    assertEquals(got.hold, null);
+
+    //  The job is still running: it is the budget that came back.
+    assertEquals(control.broker.hasJobs(), true);
+    assertEquals(kinds(control.events), [
+        "job:reregister",
+        "load:wait",
+        "load:admit",
+    ]);
+    assertStringIncludes(control.events[1].reason, "over by 33.0 GiB");
+    assertStringIncludes(control.events[2].reason, "is already held");
+    assertEquals(control.events[2].budget.freeBytes, gibToBytes(7));
+});
+
+Deno.test("load — a pinned model passes with free at zero", async () => {
+    const { broker } = bigHarness({
+        config: { catalog: { [BIG]: { pinned: true, size_gib: 50 } } },
+    });
+
+    //  96 - 8 - 51 leaves exactly 37.
+    assert((await reserve(broker, 37)).admitted);
+    assertEquals((await broker.snapshot()).budget.freeBytes, 0);
+
+    const got = await gate(broker, BIG);
+
+    assert(got.admitted);
+    assertEquals(got.hold, null);
+});
+
 Deno.test("load — an unknown model passes once the job ends", async () => {
     let reservationId = null;
 
