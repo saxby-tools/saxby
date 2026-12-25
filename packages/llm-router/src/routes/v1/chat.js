@@ -246,11 +246,13 @@ export function registerChatRoutes(app) {
             tracer.extract(extracted);
 
             //  Async now: Tier 3 makes one embedding call, but only
-            //  when tiers 1 and 2 both abstained.
+            //  when tiers 1 and 2 both abstained. The client goes in
+            //  for `client_routes`, which may name this client's model.
             const decision = await resolvePipeline(
                 extracted,
                 config,
                 semantic,
+                client,
             );
 
             tracer.resolve(decision);
