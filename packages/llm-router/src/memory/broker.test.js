@@ -1665,7 +1665,7 @@ Deno.test("profile — two profiles of one model keep the larger", async () => {
     }
 });
 
-Deno.test("profile — a model sized twice takes the larger floor", async () => {
+Deno.test("profile — a model sized twice takes the larger", async () => {
     //  Nothing stops a profile from naming a catalog model, so both
     //  can give one model a size_gib. Each is a floor, and whichever
     //  of the two is larger must count, on any runner.
