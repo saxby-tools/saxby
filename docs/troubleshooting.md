@@ -516,12 +516,23 @@ Linux. The last word of the message is the system it found instead,
 and there is nothing for install to write there. Start `saxbyd` with
 that system's own tools, or in a terminal.
 
+```
+❌ HOME is not set. launchd keeps a user's services under ~/Library/LaunchAgents, and without HOME that folder cannot be found. Set HOME and run the command again.
+```
+
+macOS only. The service file and the service's logs live under your
+home folder, and `HOME` is not set where the command ran. Setting
+`XDG_CONFIG_HOME` does not help here: it says where the config is,
+not where launchd keeps services. Every `saxby service` command stops
+this way, before it reads the config or asks launchd anything. Set
+`HOME` and run it again.
+
 Install also reads the instance's config, so it can stop with a
 message from [No config](#no-config) or
 [The config is broken](#the-config-is-broken). A bad `-i` name stops
-it with the message under [Instances](#instances), and a missing home
-folder with the one under
-[The shell and the system](#the-shell-and-the-system).
+it with the message under [Instances](#instances). On Linux, with
+neither `HOME` nor `XDG_CONFIG_HOME` set, it can stop with the one
+under [The shell and the system](#the-shell-and-the-system).
 
 ### install stops part way
 
@@ -575,8 +586,10 @@ journalctl --user -u saxbyd
 Install could not make a folder or write the service file. The text
 is the system's own, and the path in it is the one that failed.
 Install writes to `~/Library/LaunchAgents/` and
-`~/Library/Logs/saxby/` on macOS, and to `~/.config/systemd/user/` on
-Linux. Make sure your user owns that folder and can write to it.
+`~/Library/Logs/saxby/` on macOS. On Linux it writes to
+`~/.config/systemd/user/`, or to `systemd/user/` under
+`XDG_CONFIG_HOME` when that is set. Make sure your user owns that
+folder and can write to it.
 
 The same kind of line with `readfile` and the config's path, and no
 `❌`, means install could not read the config. That one comes before
@@ -678,7 +691,9 @@ service is installed. It is expected.
 its config under `XDG_CONFIG_HOME`, or under `~/.config` when that is
 not set, and here neither it nor `HOME` is set. `saxby` and `saxbyd`
 both stop this way. Set `HOME`, or set `XDG_CONFIG_HOME` to the
-folder that holds `saxby/`.
+folder that holds `saxby/`. On macOS, set `HOME`: the `saxby service`
+commands need it whatever `XDG_CONFIG_HOME` says, and stop with a
+message of their own, under [install refuses](#install-refuses).
 
 **A downloaded binary will not open on macOS.** Releases after
 v0.9.9 are signed with a Developer ID and notarized, so Gatekeeper
