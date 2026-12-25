@@ -1,6 +1,8 @@
 import { assertEquals, assertMatch, assertStringIncludes } from "@std/assert";
 import { Hono } from "@hono/hono";
 import { registerChatRoutes } from "./chat.js";
+import { CHARS_PER_TOKEN_PROSE } from "../../pipeline/detect.js";
+import { EXPLAINER } from "../../prefix/note.js";
 
 //  =====================================================================
 //  The memory gate in the chat route
@@ -1438,6 +1440,222 @@ Deno.test("unsent — the row keeps the id the gate was asked with", async () =>
 
         assertEquals(got.calls.gate.length, 1);
         assertEquals(got.entries[0].requestId, got.calls.gate[0].requestId);
+    }
+});
+
+//  =====================================================================
+//  The estimate covers what Saxby adds
+//  =====================================================================
+//  pipeline/added-weight.test.js pins the sizes. These pin where the
+//  route puts them: the time note in the size the fit check weighs,
+//  and the note and the picked model's system_prefix in the size the
+//  row holds. Through v0.9.10 both were added after the estimate, so
+//  the check passed a request that was about to grow, and est_tokens
+//  ran under on every such row.
+//
+//  "hello" is 5 characters, 2 tokens. With no log every note is the
+//  arrival time, so its text is read back from what went upstream.
+
+const HELLO = [{ role: "user", content: "hello" }];
+const HELLO_TOKENS = 2;
+
+const NOTE_TEXT = /^\[It is .+? \(UTC\)\.\]/;
+
+const NOTE_ON = { enabled: true, timezone: "UTC", gap_sentence: true };
+
+function tokensFor(chars) {
+    return Math.ceil(chars / CHARS_PER_TOKEN_PROSE);
+}
+
+//  Two models, and a default too small for a request once the note
+//  is on it: 2 tokens fit in 60, and about 100 more do not.
+function weightConfig(overrides = {}) {
+    return {
+        upstream_url: "http://ollama.test",
+        global_default_model: "small-model",
+        catalog: {
+            "small-model": { name: "small-model", max_context: 60 },
+            "large-model": { name: "large-model", max_context: 32768 },
+        },
+        personas: {},
+        client_names: {},
+        ...overrides,
+    };
+}
+
+async function askForWeight(config, body, userAgent = "curl/8.7.1") {
+    const upstream = stubUpstream();
+    const { log, entries } = recordingLog();
+
+    try {
+        const res = await quietly(() =>
+            appWithRoutes(config, log).request("/v1/chat/completions", {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    "User-Agent": userAgent,
+                },
+                body: JSON.stringify({ model: "saxby", ...body }),
+            })
+        );
+
+        const answer = await res.json();
+
+        return {
+            status: res.status,
+            answer,
+            sent: upstream.requests.map((request) => request.body),
+            entry: entries[0],
+        };
+    } finally {
+        upstream.restore();
+    }
+}
+
+Deno.test("weight — nothing added leaves the estimate alone", async () => {
+    const got = await askForWeight(weightConfig(), { messages: HELLO });
+
+    assertEquals(got.sent[0].model, "small-model");
+    assertEquals(got.sent[0].messages, HELLO);
+    assertEquals(got.entry.intent.metrics.estimatedTokens, HELLO_TOKENS);
+});
+
+Deno.test("weight — the row's estimate holds the time note", async () => {
+    const large = { global_default_model: "large-model" };
+
+    const body = {
+        messages: [
+            { role: "user", content: "hello" },
+            { role: "assistant", content: "hi" },
+            { role: "user", content: "hello" },
+        ],
+    };
+
+    const off = await askForWeight(weightConfig(large), body);
+
+    const on = await askForWeight(
+        weightConfig({ ...large, message_prefix: NOTE_ON }),
+        body,
+    );
+
+    //  The explainer, then each user message with its note in front.
+    const [explainer, first, , second] = on.sent[0].messages;
+    const note = first.content.match(NOTE_TEXT)[0];
+
+    assertEquals(explainer.content, EXPLAINER);
+    assertEquals(second.content.match(NOTE_TEXT)[0], note);
+
+    //  Two notes and the explainer, on top of the request as it came.
+    assertEquals(
+        on.entry.intent.metrics.estimatedTokens,
+        off.entry.intent.metrics.estimatedTokens +
+            tokensFor(2 * note.length + EXPLAINER.length),
+    );
+
+    //  `chars` stays the text the client sent: 12 characters.
+    assertEquals(off.entry.intent.metrics.chars, 12);
+    assertEquals(on.entry.intent.metrics.chars, 12);
+});
+
+//  The same request, the same catalog. Only the note differs, and it
+//  is what no longer fits the default.
+Deno.test("weight — the fit check weighs the time note", async () => {
+    const off = await askForWeight(weightConfig(), { messages: HELLO });
+
+    assertEquals(off.sent[0].model, "small-model");
+    assertEquals(off.entry.decision.skipped, []);
+
+    const on = await askForWeight(
+        weightConfig({ message_prefix: NOTE_ON }),
+        { messages: HELLO },
+    );
+
+    const needed = on.entry.intent.metrics.estimatedTokens;
+
+    assertEquals(needed > 60, true);
+    assertEquals(on.sent[0].model, "large-model");
+    assertEquals(on.entry.decision.exhausted, true);
+    assertEquals(on.entry.decision.skipped, [{
+        modelId: "small-model",
+        reason: `context 60 < needed ${needed}`,
+    }]);
+});
+
+//  A client route has one model and no fallback, so the note turns a
+//  request that fit into a refusal that says so.
+Deno.test("weight — a client route is refused for the note too", async () => {
+    const routed = { client_routes: { grammarcheck: "small-model" } };
+
+    const off = await askForWeight(
+        weightConfig(routed),
+        { messages: HELLO },
+        CHECKER,
+    );
+
+    assertEquals(off.status, 200);
+    assertEquals(off.sent[0].model, "small-model");
+
+    const on = await askForWeight(
+        weightConfig({ ...routed, message_prefix: NOTE_ON }),
+        { messages: HELLO },
+        CHECKER,
+    );
+
+    assertEquals(on.status, 400);
+    assertEquals(on.sent, []);
+    assertStringIncludes(on.answer.error.message, "context window is 60");
+
+    assertStringIncludes(
+        on.answer.error.message,
+        `about ${on.entry.intent.metrics.estimatedTokens} tokens`,
+    );
+});
+
+Deno.test("weight — the row's estimate holds the system_prefix", async () => {
+    const prefix = "Answer in one short sentence, in plain words.";
+
+    const config = weightConfig({
+        global_default_model: "large-model",
+        catalog: {
+            "large-model": {
+                name: "large-model",
+                max_context: 32768,
+                system_prefix: prefix,
+            },
+        },
+    });
+
+    const got = await askForWeight(config, { messages: HELLO });
+
+    assertEquals(got.sent[0].messages[0], { role: "system", content: prefix });
+    assertEquals(got.entry.systemPrefix, prefix);
+
+    assertEquals(
+        got.entry.intent.metrics.estimatedTokens,
+        HELLO_TOKENS + tokensFor(prefix.length),
+    );
+});
+
+//  A bypass or raw request is never estimated, whatever is added to
+//  it: its row holds zeros, as docs/routing.md says.
+Deno.test("weight — a bypass or raw request stays unmeasured", async () => {
+    const config = weightConfig({
+        message_prefix: NOTE_ON,
+        catalog: {
+            "large-model": {
+                name: "large-model",
+                max_context: 32768,
+                system_prefix: "Be brief.",
+            },
+        },
+    });
+
+    for (const model of ["saxby/large-model", "large-model"]) {
+        const got = await askForWeight(config, { model, messages: HELLO });
+
+        assertEquals(got.sent.length, 1, model);
+        assertEquals(got.entry.systemPrefix, "Be brief.", model);
+        assertEquals(got.entry.intent.metrics.estimatedTokens, 0, model);
     }
 });
 
