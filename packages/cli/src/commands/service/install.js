@@ -173,13 +173,15 @@ export async function resolveBinary(flag, searchPath) {
 
     let head;
 
+    //  The reason is the error's name, such as PermissionDenied. Its
+    //  message would name the path a second time.
     try {
         head = await readHead(path);
     } catch (err) {
         return {
             path,
-            unchecked: `Could not read ${path}, so it was not checked ` +
-                `for a 'deno install' wrapper: ${err.message}`,
+            unchecked: `Could not read ${path} (${err.name}), so it ` +
+                `was not checked for a 'deno install' wrapper.`,
         };
     }
 

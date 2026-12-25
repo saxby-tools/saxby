@@ -297,11 +297,12 @@ Deno.test({
 
             await writeFile(path, MACH_O, EXECUTE_ONLY);
 
-            const found = await resolveBinary(undefined, first);
-
-            assertEquals(found.path, path);
-            assertStringIncludes(found.unchecked, path);
-            assertStringIncludes(found.unchecked, "was not checked");
+            //  The path once, and the reason beside it.
+            assertEquals(await resolveBinary(undefined, first), {
+                path,
+                unchecked: `Could not read ${path} (PermissionDenied), ` +
+                    `so it was not checked for a 'deno install' wrapper.`,
+            });
         });
     },
 });
