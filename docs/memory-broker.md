@@ -104,27 +104,54 @@ unloads it. That includes models loaded straight through Ollama, by
 clients that skip Saxby.
 
 **A loaded model is counted at the larger of what the backend reports
-and its `size_gib`.** Pinned or not, in the catalog or in the
-embedder's profile. A model the config gives no size keeps the
-backend's number. A larger report always wins, since a bigger size
-only makes the broker more careful; a smaller one never lowers the
-count, because the backend's number can be less than the model needs.
+and its `size_gib`.** Pinned or not. The `size_gib` is the model's
+catalog entry's or, for an embedder, a semantic profile's: the active
+profile's always, and any other profile's while its model is loaded.
+A model the config gives no size keeps the backend's number. A larger
+report always wins, since a bigger size only makes the broker more
+careful; a smaller one never lowers the count, because the backend's
+number can be less than the model needs.
 
-**A model on Ollama's MLX runner is sized by `size_gib` alone.** For
-such a model, Ollama reports what the runner holds at the moment it
-is asked. Right after a load that is the weights. The KV cache then
-grows with every conversation, and MLX's memory is pageable, so the
-Mac's wired-memory probe does not see it either. On Oct. 30, 2026, a
-model booked at 16.9 GiB when it loaded held 78.8 GiB when the
-reference machine panicked. So Ollama's number is a reading, not a
-size. A job that asks beside a freshly loaded model would be let into
-memory the model has yet to take
-([#45](https://github.com/saxby-tools/saxby/issues/45)).
+When the backend lists one name twice, which Ollama can do for a tag
+that holds a build per runner, each row is counted on its own. A
+pinned model is still counted once, from one of its rows.
 
-Saxby does not estimate what such a model grows to. Ollama does not
-report the attention layout an estimate needs for these models, and a
-ratio in its place would be a guess the budget then trusts. The
-broker's own rule applies instead:
+**A model on Ollama's MLX runner is sized by `size_gib` alone.** What
+Ollama reports for such a model depends on the build:
+
+- **Stock Ollama reports the runner's last reading of what it
+  holds.** It asks the runner each time `/api/ps` is called and keeps
+  the last answer that came back, so a runner too busy to answer
+  leaves an older number in place. Right after a load the reading is
+  the weights. The KV cache then grows with every conversation. That
+  is a reading, not a size: a job that asks beside a freshly loaded
+  model would be let into memory the model has yet to take.
+- **A build with upstream pull request
+  [19419](https://github.com/ollama/ollama/pull/19419) reports the
+  larger of that reading and a prediction** made when the model
+  loads: the weights, the KV cache at the context it serves, the
+  state of its recurrent layers and a budget for cached prefixes. It
+  leaves out the runner's compute buffers and MLX's own allocator
+  cache. The pull request is not merged. The reference machine's
+  build carries it as a patch.
+
+Both are read from the code, Ollama's source at v0.40.25 and the pull
+request's patch. Neither has been watched on a loaded model.
+
+On Oct. 30, 2026, before that prediction existed, a model booked at
+16.9 GiB when it loaded held 78.8 GiB when the reference machine
+panicked ([#45](https://github.com/saxby-tools/saxby/issues/45)).
+MLX's memory is pageable, so the Mac's wired-memory probe does not
+see it either.
+
+**Nothing in Ollama's API says which kind of number Saxby got.** So
+Saxby takes neither for the model's size, and asks for `size_gib` on
+both kinds of build. On one that books a prediction, that is stricter
+than its number may deserve; it is the price of not being able to
+tell. Saxby makes no estimate of its own either: Ollama does not
+report the attention layout one needs for these models, and a ratio
+in its place would be a guess the budget then trusts. The broker's
+own rule applies instead:
 
 - **With no `size_gib`, the model's size is unknown**, wherever it
   would count: pinned, loaded or loading. An unknown admits nothing,
@@ -147,10 +174,7 @@ Which runner a model is on comes from the backend. Ollama has named
 it since v0.40.0, for loaded models on `/api/ps` and for every
 installed model on `/api/tags`. A backend that does not name it, such
 as an older Ollama, is budgeted as before: at the larger of its
-number and `size_gib`, with no check for MLX. The real fix is still
-upstream, Ollama booking an honest size for these models. When it
-does, Saxby will need a way to tell that the number can be trusted
-again; until then, `size_gib` is what the budget goes by.
+number and `size_gib`, with no check for MLX.
 
 **A request that can never fit is refused at once.** If N is more
 than the ceiling minus the margin and the pinned models, waiting
@@ -180,9 +204,11 @@ The current budget, in bytes:
 curl -s http://127.0.0.1:11435/saxby/v1/reservations
 ```
 
-The same answer lists, under `needs_size_gib`, every model in the
-config that is on the MLX runner with no `size_gib`, loaded or not.
-The gap can be read there before a job is refused for it.
+The same answer lists, under `needs_size_gib`, each catalog model and
+the active embedder that is on the MLX runner with no `size_gib`,
+loaded or not. The gap can be read there before a job is refused for
+it. When the backend does not answer `/api/tags`, the list holds only
+the ones `/api/ps` shows loaded on that runner.
 
 ## Pinned models
 
@@ -580,9 +606,9 @@ means saxbyd restarted.
 Each model in the budget's `pinned` and `loaded` lists carries the
 `runner` the backend names for it, and its `bytes` are `null` when
 its size is unknown; `unknowns` then says why. `needs_size_gib` names
-the models in the config that are on the MLX runner with no
-`size_gib`. `pinned` and `loaded` say whether one is refusing jobs
-now:
+each catalog model and the active embedder that is on the MLX runner
+with no `size_gib`. `pinned` and `loaded` say whether one is refusing
+jobs now:
 
 ```json
 {
@@ -683,15 +709,24 @@ the environment, so an MLX job sets it from `SAXBY_RESERVED_BYTES`
   `size_gib`, and then at the larger of that and Ollama's number
   ([The budget](#the-budget)). A `size_gib` that is too low, such as
   the weights alone, still lets a job into memory the model will grow
-  into, and nothing measures what the runner grows to: Ollama reports
-  what it holds at the moment, and the wired-memory probe does not
-  see MLX's pageable memory. The check is not made on a backend that
-  does not name the runner, such as Ollama before v0.40.0. A model
-  outside the config has nowhere to carry a `size_gib`, so jobs are
-  refused while it is loaded on the MLX runner, until it unloads or
-  gets a catalog entry. The fix is upstream, an honest booked size
-  from Ollama.
+  into, and nothing measures what the runner grows to: stock Ollama
+  reports its last reading, and the wired-memory probe does not see
+  MLX's pageable memory. Saxby asks for `size_gib` even on a build of
+  Ollama that books a prediction, because the API does not say which
+  kind of number it reports. The check is not made at all on a
+  backend that does not name the runner, such as Ollama before
+  v0.40.0.
   [Issue #45](https://github.com/saxby-tools/saxby/issues/45).
+- **A model outside the config has nowhere to carry a `size_gib`.**
+  Jobs are refused while one is loaded on the MLX runner, until it
+  unloads or is given a size. For a chat model that is a catalog
+  entry. For an embedder, which never goes in the catalog, it is a
+  semantic profile, and not only the active one: any profile's
+  `size_gib` counts while its model is loaded. Before the model
+  loads, a profile that is not active sizes nothing. A load of its
+  model through Saxby is then judged by the catalog alone, so on the
+  MLX runner it waits while a job holds memory, and the reason says
+  it has no `size_gib`.
 - **Waiters are not in line.** Each waiting job or load checks again
   once a second. A big job can be passed by smaller ones that fit
   sooner. [Issue #35](https://github.com/saxby-tools/saxby/issues/35).
