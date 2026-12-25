@@ -662,6 +662,148 @@ Deno.test("exhaustion — nothing fits, so the pipeline refuses", async () => {
 });
 
 //  ---------------------------------------------------------------------
+//  Exhaustion — a model kept out of routing stays out
+//  ---------------------------------------------------------------------
+//  `held-back` is the largest model here and claims nothing: it has no
+//  capabilities, no persona names it, and it is not the global
+//  default. That is how a model is kept in the catalog for requests
+//  that ask for it by name and for nothing else. The last resort once
+//  chose among every catalog model, so a request too big for the
+//  candidates reached it anyway.
+
+function heldBackCatalog() {
+    return makeConfig({
+        global_default_model: "small-default",
+        catalog: {
+            "small-default": {
+                name: "small-default",
+                max_context: 100,
+                capabilities: [],
+            },
+            "held-back": {
+                name: "held-back",
+                max_context: BIG_CONTEXT,
+                capabilities: [],
+            },
+        },
+        personas: {},
+    });
+}
+
+Deno.test("exhaustion — a model kept out of routing is not picked", () => {
+    const config = heldBackCatalog();
+    const intent = { candidates: ["small-default"] };
+
+    const result = selectModel(intent, 5000, config);
+
+    assertEquals(result.model, null);
+    assertEquals(result.exhausted, true);
+
+    //  The decision records why the one model with room was passed
+    //  over, beside the candidate that was too small.
+    assertEquals(result.skipped, [
+        { modelId: "small-default", reason: "context 100 < needed 5000" },
+        {
+            modelId: "held-back",
+            reason: "large enough, but kept out of automatic routing: " +
+                "no capabilities, and not a default model",
+        },
+    ]);
+
+    //  The refusal does not say the catalog is too small. It is not.
+    assert(result.refusal.includes("automatic routing may pick"));
+    assert(result.refusal.includes("reachable by name only: 'held-back'"));
+    assert(!result.refusal.includes("largest context window"));
+});
+
+Deno.test("exhaustion — a smaller model routing can reach wins", () => {
+    const config = heldBackCatalog();
+
+    config.catalog["mid-tagged"] = {
+        name: "mid-tagged",
+        max_context: 10000,
+        capabilities: ["TAG_CODER"],
+    };
+
+    const intent = { candidates: ["small-default"] };
+    const result = selectModel(intent, 5000, config);
+
+    //  `held-back` is ten times larger and still not chosen.
+    assertEquals(result.model, "mid-tagged");
+
+    //  Nothing was refused, so the model passed over needs no reason.
+    assertEquals(result.skipped.length, 1);
+});
+
+Deno.test("exhaustion — a persona's default model can be reached", () => {
+    const config = heldBackCatalog();
+
+    config.personas = { writer: { default_model: "held-back", tags: [] } };
+
+    const intent = { candidates: ["small-default"] };
+    const result = selectModel(intent, 5000, config);
+
+    assertEquals(result.model, "held-back");
+});
+
+Deno.test("exhaustion — the global default can always be reached", () => {
+    const config = heldBackCatalog();
+
+    config.global_default_model = "held-back";
+
+    const intent = { candidates: ["small-default"] };
+    const result = selectModel(intent, 5000, config);
+
+    assertEquals(result.model, "held-back");
+});
+
+//  A client route reaches one model for one client. It does not make
+//  the model a fallback for everyone else.
+Deno.test("exhaustion — a client route's model stays held back", () => {
+    const config = heldBackCatalog();
+
+    config.client_routes = { "grammar-check": "held-back" };
+
+    const intent = { candidates: ["small-default"] };
+    const result = selectModel(intent, 5000, config);
+
+    assertEquals(result.model, null);
+});
+
+Deno.test("exhaustion — the pipeline's refusal keeps the reason", async () => {
+    const config = heldBackCatalog();
+
+    const decision = await resolvePipeline(
+        makeExtracted([], { tokens: 5000 }),
+        config,
+    );
+
+    assertEquals(decision.tier, "refused");
+    assertEquals(decision.route, "unmet:context");
+    assertEquals(decision.model, null);
+    assertEquals(decision.exhausted, true);
+
+    const heldBack = decision.skipped.find((s) => s.modelId === "held-back");
+
+    assert(heldBack.reason.includes("kept out of automatic routing"));
+    assert(decision.refusal.includes("'held-back'"));
+});
+
+Deno.test("exhaustion — a held-back model too small is not named", () => {
+    const config = heldBackCatalog();
+
+    config.catalog["held-back"].max_context = 200;
+
+    const intent = { candidates: ["small-default"] };
+    const result = selectModel(intent, 5000, config);
+
+    assertEquals(result.model, null);
+    assertEquals(result.skipped.length, 1);
+    assert(result.refusal.includes("largest context window"));
+    assert(!result.refusal.includes("held-back"));
+});
+
+//  ---------------------------------------------------------------------
 //  Client routes — the config names one model for one client
 //  ---------------------------------------------------------------------
 //  A client such as a grammar checker sends text that is not about
