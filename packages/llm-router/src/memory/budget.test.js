@@ -306,6 +306,38 @@ Deno.test("budget — with no other spelling nothing is added", () => {
     assert(!describeLoadedGap(BARE_LOADED).includes("differs only in case"));
 });
 
+//  A size_gib on a semantic profile that is not the active one. It
+//  counts only once the model is loaded, so a load of the model is of
+//  unknown size, and the sentence must not say it has no size_gib.
+const PROFILE_GAP = "the size_gib on its semantic profile counts only " +
+    "once the model is loaded, because that profile is not the active one";
+
+Deno.test("budget — a profile's size_gib is not called missing", () => {
+    const onMlx = computeBudget(terms({
+        unknownLoads: [{ ...BARE_LOADING, profileSized: true }],
+    }));
+
+    const plain = computeBudget(terms({
+        unknownLoads: [{ ...NEVER_SEEN, profileSized: true }],
+    }));
+
+    assertEquals(onMlx.freeBytes, null);
+    assertEquals(onMlx.unknowns, [
+        `'${BARE}' is loading on Ollama's MLX runner, where only a ` +
+        `size_gib sizes a model, and ${PROFILE_GAP}`,
+    ]);
+
+    assertEquals(plain.freeBytes, null);
+    assertEquals(plain.unknowns, [
+        `'never-seen:1b' is loading with no known size: it has not ` +
+        `been seen loaded, and ${PROFILE_GAP}`,
+    ]);
+
+    //  Still waited on: the load ends with its request.
+    assertEquals(onMlx.configGap, false);
+    assertEquals(plain.configGap, false);
+});
+
 Deno.test("budget — runners that cannot be read make free unknown", () => {
     const budget = computeBudget(terms({ runnersError: "timed out" }));
 
@@ -588,6 +620,33 @@ Deno.test("load — an MLX model with no size_gib waits, with the fix", () => {
         "'voxtral:32k' is on Ollama's MLX runner and has no size_gib",
     );
     assertStringIncludes(got.reason, MLX_FIX);
+});
+
+Deno.test("load — a profile's size_gib is not called missing", () => {
+    const unknown = { bytes: null, source: "unknown", profileSized: true };
+
+    const plain = decideLoad(computeBudget(terms()), target(unknown));
+    const onMlx = decideLoad(
+        computeBudget(terms()),
+        target({ ...unknown, runner: "mlx" }),
+    );
+
+    //  Waited on, like any load of unknown size.
+    assert(!plain.fits);
+    assert(!plain.neverFits);
+    assert(!onMlx.fits);
+    assert(!onMlx.neverFits);
+
+    assertEquals(
+        plain.reason,
+        `'voxtral:32k' has no known size: it has not been seen loaded, ` +
+            `and ${PROFILE_GAP}`,
+    );
+    assertEquals(
+        onMlx.reason,
+        `'voxtral:32k' is on Ollama's MLX runner, where only a size_gib ` +
+            `sizes a model, and ${PROFILE_GAP}`,
+    );
 });
 
 Deno.test("load — a size_gib in another case is named to a load", () => {
