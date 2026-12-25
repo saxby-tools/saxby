@@ -27,7 +27,7 @@
 //  terms and decides what to do with the answer.
 
 import { formatGib, RUNNER_MLX } from "@saxby/core";
-import { describeCeilingGap } from "./ceiling.js";
+import { describeCeilingGap, describeMarginGap } from "./ceiling.js";
 
 //  Why the backend's number is not taken for the size of a model on
 //  the MLX runner, and the one fix. Every sentence about such a model
@@ -286,6 +286,21 @@ function verdict(fits, reason, neverFits = false) {
     return { fits, neverFits, reason };
 }
 
+//  Why a request larger than the room can never fit. A margin that
+//  takes the whole ceiling is named, with the setting to change: no
+//  size fits under it, and "leaves -4.0 GiB" does not say which of
+//  three terms to look at (ceiling.js).
+function describeRoom(budget) {
+    const marginGap = describeMarginGap(budget);
+
+    if (marginGap !== null) {
+        return marginGap;
+    }
+
+    return `the ceiling less the margin and the pinned models leaves ` +
+        formatGib(budget.roomBytes);
+}
+
 /**
  * Whether a job reservation fits now.
  * @param {ReturnType<typeof computeBudget>} budget
@@ -306,8 +321,7 @@ export function decideReservation(budget, bytes) {
     if (bytes > budget.roomBytes) {
         return verdict(
             false,
-            `${wanted} can never fit: the ceiling less the margin and ` +
-                `the pinned models leaves ${formatGib(budget.roomBytes)}`,
+            `${wanted} can never fit: ${describeRoom(budget)}`,
             true,
         );
     }
@@ -353,9 +367,8 @@ export function decideLoad(budget, target) {
     if (target.bytes > budget.roomBytes) {
         return verdict(
             false,
-            `${name} needs ${needed} and can never fit: the ceiling ` +
-                `less the margin and the pinned models leaves ` +
-                formatGib(budget.roomBytes),
+            `${name} needs ${needed} and can never fit: ` +
+                describeRoom(budget),
             true,
         );
     }
