@@ -1,5 +1,5 @@
 import { Command } from "@cliffy/command";
-import { join, resolve } from "@std/path";
+import { resolve } from "@std/path";
 import {
     fetchInstanceStatus,
     getInstanceDir,
@@ -61,6 +61,12 @@ async function isExecutableFile(path) {
     return (info.mode & EXECUTABLE_BITS) !== 0;
 }
 
+//  The first executable `name` in a PATH-style list, as an absolute
+//  path. A shell reads a relative entry against the folder it is in,
+//  and so does this, before the file is looked for: the path that
+//  comes back is the one that was checked. Through v0.9.10 a relative
+//  entry came back relative and went into the service file that way,
+//  and a supervisor does not start a service from this folder.
 async function findOnPath(name, searchPath) {
     const dirs = searchPath.split(":");
 
@@ -69,7 +75,7 @@ async function findOnPath(name, searchPath) {
             continue;
         }
 
-        const candidate = join(dir, name);
+        const candidate = resolve(dir, name);
 
         if (await isExecutableFile(candidate)) {
             return candidate;
@@ -79,8 +85,8 @@ async function findOnPath(name, searchPath) {
     return null;
 }
 
-//  `--bin` when given, else the first saxbyd on PATH. Throws with a
-//  message for whoever ran the command.
+//  `--bin` when given, else the first saxbyd on PATH. Absolute either
+//  way. Throws with a message for whoever ran the command.
 async function locateBinary(flag, searchPath) {
     if (flag) {
         const path = resolve(flag);
@@ -149,7 +155,11 @@ function describeWrapper(path) {
 
 /**
  * An absolute path to the binary the service will run, fixed at
- * install time. A service never searches PATH at boot.
+ * install time. A service never searches PATH at boot. A relative
+ * `--bin`, and a relative entry on PATH, count from the folder the
+ * command runs in. A link is kept as the link, never traded for the
+ * file it points at: Homebrew's `bin/saxbyd` is one, and an upgrade
+ * repoints it.
  *
  * Refuses a `deno install` wrapper, found on PATH or named by
  * `--bin`. The wrapper runs `deno` through PATH, and a supervisor
