@@ -327,6 +327,282 @@ Deno.test({
     },
 });
 
+//  =====================================================================
+//  A message is more than its text
+//  =====================================================================
+//  The hash once covered a message's text and nothing else, so every
+//  message with no text hashed as an empty one. A spoken message was
+//  the same message as every other spoken message, and since the
+//  conversation key is the first user message's hash, every
+//  conversation that opened with a clip or an image was one
+//  conversation. The first-seen time of the oldest was stamped on
+//  all of them.
+
+//  Two conversations nineteen days apart, then a resume the day after.
+const DEC_1_AT = "2026-12-01T15:00:00.000Z";
+const DEC_20_AT = "2026-12-20T15:00:00.000Z";
+const DEC_20_LATER_AT = "2026-12-20T15:05:00.000Z";
+const DEC_21_AT = "2026-12-21T18:05:00.000Z";
+
+const NOTE_DEC_20 = "[It is 9:00 a.m. on Sunday, December 20, 2026 " +
+    "(America/Chicago).]";
+const NOTE_DEC_20_LATER = "[It is 9:05 a.m. on Sunday, December 20, 2026 " +
+    "(America/Chicago).]";
+
+function audioPart(data) {
+    return { type: "input_audio", input_audio: { data, format: "wav" } };
+}
+
+function imagePart(url) {
+    return { type: "image_url", image_url: { url } };
+}
+
+function textPart(text) {
+    return { type: "text", text };
+}
+
+/**
+ * The text of a stamped message, sent as a string or as parts.
+ */
+function readNote(content) {
+    if (typeof content === "string") {
+        return content;
+    }
+
+    return content.find((part) => part.type === "text").text;
+}
+
+//  The gap as it was found: a voice-only conversation on Dec. 1, a
+//  new one on Dec. 20. On its second turn the new one's first message
+//  was stamped Dec. 1, and its latest was told the conversation had
+//  resumed after 3 weeks away.
+Deno.test({
+    name: "prefix — two conversations opened by a clip stay two",
+    sanitizeResources: false,
+    fn: async () => {
+        const log = await openLog();
+
+        await stamp({ messages: [user([audioPart("one")])] }, {
+            log,
+            receivedAt: DEC_1_AT,
+        });
+
+        log.flush();
+
+        await stamp({ messages: [user([audioPart("two")])] }, {
+            log,
+            receivedAt: DEC_20_AT,
+        });
+
+        log.flush();
+
+        const second = await stamp({
+            messages: [
+                user([audioPart("two")]),
+                assistant("noted"),
+                user([audioPart("three")]),
+            ],
+        }, { log, receivedAt: DEC_20_LATER_AT });
+
+        //  Said on Dec. 20, and nobody was away.
+        assertEquals(second.messages[1].content, [
+            textPart(NOTE_DEC_20),
+            audioPart("two"),
+        ]);
+        assertEquals(second.result, { gapHours: null });
+
+        assertEquals(countSeen(log), { conversations: 2, messages: 3 });
+
+        //  The same clip, sent back the next day, is the same message:
+        //  the conversation is found by it, with both of its times.
+        const resumed = await stamp({
+            messages: [
+                user([audioPart("two")]),
+                assistant("noted"),
+                user([audioPart("three")]),
+                assistant("and that"),
+                user("any news"),
+            ],
+        }, { log, receivedAt: DEC_21_AT });
+
+        assertEquals(resumed.messages[1].content, [
+            textPart(NOTE_DEC_20),
+            audioPart("two"),
+        ]);
+        assertEquals(resumed.messages[3].content, [
+            textPart(NOTE_DEC_20_LATER),
+            audioPart("three"),
+        ]);
+        assertEquals(resumed.result, { gapHours: 27 });
+
+        log.close();
+    },
+});
+
+Deno.test({
+    name: "prefix — an image alone is told from another image",
+    sanitizeResources: false,
+    fn: async () => {
+        const log = await openLog();
+
+        await stamp({ messages: [user([imagePart("data:one")])] }, {
+            log,
+            receivedAt: DEC_1_AT,
+        });
+
+        await stamp({ messages: [user([imagePart("data:two")])] }, {
+            log,
+            receivedAt: DEC_20_AT,
+        });
+
+        assertEquals(countSeen(log), { conversations: 2, messages: 2 });
+
+        log.close();
+    },
+});
+
+//  A client with one fixed instruction sends the same words beside
+//  every clip. The words alone made those one message too.
+Deno.test({
+    name: "prefix — the same words beside two clips are two messages",
+    sanitizeResources: false,
+    fn: async () => {
+        const log = await openLog();
+        const ask = textPart("Transcribe this audio.");
+
+        await stamp({ messages: [user([ask, audioPart("one")])] }, {
+            log,
+            receivedAt: DEC_1_AT,
+        });
+
+        await stamp({ messages: [user([ask, audioPart("two")])] }, {
+            log,
+            receivedAt: DEC_20_AT,
+        });
+
+        assertEquals(countSeen(log), { conversations: 2, messages: 2 });
+
+        log.close();
+    },
+});
+
+//  Any part that is not text counts, whatever its kind: a part Saxby
+//  has no name for must not bring the empty hash back.
+Deno.test({
+    name: "prefix — a part of a kind Saxby does not know still counts",
+    sanitizeResources: false,
+    fn: async () => {
+        const log = await openLog();
+
+        function file(data) {
+            return { type: "file", file: { file_data: data } };
+        }
+
+        await stamp({ messages: [user([file("one")])] }, {
+            log,
+            receivedAt: DEC_1_AT,
+        });
+
+        await stamp({ messages: [user([file("two")])] }, {
+            log,
+            receivedAt: DEC_20_AT,
+        });
+
+        assertEquals(countSeen(log), { conversations: 2, messages: 2 });
+
+        log.close();
+    },
+});
+
+//  The three below hold on a build from before the change too. They
+//  pin what it had to leave alone.
+
+//  A row written before the change is keyed by the hash of the text.
+//  A message that is text and nothing else must still find it, sent
+//  as a string or as parts, or every conversation in the table would
+//  be stamped as new once.
+Deno.test({
+    name: "prefix — a text-only message hashes as it always has",
+    sanitizeResources: false,
+    fn: async () => {
+        const log = await openLog();
+        const hash = await log.hashPrompt("hello");
+
+        log.rememberFirstSeen(hash, [hash], FIRST_AT);
+        log.flush();
+
+        for (const first of ["hello", [textPart("hello")]]) {
+            const { messages } = await stamp({
+                messages: [user(first), assistant("hi"), user("any news")],
+            }, { log, receivedAt: NEXT_DAY_AT });
+
+            assertEquals(
+                readNote(messages[1].content),
+                `${NOTE_FIRST} hello`,
+            );
+        }
+
+        assertEquals(countSeen(log), { conversations: 1, messages: 2 });
+
+        log.close();
+    },
+});
+
+Deno.test({
+    name: "prefix — a clip sent twice in one conversation is one message",
+    sanitizeResources: false,
+    fn: async () => {
+        const log = await openLog();
+
+        await stamp({
+            messages: [
+                user([audioPart("one")]),
+                assistant("noted"),
+                user([audioPart("one")]),
+                assistant("again"),
+                user("thanks"),
+            ],
+        }, { log, receivedAt: DEC_1_AT });
+
+        assertEquals(countSeen(log), { conversations: 1, messages: 2 });
+
+        log.close();
+    },
+});
+
+//  Saxby sends a clip upstream ahead of an image the client put
+//  first (pipeline/audio-first.js). If a later request carried the
+//  message in that order, it would still be the same message.
+Deno.test({
+    name: "prefix — the order of a message's parts does not change it",
+    sanitizeResources: false,
+    fn: async () => {
+        const log = await openLog();
+        const picture = imagePart("data:one");
+        const sound = audioPart("one");
+
+        await stamp({ messages: [user([picture, sound])] }, {
+            log,
+            receivedAt: FIRST_AT,
+        });
+
+        log.flush();
+
+        const { result } = await stamp({
+            messages: [
+                user([sound, picture]),
+                assistant("a fox"),
+                user("thanks"),
+            ],
+        }, { log, receivedAt: NEXT_DAY_AT });
+
+        assertEquals(result, { gapHours: 27 });
+        assertEquals(countSeen(log), { conversations: 1, messages: 2 });
+
+        log.close();
+    },
+});
+
 Deno.test("prefix — with no log, every note is the arrival", async () => {
     const { notes, tracer } = fakeTracer();
 
