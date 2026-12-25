@@ -26,9 +26,22 @@
 //
 //  The API token is not part of this: saxbyd reads it at boot only.
 //
+//  The reloader is handed every config saxbyd serves: the one it boots
+//  with, when it is made, and each one a save swaps in. So it is where
+//  a warning about a config is named, once for each config as it
+//  starts serving. Today that is one warning, an embedding model in
+//  the catalog. Such a file is applied, not declined: a config that
+//  ran before must still run, so the model is named at every boot and
+//  after every reload that is applied, and the choice stays the
+//  operator's. A save that is declined or changes nothing names
+//  nothing, since the config serving has not changed.
+//
 //  Everything outside this file is passed in (the loader, the Tier 3
 //  warm-up, what to do after a swap, the clock, the console), so tests
-//  run it with no file and no network.
+//  run it with no file and no network. The one import is a check that
+//  reads only the config it is given.
+
+import { describeCatalogEmbedders } from "@saxby/core";
 
 /**
  * Top-level config fields a running daemon cannot change. An edit
@@ -148,6 +161,16 @@ export function createReloader(options) {
     //  Reloads run one at a time, in the order asked for.
     let last = Promise.resolve();
 
+    //  What a config is warned about, for whoever reads the log.
+    function nameWarnings(warnings) {
+        for (const warning of warnings) {
+            warn(`⚠️  ${warning}`);
+        }
+    }
+
+    //  The config saxbyd booted with starts serving now.
+    nameWarnings(describeCatalogEmbedders(state.config));
+
     function decline(reason) {
         declined = { at: new Date(now()).toISOString(), reason };
 
@@ -225,6 +248,9 @@ export function createReloader(options) {
 
         const semantic = await warmFor(next);
 
+        //  Read before the swap, since nothing after it may fail.
+        const warnings = describeCatalogEmbedders(next);
+
         //  Nothing below can fail or wait, so the swap and what
         //  follows it happen in one tick.
         state = { config: next, semantic };
@@ -232,6 +258,10 @@ export function createReloader(options) {
         declined = null;
 
         say(`🔄 Config reloaded: ${changed.join(", ")} changed.`);
+
+        //  After every swap, whatever changed: the warning is about
+        //  the config now serving, not about this edit.
+        nameWarnings(warnings);
 
         //  The swap is done, so a failure here must not read as a
         //  declined edit.

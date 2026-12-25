@@ -187,9 +187,18 @@ recorded.
 
 If every candidate is too small, Saxby falls back to the global
 default, but only if it fits and meets any requirement. Otherwise it
-uses the capable model with the largest context window. If no model
-in the catalog can take the request, it refuses with the size it
-needed and the largest window available.
+uses the capable model with the largest context window, chosen from
+the models routing can reach: one that claims a tag in
+`capabilities`, or that a persona names as its `default_model`. A
+model with neither is in the catalog to be asked for by name, and it
+is never a fallback; see
+[The catalog](configuration.md#the-catalog).
+
+If no model routing can reach can take the request, Saxby refuses
+it. The refusal gives the size it needed and the largest window in
+the catalog. When a model kept out of routing had room, the refusal
+names that model instead, and the decision's `skipped` list records
+why it was passed over.
 
 A client route has one candidate and no fallback. If the request
 does not fit the route's model, Saxby refuses it with the size it
@@ -333,7 +342,7 @@ The fields worth reading first:
 | `intent.tags`                     | What Tier 2 found                                        |
 | `abstentions`                     | Why each tier that declined, declined                    |
 | `semantic`                        | Tier 3's best match, score and margin, even when it lost |
-| `skipped`                         | Candidates that did not fit, and why                     |
+| `skipped`                         | Models considered and turned down, and why               |
 
 For many prompts at once, `saxby probe` prints Tier 3 scores and
 margins for a list of prompts. Running the daemon with `--trace`

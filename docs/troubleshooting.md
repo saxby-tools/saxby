@@ -45,11 +45,38 @@ comments; it does not forgive broken structure.
 - unknown field 'listen_prot' — check the spelling
 ```
 
-Every problem is listed at once, each with its path. Unknown fields
-are errors on purpose, so a typo cannot be silently ignored. A model
-named anywhere — `global_default_model`, a persona's
-`default_model`, `semantic.active` — must exist in the catalog. See
+Wrong values are all listed at once, each with its path. Unknown
+fields are listed one for each object that has any: two misspelled
+fields in the same entry show one line, and fixing it shows the
+next. They are errors on purpose, so a typo cannot be silently
+ignored. A model named anywhere — `global_default_model`, a persona's
+`default_model`, a client route — must exist in the catalog, and
+`semantic.active` must name one of `semantic.profiles`. See
 [Configuration](configuration.md).
+
+Two checks run only on a file whose shape is right: first the keys
+the validator would leave out with nothing said, all listed together,
+then the names that point at something missing, one at a time. So
+fixing one message can bring up the next.
+
+```
+- personas.prototype: 'prototype' cannot be a name here. The config validator leaves that name out, so the entry would be dropped with nothing said. Use another name.
+```
+
+`constructor`, `prototype` and `__proto__` cannot name an entry in
+`personas`, `catalog`, `client_names`, `client_defaults`,
+`client_routes` or `semantic.profiles`. Rename the entry. Written as
+a field anywhere else, each is an unknown field like any other.
+
+```
+- client_routes.LeanType: a client signature holds only lowercase letters, digits, '_', '.' and '-', such as 'leantype'
+- client_routes.-agent: no client has this signature: none starts with '-', and only one that starts with a letter ends with '-'
+```
+
+A key in `client_routes` or `client_defaults` must be a signature a
+client could have. `/saxby/v1/explain` shows the signature Saxby
+reads for a client; see
+[Requests go to the wrong model](#requests-go-to-the-wrong-model).
 
 ### The port is taken
 
@@ -86,6 +113,20 @@ that claim does nothing. Delete it from the config. Usually it is a
 typo. `TAG_WRITER` and `TAG_LONG_CONTEXT` are the other case: they
 were removed from the vocabulary, and older generated configs often
 claim them.
+
+### An embedding model in the catalog
+
+```
+⚠️  Catalog model 'bge-m3' is also the embedding model of semantic.profiles.bge-m3. An embedding model cannot answer a chat request, and any catalog model can be sent one, by name or by routing. If 'bge-m3' is an embedding model, take it out of the catalog. If it is a chat model, point the profile at an embedding model.
+```
+
+A model is in the catalog and a semantic profile also embeds with it.
+Anything in the catalog can be asked for as `saxby/<model>`, and an
+embedding model cannot answer a chat request. Delete its catalog
+entry. Tier 3 reads the profile, not the catalog, so it keeps
+working; if the entry carried a `size_gib`, move that to the profile.
+The warning is printed at every boot, and each time a saved config is
+applied, until the entry is gone. Saxby still runs.
 
 ### Tier 3 is off
 
@@ -195,6 +236,19 @@ No model in this Saxby catalog fits a request of about 1500000 tokens. The large
 The whole conversation is bigger than any model's `max_context`.
 Start a new conversation, or have the client trim history.
 
+### 400, only a model kept out of routing has room
+
+```
+No model that automatic routing may pick fits a request of about 150000 tokens. Large enough, but reachable by name only: 'big-model:70b'. A model with no capabilities that is not a default model is kept out of automatic routing.
+```
+
+A model in the catalog has room, and routing may not use it. It
+claims no `capabilities`, and it is not `global_default_model` or a
+persona's `default_model`, which is how a model is kept for requests
+that name it. Ask for it by name, as `saxby/<model>`. To let routing
+use it, give it a tag or make it a default; see
+[The catalog](configuration.md#the-catalog).
+
 ### 400, a client route's model cannot take it
 
 ```
@@ -207,7 +261,7 @@ claim `TAG_VISION` or `TAG_AUDIO` for an image or audio the request
 carries. Saxby refuses instead of moving the request to another
 model. Point the entry at a model that can take what this client
 sends, or remove it and the request is routed by its content. The
-code is `unmet_requirement`, as for the two above. See
+code is `unmet_requirement`, as for the three above. See
 [Client routes](configuration.md#client-routes).
 
 ### 502, upstream unreachable
@@ -424,7 +478,9 @@ sets `stream: false`, which marks it as background work. Many SDKs do
 this. See "Background requests" in [Routing](routing.md).
 
 **A model is skipped.** `skipped` in the `explain` output says why,
-usually that the conversation does not fit its `max_context`.
+usually that the conversation does not fit its `max_context`. On a
+refused request it also names a model that had room and is kept out
+of routing.
 
 **One client always gets the same model, or a client route is
 ignored.** `explain` answers for whoever calls it, so ask as that

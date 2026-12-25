@@ -32,8 +32,10 @@ const config = await loadConfig(instance);
 console.log(config.global_default_model);
 ```
 
-A config that does not validate throws with every problem listed,
-not just the first.
+A config that does not validate throws one error with its problems
+listed, one to a line. It is not always the whole list: one unknown
+field is named for each object that has any, and some checks run only
+on a file whose shape is right.
 
 ## What is in it
 

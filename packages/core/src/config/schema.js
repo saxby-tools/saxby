@@ -60,10 +60,36 @@ export const REASONING_EFFORT_NONE = "none";
  */
 export const USER_HEADER_PREFIX = "x-openwebui-user-";
 
-//  A client signature as the router's log/client.js spells it: the
-//  User-Agent's product token, lowercased. "LeanType/1.0" is
-//  "leantype". A key in any other shape would never match a client.
-const CLIENT_SIGNATURE = /^[a-z][a-z0-9_.-]*$/;
+//  A client signature as the router's log/client.js spells it. Every
+//  one is made of lowercase letters, digits, "_", "." and "-". How it
+//  may start and end depends on the header it was read from:
+//
+//    User-Agent  the first word, which starts with a letter and may
+//                end with a hyphen: "LeanType/1.0" is "leantype"
+//    X-Title     the client's own name, which may start with a digit,
+//                "_" or ".", and never starts or ends with a hyphen:
+//                "3D Studio" is "3d-studio"
+//    Origin      a browser extension, "ext-<id>", which is the
+//                User-Agent's shape
+//
+//  A key in any other shape would never match a client, so it is
+//  refused, with the rule it broke.
+const SIGNATURE_CHARACTERS = /^[a-z0-9_.-]+$/;
+const SIGNATURE_FROM_USER_AGENT = /^[a-z]/;
+const SIGNATURE_FROM_TITLE = /^[^-](.*[^-])?$/;
+
+//  Every part of the config that is a map keyed by a name its author
+//  chooses, as a path from the top. Everything else in the file is an
+//  object with fixed fields. A key the validator did not take is
+//  reported in the words that fit the kind it sat in (findUntakenKeys).
+const NAMED_MAPS = [
+    ["personas"],
+    ["catalog"],
+    ["client_names"],
+    ["client_defaults"],
+    ["client_routes"],
+    ["semantic", "profiles"],
+];
 
 //  Named so the error can say what a good value looks like.
 const TIMEZONE_EXAMPLE = "America/Chicago";
@@ -107,6 +133,41 @@ export function isTimeZone(name) {
 
     return name.includes("/");
 }
+
+/**
+ * Whether a key made of a signature's characters starts and ends as
+ * one read from some header would. The characters are checked apart
+ * from this, so each refusal names one rule.
+ * @param {string} key
+ * @returns {boolean}
+ */
+function hasSignatureEnds(key) {
+    //  An empty key has no ends. The character check refuses it.
+    if (key === "") {
+        return true;
+    }
+
+    if (SIGNATURE_FROM_USER_AGENT.test(key)) {
+        return true;
+    }
+
+    return SIGNATURE_FROM_TITLE.test(key);
+}
+
+//  A key of client_defaults or client_routes.
+const ClientSignatureSchema = v.pipe(
+    v.string(),
+    v.regex(
+        SIGNATURE_CHARACTERS,
+        "a client signature holds only lowercase letters, digits, " +
+            "'_', '.' and '-', such as 'leantype'",
+    ),
+    v.check(
+        hasSignatureEnds,
+        "no client has this signature: none starts with '-', and " +
+            "only one that starts with a letter ends with '-'",
+    ),
+);
 
 /**
  * A tag as the vocabulary spells it: uppercase letters, digits and
@@ -308,8 +369,10 @@ export const MessagePrefixSchema = v.strictObject({
 /**
  * The whole config file. Unknown fields are refused rather than
  * ignored, so a misspelt key cannot pass for a setting that took.
+ * A strict object alone lets a field named `constructor` or
+ * `toString` through, which validateConfig closes (findUntakenKeys).
  * Checks across fields, such as every named model being in the
- * catalog, live in validateConfig.
+ * catalog, live in validateConfig too.
  */
 export const SaxbyConfigSchema = v.strictObject({
     listen_port: v.optional(
@@ -374,16 +437,7 @@ export const SaxbyConfigSchema = v.strictObject({
     //  cannot be told to send a field itself, such as a phone
     //  keyboard, gets it here. The request's own value always wins.
     client_defaults: v.optional(
-        v.record(
-            v.pipe(
-                v.string(),
-                v.regex(
-                    CLIENT_SIGNATURE,
-                    "a client signature is lowercase, such as 'leantype'",
-                ),
-            ),
-            ClientDefaultsSchema,
-        ),
+        v.record(ClientSignatureSchema, ClientDefaultsSchema),
         {},
     ),
     //  Keyed by client signature, as client_defaults is. A client
@@ -393,13 +447,7 @@ export const SaxbyConfigSchema = v.strictObject({
     //  validateConfig checks the model is one the catalog holds.
     client_routes: v.optional(
         v.record(
-            v.pipe(
-                v.string(),
-                v.regex(
-                    CLIENT_SIGNATURE,
-                    "a client signature is lowercase, such as 'leantype'",
-                ),
-            ),
+            ClientSignatureSchema,
             v.string("a client route names one catalog model"),
         ),
         {},
@@ -457,9 +505,15 @@ function validateReferentialIntegrity(config) {
         }
     }
 
-    // 3. Check semantic active profile
-    if (config.semantic && config.semantic.active) {
-        if (!config.semantic.profiles[config.semantic.active]) {
+    // 3. Check semantic active profile. An own key only: `constructor`
+    //    is a key every plain object answers to, and read as a plain
+    //    property it passed for a profile. Every name is checked, the
+    //    empty one too: the schema makes `active` a string, and a
+    //    test for a truthy one let "" through to the daemon.
+    if (config.semantic) {
+        const profiles = config.semantic.profiles;
+
+        if (!Object.hasOwn(profiles, config.semantic.active)) {
             throw new Error(
                 `semantic.active '${config.semantic.active}' is not ` +
                     `one of semantic.profiles`,
@@ -480,6 +534,106 @@ function validateReferentialIntegrity(config) {
 }
 
 /**
+ * The line for a field the schema does not have. One wording, whether
+ * valibot found the field or findUntakenKeys did.
+ */
+function describeUnknownField(path) {
+    return `unknown field '${path}' — check the spelling`;
+}
+
+/**
+ * The line for a name the validator leaves out of a map.
+ */
+function describeLeftOutName(path, name) {
+    return `${path.join(".")}.${name}: '${name}' cannot be a name ` +
+        `here. The config validator leaves that name out, so the ` +
+        `entry would be dropped with nothing said. Use another name.`;
+}
+
+/**
+ * Whether a path from the top of the config is one of NAMED_MAPS.
+ */
+function isNamedMap(path) {
+    for (const map of NAMED_MAPS) {
+        if (map.length !== path.length) {
+            continue;
+        }
+
+        if (map.every((key, index) => key === path[index])) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+/**
+ * Adds one line for every key the file holds and the validator did
+ * not take, at this value and below it.
+ *
+ * valibot lets two kinds of key through with nothing said, and both
+ * end the same way: the key is in the file and not in what comes
+ * back.
+ *
+ *   a map     a record drops a key named `constructor`, `prototype`
+ *             or `__proto__`, as its own guard. A client route under
+ *             such a name routed nothing, and a persona was reached
+ *             by no /command.
+ *   a field   a strict object asks whether a field is known with
+ *             `key in entries`, and every plain object answers to
+ *             `constructor`, `toString` and their kin. A field of
+ *             that name passed as known and was left out, the one
+ *             unknown field that did not stop the boot.
+ *
+ * So what was written is compared with what came back, key by key.
+ * No list of names is kept here to fall out of step with valibot's.
+ * A key that cannot take is refused, so the file never says more
+ * than the running config does.
+ * @param {unknown} written - A value from the file as parsed.
+ * @param {unknown} kept - What the schema made of that value.
+ * @param {Array<string | number>} path - Where the value sits.
+ * @param {string[]} lines - Collects the problems found.
+ */
+function findUntakenKeys(written, kept, path, lines) {
+    if (written === null) {
+        return;
+    }
+
+    if (typeof written !== "object") {
+        return;
+    }
+
+    if (Array.isArray(written)) {
+        for (let index = 0; index < written.length; index++) {
+            findUntakenKeys(
+                written[index],
+                kept[index],
+                [...path, index],
+                lines,
+            );
+        }
+
+        return;
+    }
+
+    const named = isNamedMap(path);
+
+    for (const key of Object.keys(written)) {
+        if (Object.hasOwn(kept, key)) {
+            findUntakenKeys(written[key], kept[key], [...path, key], lines);
+            continue;
+        }
+
+        if (named) {
+            lines.push(`- ${describeLeftOutName(path, key)}`);
+            continue;
+        }
+
+        lines.push(`- ${describeUnknownField([...path, key].join("."))}`);
+    }
+}
+
+/**
  * One readable line per valibot issue. The raw issue objects name an
  * unknown field "Expected never but received 1" and bury the field
  * name in a nested path dump.
@@ -488,7 +642,7 @@ function describeIssue(issue) {
     const path = (issue.path || []).map((item) => item.key).join(".");
 
     if (issue.type === "strict_object") {
-        return `unknown field '${path}' — check the spelling`;
+        return describeUnknownField(path);
     }
 
     if (!path) {
@@ -512,6 +666,17 @@ export function validateConfig(rawConfig) {
         throw new Error(lines.join("\n"));
     }
 
+    //  Before the checks across fields: a catalog entry that was left
+    //  out would otherwise be reported as a model missing from the
+    //  catalog, which sends the reader to the wrong line.
+    const untaken = [];
+
+    findUntakenKeys(rawConfig, result.output, [], untaken);
+
+    if (untaken.length > 0) {
+        throw new Error(untaken.join("\n"));
+    }
+
     try {
         validateReferentialIntegrity(result.output);
     } catch (err) {
@@ -519,4 +684,59 @@ export function validateConfig(rawConfig) {
     }
 
     return result.output;
+}
+
+/**
+ * Names each catalog model that a semantic profile also names as its
+ * embedding model, one warning per model.
+ *
+ * An embedding model must never be in the catalog: anything there can
+ * be sent a chat request, and an embedder cannot answer one. That
+ * rule was kept only by `saxby config generate`, which a hand-written
+ * file never met.
+ *
+ * Returns warnings and refuses nothing. A config with an embedder in
+ * its catalog ran before this check, and an upgrade must not stop it.
+ * The lines are for saxbyd to print each time it starts serving a
+ * config, so the model is named and the choice stays the operator's,
+ * as with a short API token.
+ *
+ * A semantic profile is the only place a config says a model is an
+ * embedder, so one that no profile names is not seen here. The names
+ * are compared as written. A profile that is not active counts: its
+ * model is an embedder by the file's own word.
+ * @param {Object} config - A validated config.
+ * @returns {string[]} human-readable warnings
+ */
+export function describeCatalogEmbedders(config) {
+    const profiles = config.semantic?.profiles ?? {};
+
+    //  Model, then every profile that names it, in the file's order.
+    const named = new Map();
+
+    for (const [profileName, profile] of Object.entries(profiles)) {
+        if (!Object.hasOwn(config.catalog, profile.model)) {
+            continue;
+        }
+
+        const paths = named.get(profile.model) ?? [];
+
+        paths.push(`semantic.profiles.${profileName}`);
+        named.set(profile.model, paths);
+    }
+
+    const warnings = [];
+
+    for (const [model, paths] of named) {
+        warnings.push(
+            `Catalog model '${model}' is also the embedding model of ` +
+                `${paths.join(" and ")}. An embedding model cannot ` +
+                `answer a chat request, and any catalog model can be ` +
+                `sent one, by name or by routing. If '${model}' is an ` +
+                `embedding model, take it out of the catalog. If it is ` +
+                `a chat model, point the profile at an embedding model.`,
+        );
+    }
+
+    return warnings;
 }
