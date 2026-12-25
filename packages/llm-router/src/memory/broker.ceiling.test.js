@@ -175,3 +175,85 @@ Deno.test("broker — a probe that does not say so is not lowered", async () => 
     assertEquals(got.budget.ceilingBytes, gibToBytes(96));
     assertEquals(got.budget.ceilingSource, WIRED_LIMIT_KEY);
 });
+
+//  =====================================================================
+//  A reading that failed, and a margin with no room under it
+//  =====================================================================
+
+const SMI_FAILED = "/usr/bin/nvidia-smi gave no answer in 5 s, tried twice";
+
+//  What the NVIDIA probe reports when both of its tries failed.
+const FAILED_READING = {
+    ceilingBytes: null,
+    ceilingSource: SMI_FAILED,
+    usedBytes: null,
+    usedSource: SMI_FAILED,
+    ceilingTransient: true,
+};
+
+const NOBODY_SET = {
+    ceilingBytes: null,
+    ceilingSource: "no NVIDIA driver and no AMD device was found",
+    usedBytes: null,
+    usedSource: "/proc/meminfo could not be read",
+};
+
+Deno.test("broker — a failed reading is refused with 'try again'", async () => {
+    const { broker, sleeps } = harness({
+        reading: FAILED_READING,
+        lowers: true,
+    });
+
+    const got = await reserve(broker, 1);
+
+    assertEquals(got.admitted, false);
+    assertEquals(got.code, "memory_unavailable");
+    assertStringIncludes(got.reason, "so try again");
+    assertStringIncludes(got.reason, SMI_FAILED);
+
+    //  At once: the probe has tried twice, so nothing is waited on.
+    assertEquals(sleeps, []);
+});
+
+Deno.test("broker — an unset ceiling is not told to try again", async () => {
+    const { broker } = harness({ reading: NOBODY_SET, lowers: true });
+    const got = await reserve(broker, 1);
+
+    assertEquals(got.admitted, false);
+    assertStringIncludes(got.reason, "the memory ceiling is unknown");
+    assertEquals(got.reason.includes("try again"), false);
+});
+
+Deno.test("broker — ceiling_gib fills in for a failed reading", async () => {
+    const { broker } = harness({
+        reading: FAILED_READING,
+        memory: { ceiling_gib: 3 },
+        lowers: true,
+    });
+
+    //  The operator's number stands in, and the source says why.
+    const got = await reserve(broker, 2);
+
+    assertEquals(got.admitted, true);
+    assertEquals(got.budget.ceilingBytes, gibToBytes(3));
+    assertEquals(
+        got.budget.ceilingSource,
+        `memory.ceiling_gib, because ${SMI_FAILED}`,
+    );
+});
+
+Deno.test("broker — the default margin on a 4 GiB card is named", async () => {
+    const { broker, sleeps } = harness({
+        reading: CARD,
+        memory: { margin_gib: 8 },
+        lowers: true,
+    });
+
+    const got = await reserve(broker, 1);
+
+    assertEquals(got.admitted, false);
+    assertStringIncludes(got.reason, "1.0 GiB can never fit");
+    assertStringIncludes(got.reason, "memory.margin_gib (8.0 GiB)");
+    assertStringIncludes(got.reason, "set memory.margin_gib");
+    assertEquals(sleeps, []);
+});
