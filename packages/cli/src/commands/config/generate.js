@@ -132,9 +132,10 @@ export function listMlxModels(models, runners, canonicalName) {
 
 /**
  * Comment lines for the catalog when it holds models on the MLX
- * runner. A comment and not a value: what such a model grows to is
- * not something the backend reports, so generate has no size_gib to
- * write, and a made-up one would be trusted by the broker.
+ * runner. A comment and not a value: generate has no size for such a
+ * model that the broker would take, and a made-up size_gib would be
+ * trusted by it. The words hold for every Ollama build, one that
+ * reports only what the runner holds and one that predicts.
  * @param {string[]} models - From listMlxModels.
  * @returns {string[]} Empty when there is nothing to say.
  */
@@ -146,9 +147,9 @@ export function describeMlxCatalog(models) {
     return [
         "These models run on Ollama's MLX runner:",
         ...models.map((model) => `  ${model}`),
-        "The memory broker cannot size them from the backend, which",
-        "reports what that runner holds now, not what it grows to. Give",
-        'each "size_gib", sized at the context length it is loaded with.',
+        "The memory broker does not take the backend's number for their",
+        "size: it may be only what that runner holds so far. Give each",
+        '"size_gib", sized at the context length it is loaded with.',
         "Until then, saxby reserve refuses jobs while one is loaded.",
     ];
 }
