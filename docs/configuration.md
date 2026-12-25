@@ -436,6 +436,10 @@ ninety days is dropped from it. The table is observability's: with no
 decision log, every message gets the arrival time, and `--verbose`
 prints a `NOTE` line saying so.
 
+A message with a sound clip keeps the clip first. The note goes in
+front of the message's text, behind the audio; see
+[Audio goes first](routing.md#audio-goes-first).
+
 The decision log records that the note was on (`message_prefix`) and
 the gap in hours the latest note named (`message_prefix_gap_hours`),
 never the note's text: when you were at the keyboard is yours.
@@ -519,6 +523,14 @@ code, never a heading. A fence's language name is kept when it looks
 like one (`js`, `c++`), and dropped when it does not. Some of those
 numbers describe the last user message and some the whole request;
 [Routing](routing.md#in-the-decision-log) says which.
+
+**A reordered message is counted, not kept.** Saxby moves a
+message's audio ahead of its other parts before a chat request goes
+to the backend; [Audio goes first](routing.md#audio-goes-first) says
+why. The row's `audio_moved` column holds how many messages that
+changed: a number, and nothing from any message. 0 means nothing was
+moved. A row written before Saxby did this has NULL there. No setting
+turns the move off.
 
 **Who called through a proxy is off unless you turn it on.** A
 request that came in through a [trusted proxy](#trusted-proxies)
