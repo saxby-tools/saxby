@@ -6,10 +6,12 @@ and needs no root.
 
 ## Install
 
-The service runs a compiled `saxbyd`, never a source checkout. A
-service that ran `deno run` from the repository would pick up any
-half-finished edit on its next restart. Deploy a build first (see
-[Releasing](releasing.md)), then:
+The service runs a compiled `saxbyd`, never a source checkout and
+never a `deno install` wrapper. A service that ran `deno run` from
+the repository would pick up any half-finished edit on its next
+restart. Install a binary first, one of the ways
+[Getting started](getting-started.md) lists, or deploy a build from a
+checkout (see [Releasing](releasing.md)), then:
 
 ```bash
 saxby service install
@@ -21,6 +23,40 @@ refuses to install when something else already holds the instance's
 port — another saxbyd, or a program that is not saxbyd — since the
 new service would only crash-loop against it. Stop the other one
 first.
+
+Install also refuses the `saxbyd` that `deno install` writes. That
+file is not the program. It is a small shell script that runs `deno`.
+Install stops when it finds that script, on `PATH` or named with
+`--bin`:
+
+```
+❌ /Users/you/.deno/bin/saxbyd is a 'deno install' wrapper script, not a compiled saxbyd.
+   A service starts with a short PATH, so the wrapper may not find 'deno'.
+   Install Saxby with Homebrew, from the AUR or from a release (docs/getting-started.md), or pass --bin <path> to a compiled saxbyd.
+   Running 'saxbyd' in a terminal still works.
+```
+
+There are two reasons. The script finds `deno` through `PATH`, and
+launchd and systemd start a service with a short `PATH` of their own,
+not your shell's. And a compiled `saxbyd` carries its permissions
+inside it, while the script's are whatever `deno install` was given.
+Only the service needs the binary: `saxbyd` typed in a terminal runs
+from the wrapper as before.
+
+If the wrapper comes first on `PATH` and a compiled `saxbyd` sits
+somewhere else, name the binary. Install will not pass over the
+wrapper to find one on its own. The service would then run a
+different `saxbyd` than the one a terminal starts, with nothing said.
+
+```bash
+saxby service install --bin ~/.local/bin/saxbyd
+```
+
+That script is the only file install refuses on sight. It knows it by
+the lines Deno writes at its top, which a compiled binary never has.
+Any other file is taken as given, a launcher script of your own
+included. A file install cannot read is taken too, with a warning
+that it was not checked.
 
 If `XDG_CONFIG_HOME` is set when you install, it is written into the
 service so the service reads the same config `saxby` does. Every
