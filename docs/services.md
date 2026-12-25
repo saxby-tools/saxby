@@ -71,9 +71,11 @@ untested. For a service, use a binary from a release, Homebrew or the
 AUR.
 
 If `XDG_CONFIG_HOME` is set when you install, it is written into the
-service so the service reads the same config `saxby` does. Every
-service also gets `NO_COLOR=1`, which keeps terminal color codes out
-of its log.
+service so the service reads the same config `saxby` does. It is
+written as a full path. A relative value, such as `conf`, counts from
+the folder you ran install in, and the service manager does not start
+the service there. Every service also gets `NO_COLOR=1`, which keeps
+terminal color codes out of its log.
 
 |                  | macOS                       | Linux                         |
 | ---------------- | --------------------------- | ----------------------------- |
@@ -81,6 +83,13 @@ of its log.
 | Named instance   | `tools.saxby.router.<name>` | `saxbyd-<name>.service`       |
 | Service file     | `~/Library/LaunchAgents/`   | `~/.config/systemd/user/`     |
 | Logs             | `~/Library/Logs/saxby/`     | `journalctl --user -u <unit>` |
+
+On Linux, with `XDG_CONFIG_HOME` set, install writes the unit file
+under that folder, in `systemd/user/`, and not under `~/.config`.
+
+On macOS, the service file and the logs live under your home folder,
+so the `saxby service` commands need `HOME` and stop with a message
+when it is not set.
 
 On macOS, the first install shows a "Background Items Added"
 notification. That is expected.
