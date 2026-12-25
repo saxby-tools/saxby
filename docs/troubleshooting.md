@@ -275,6 +275,10 @@ that name it. Ask for it by name, as `saxby/<model>`. To let routing
 use it, give it a tag or make it a default; see
 [The catalog](configuration.md#the-catalog).
 
+This message can end with the same sentence about a `system_prefix`
+as the one above, and it means the same: the model it names had room
+for the request and not for its own prefix as well.
+
 ### 400, a client route's model cannot take it
 
 ```
