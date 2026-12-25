@@ -800,10 +800,15 @@ cat /sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/cgroup.c
 With `--scope`, `systemd-run` does not start the job as a child. It
 becomes the job. So the process `saxby reserve` holds, and saxbyd
 checks with `kill -0`, is the job itself, and its exit code and
-signals pass straight through, as on macOS. Two things differ. A
-command that cannot be started is reported by `systemd-run` with its
-own exit code, not 127. And `systemd-run` prints the scope's name
-before the job starts.
+signals pass straight through, as on macOS. Three things differ:
+
+- A command that cannot be started is reported by `systemd-run` with
+  its own exit code, not 127.
+- `systemd-run` prints the scope's name before the job starts.
+- The scope belongs to your systemd user manager, which stops when
+  you log out of your last session. A job still running then is
+  stopped with it, unless lingering is on for your user
+  (`loginctl enable-linger`), as for [the service](services.md).
 
 There is no MLX cap to build: MLX takes its limit from a call, not
 the environment, so an MLX job sets it from `SAXBY_RESERVED_BYTES`
