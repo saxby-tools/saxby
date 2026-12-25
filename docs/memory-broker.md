@@ -107,7 +107,9 @@ clients that skip Saxby.
 and its `size_gib`.** Pinned or not. The `size_gib` is the model's
 catalog entry's or, for an embedder, a semantic profile's: the active
 profile's always, and any other profile's while its model is loaded.
-A model the config gives no size keeps the backend's number. A larger
+When two give a size for one loaded model that is not pinned, two
+profiles or a profile and a catalog entry, the larger counts. A model
+the config gives no size keeps the backend's number. A larger
 report always wins, since a bigger size only makes the broker more
 careful; a smaller one never lowers the count, because the backend's
 number can be less than the model needs.
@@ -144,14 +146,17 @@ panicked ([#45](https://github.com/saxby-tools/saxby/issues/45)).
 MLX's memory is pageable, so the Mac's wired-memory probe does not
 see it either.
 
-**Nothing in Ollama's API says which kind of number Saxby got.** So
-Saxby takes neither for the model's size, and asks for `size_gib` on
-both kinds of build. On one that books a prediction, that is stricter
-than its number may deserve; it is the price of not being able to
-tell. Saxby makes no estimate of its own either: Ollama does not
-report the attention layout one needs for these models, and a ratio
-in its place would be a guess the budget then trusts. The broker's
-own rule applies instead:
+**`/api/ps` reads the same on both kinds of build, so nothing Saxby
+reads says which kind of number it got.** A patched build's
+`/api/version` does carry a private build stamp, but a stamp names no
+capability, and Saxby does not read it. So Saxby takes neither number
+for the model's size, and asks for `size_gib` on both kinds of build.
+On one that books a prediction, that is stricter than its number may
+deserve; it is the price of not being able to tell. Saxby makes no
+estimate of its own either: Ollama does not report the attention
+layout one needs for these models, and a ratio in its place would be
+a guess the budget then trusts. The broker's own rule applies
+instead:
 
 - **With no `size_gib`, the model's size is unknown**, wherever it
   would count: pinned, loaded or loading. An unknown admits nothing,
@@ -712,8 +717,8 @@ the environment, so an MLX job sets it from `SAXBY_RESERVED_BYTES`
   into, and nothing measures what the runner grows to: stock Ollama
   reports its last reading, and the wired-memory probe does not see
   MLX's pageable memory. Saxby asks for `size_gib` even on a build of
-  Ollama that books a prediction, because the API does not say which
-  kind of number it reports. The check is not made at all on a
+  Ollama that books a prediction, because `/api/ps` does not say
+  which kind of number it reports. The check is not made at all on a
   backend that does not name the runner, such as Ollama before
   v0.40.0.
   [Issue #45](https://github.com/saxby-tools/saxby/issues/45).
