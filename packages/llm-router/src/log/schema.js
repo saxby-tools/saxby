@@ -357,6 +357,43 @@ export const VIEWS = `
     GROUP BY client_id, client_signature
     ORDER BY requests DESC;
 
+    --  Saxby's estimate against the backend's own count: est_tokens
+    --  divided by prompt_tokens, by month, client and prompt size. A
+    --  ratio under 1 is the unsafe side, since the context-fit check
+    --  trusted a number smaller than the prompt (#46). under counts
+    --  those rows, and worst_gap is the most tokens one request fell
+    --  short by, negative when every row ran over.
+    --
+    --  bypass and raw rows are left out: they are never estimated, so
+    --  est_tokens is 0 there. So is a row the backend sent no count
+    --  for. By month, in UTC, because no column says which version
+    --  wrote a row, and an average over every row would hide a fix or
+    --  a regression behind the rows from before it.
+    DROP VIEW IF EXISTS v_token_estimate;
+    CREATE VIEW v_token_estimate AS
+    SELECT
+        substr(received_at, 1, 7)                       AS month,
+        client_id,
+        client_signature,
+        CASE
+            WHEN prompt_tokens < 1000  THEN '<1k'
+            WHEN prompt_tokens < 10000 THEN '1k-10k'
+            WHEN prompt_tokens < 50000 THEN '10k-50k'
+            ELSE '50k+'
+        END                                             AS prompt_size,
+        COUNT(*)                                        AS requests,
+        ROUND(AVG(1.0 * est_tokens / prompt_tokens), 2) AS avg_ratio,
+        ROUND(MIN(1.0 * est_tokens / prompt_tokens), 2) AS min_ratio,
+        ROUND(MAX(1.0 * est_tokens / prompt_tokens), 2) AS max_ratio,
+        SUM(CASE WHEN est_tokens < prompt_tokens THEN 1 ELSE 0 END)
+                                                        AS under,
+        MAX(prompt_tokens - est_tokens)                 AS worst_gap
+    FROM decision_log
+    WHERE tier NOT IN ('bypass', 'raw')
+      AND prompt_tokens > 0
+    GROUP BY month, client_id, client_signature, prompt_size
+    ORDER BY month DESC, client_id, client_signature, MIN(prompt_tokens);
+
     --  Tags that fired but found no home. If this view has rows, the
     --  catalog is under-tagged and Tier 2 is quietly degraded.
     DROP VIEW IF EXISTS v_unclaimed_tags;
