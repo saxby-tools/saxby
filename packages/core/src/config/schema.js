@@ -152,10 +152,9 @@ export const ModelSchema = v.strictObject({
     //  The least the memory broker counts the model at, loaded or
     //  not. A larger size the backend reports wins; a smaller one
     //  does not. For a model on Ollama's MLX runner it is the only
-    //  size there is: the backend reports what that runner holds
-    //  when it is asked, which grows after a load, so with no
-    //  size_gib the model's size is unknown and no job is admitted
-    //  beside it.
+    //  size the broker takes: what the backend reports for that
+    //  runner may be only what it holds so far, so with no size_gib
+    //  the model's size is unknown and no job is admitted beside it.
     size_gib: v.optional(SizeGibSchema),
 });
 
