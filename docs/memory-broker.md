@@ -685,7 +685,11 @@ has been part of a test, and neither has `kill -0` on Linux
 run, take what Saxby reports on Linux as unchecked.
 
 When saxbyd starts, it looks at the machine once and picks what to
-read. A driver that loads later is seen at the next start.
+read. A driver that loads later is read only after a restart. In
+between, Saxby does not keep a reading from the wrong device. Once
+the NVIDIA driver is loaded, a ceiling that came from an AMD device
+turns unknown, and the reason says to restart saxbyd. A machine that
+had neither says the same.
 
 | The machine has                                        | The ceiling             | Read from             |
 | ------------------------------------------------------ | ----------------------- | --------------------- |
@@ -706,7 +710,9 @@ used memory. It runs that path and no other. If your system keeps
 `nvidia-smi` somewhere else, the ceiling is unknown and the reason
 names the path. A driver that is not loaded, a card that reports
 `[N/A]` and an `nvidia-smi` that gives no answer in five seconds are
-unknowns too, never zero. The total includes what the driver keeps
+unknowns too, never zero. So is a total too large to be a card: more
+than 1 TiB, or a number too long to be held exactly, which is what a
+driver's mistake looks like. The total includes what the driver keeps
 for itself, so the margin has to cover that.
 
 **AMD** is read when there is no NVIDIA driver and a device under
@@ -719,6 +725,20 @@ An AMD device on another driver has none of those files, so its
 ceiling is unknown and the reason names the missing file. **This
 probe has never run on AMD hardware**; it follows the kernel's
 description of those files.
+
+Some readings are refused as unknown, because a ceiling read too high
+cannot be lowered from the config:
+
+- A VRAM total of 0. A zero does not say whether the device is a card
+  or a chip. Set `memory.ceiling_gib` there.
+- A card's VRAM of more than 1 TiB, or any number too long to be held
+  exactly.
+- A chip's GTT that is more than the machine's own RAM, `MemTotal` in
+  `/proc/meminfo`. GTT is system RAM, so a figure above the RAM is a
+  limit, not memory the GPU could hold. If `MemTotal` cannot be read,
+  the GTT cannot be checked and is not used.
+- A card whose vendor cannot be read. It might be a second AMD
+  device.
 
 The files do not say which kind a device is, so Saxby goes by size: a
 device with less than 1 GiB of VRAM is read as a shared-memory chip.
@@ -741,7 +761,9 @@ On a machine with an NVIDIA card and an AMD device, only the NVIDIA
 card is read.
 
 **With neither**, such as an Intel chip or no GPU, the probe reads
-`/proc/meminfo` for usage and reports no ceiling.
+`/proc/meminfo` for usage and reports no ceiling. If Saxby cannot
+read `/proc` or `/sys` at all, as in some containers, the reason says
+it could not look, not that there is no GPU.
 
 **Lower the margin for a card.** `memory.margin_gib` defaults to 8,
 sized for a large machine. A card of 8 GiB or less has no room left
