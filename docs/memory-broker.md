@@ -911,7 +911,9 @@ Saxby knows the machine by where the ceiling came from. The cap is
 set when the ceiling was read from a chip's GTT, and stays set when
 `memory.ceiling_gib` lowers that ceiling. It is not set when the
 ceiling came from the config alone, as for a chip whose GTT limit is
-above the machine's RAM: nothing was read from the chip then.
+above the machine's RAM: nothing was read from the chip then. To get
+the cap on such a chip, set the GTT limit at or under `MemTotal`, so
+that Saxby reads the ceiling from the chip.
 
 Even on a chip, do not rely on the cap for GPU memory. Whether a
 chip's GPU memory is counted against the job's cgroup depends on the
