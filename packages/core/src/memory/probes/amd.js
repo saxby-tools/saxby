@@ -56,8 +56,14 @@
 //
 //  Every failure is an unknown with a reason that names the file: a
 //  missing file, one that cannot be read, one that is not a whole
-//  number, a chip's GTT total of 0. Never a zero ceiling, never free
-//  memory. A VRAM total of 0 is under the line, so it reads as a chip.
+//  number, a total of 0. Never a zero ceiling, never free memory.
+//
+//  A VRAM total of 0 is one of them, though 0 is under the line. A
+//  zero is a file that said nothing, not a sign of a chip, and the
+//  two ways of being wrong are not equal: an unknown is filled by
+//  memory.ceiling_gib, while a GTT taken as the ceiling of what was
+//  really a card could not be lowered. Whether a real chip ever
+//  reports 0 there is for the run on hardware to say.
 //
 //  So is a number too large to be real. Too high is the error that
 //  cannot be undone, since a measured ceiling wins over
@@ -312,9 +318,13 @@ function readChipUsage(device) {
 }
 
 //  Whether a device reads as a shared-memory chip: its VRAM total was
-//  read and is under the line.
+//  read, is not 0, and is under the line.
 function isChip(device) {
     if (device.vramTotal.problem !== null) {
+        return false;
+    }
+
+    if (device.vramTotal.bytes === 0) {
         return false;
     }
 
@@ -327,6 +337,19 @@ function isChip(device) {
 function readingOf(device, ram) {
     if (device.vramTotal.problem !== null) {
         return { ...unknown(device.vramTotal.problem), shared: false };
+    }
+
+    if (device.vramTotal.bytes === 0) {
+        const path = devicePath(device.card, VRAM_TOTAL_FILE);
+
+        return {
+            ...unknown(
+                `${path} is 0, which does not say whether ${device.card} ` +
+                    `is a card or a shared-memory chip; set ` +
+                    `memory.ceiling_gib to what its GPU can hold`,
+            ),
+            shared: false,
+        };
     }
 
     if (isChip(device)) {

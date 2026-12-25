@@ -125,6 +125,35 @@ Deno.test("amd — exactly 1 GiB of VRAM reads as a card", async () => {
     assertEquals(reading.ceilingBytes, GIB);
 });
 
+Deno.test("amd — a VRAM total of 0 is unknown, not a chip", async () => {
+    //  0 is under the 1 GiB line, and was once read as a chip: with a
+    //  60 GiB GTT beside it, that made a 60 GiB ceiling out of a file
+    //  that said nothing.
+    const reading = await read({
+        card0: {
+            ...CARD,
+            mem_info_vram_total: bytes(0),
+            mem_info_gtt_total: bytes(60 * GIB),
+        },
+    });
+
+    assertEquals(reading.ceilingBytes, null);
+    assertEquals(reading.usedBytes, null);
+    assertStringIncludes(reading.ceilingSource, "mem_info_vram_total is 0");
+    assertStringIncludes(reading.ceilingSource, "set memory.ceiling_gib");
+});
+
+Deno.test("amd — a device reading 0 beside a card is listed", async () => {
+    const reading = await read({
+        card0: { ...CHIP, mem_info_vram_total: bytes(0) },
+        card1: CARD,
+    });
+
+    assertEquals(reading.ceilingBytes, null);
+    assertStringIncludes(reading.ceilingSource, "card0 unknown");
+    assertStringIncludes(reading.ceilingSource, "card1 24.0 GiB");
+});
+
 Deno.test("amd — a chip with a large carve-out reads low", async () => {
     //  The known miss: the files do not say this is a chip, so its
     //  4 GiB carve-out is taken for a card's VRAM. Too low, never too
