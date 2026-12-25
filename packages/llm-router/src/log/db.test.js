@@ -49,7 +49,6 @@ function entryFor(log, prompt) {
         prompt,
         promptHash,
         semantic: null,
-        systemPrefix: null,
     }));
 }
 
@@ -644,13 +643,15 @@ Deno.test({
     sanitizeResources: false,
     fn: async () => {
         const log = await openLog();
-        const added = await entryFor(log, "hello");
-        const plain = await entryFor(log, "hello");
+        const added = log.record(await entryFor(log, "hello"));
 
-        added.clientDefaults = { reasoning_effort: "none" };
+        log.record(await entryFor(log, "hello"));
 
-        log.record(added);
-        log.record(plain);
+        log.sent(added, {
+            ...NOTHING_ADDED,
+            clientDefaults: { reasoning_effort: "none" },
+        });
+
         log.flush();
 
         const rows = log.db.prepare(
@@ -806,9 +807,10 @@ Deno.test({
 //  Audio first
 //  =====================================================================
 //  The chat route hands over how many messages had their audio moved
-//  ahead of the rest (pipeline/audio-first.js). The row keeps that
-//  number and nothing from a message. A row written with nothing
-//  moved says 0; only a row older than the column says nothing.
+//  ahead of the rest (pipeline/audio-first.js), once the body is
+//  sent. The row keeps that number and nothing from a message. A row
+//  with nothing moved says 0, and so does a row that was never sent;
+//  only a row older than the column says nothing.
 
 const SELECT_AUDIO = "SELECT audio_moved AS m FROM decision_log ORDER BY id";
 
@@ -817,16 +819,14 @@ Deno.test({
     sanitizeResources: false,
     fn: async () => {
         const log = await openLog();
-        const moved = await entryFor(log, "hello");
-        const asSent = await entryFor(log, "hello");
-        const unsaid = await entryFor(log, "hello");
+        const moved = log.record(await entryFor(log, "hello"));
+        const asItCame = log.record(await entryFor(log, "hello"));
 
-        moved.audioMoved = 2;
-        asSent.audioMoved = 0;
+        //  Never sent.
+        log.record(await entryFor(log, "hello"));
 
-        log.record(moved);
-        log.record(asSent);
-        log.record(unsaid);
+        log.sent(moved, { ...NOTHING_ADDED, audioMoved: 2 });
+        log.sent(asItCame, NOTHING_ADDED);
         log.flush();
 
         assertEquals(log.db.prepare(SELECT_AUDIO).all(), [
@@ -952,6 +952,28 @@ Deno.test({
 
         assertEquals(row.p, 1);
         assertEquals(row.g, null);
+
+        log.close();
+    },
+});
+
+//  The insert is the row of a request whose body nobody has touched
+//  yet, so it must not be able to say otherwise. Through v0.9.10 the
+//  additions rode in on the entry, and a refused request's row said
+//  its audio had been moved.
+Deno.test({
+    name: "log — a row's first write never says anything was added",
+    sanitizeResources: false,
+    fn: async () => {
+        const log = await openLog();
+        const entry = await entryFor(log, "hello");
+
+        log.record({ ...entry, ...ADDED });
+        log.flush();
+
+        assertEquals(log.db.prepare(SELECT_ADDED).all(), [
+            { s: null, d: null, p: 0, g: null, m: 0, o: null },
+        ]);
 
         log.close();
     },
@@ -1087,17 +1109,21 @@ Deno.test({
     sanitizeResources: false,
     fn: async () => {
         const log = await openLog();
-        const resumed = await entryFor(log, "hello");
-        const fresh = await entryFor(log, "hello");
-        const off = await entryFor(log, "hello");
+        const resumed = log.record(await entryFor(log, "hello"));
+        const fresh = log.record(await entryFor(log, "hello"));
+        const off = log.record(await entryFor(log, "hello"));
 
-        resumed.messagePrefix = { gapHours: 27.5 };
-        fresh.messagePrefix = { gapHours: null };
-        off.messagePrefix = null;
+        log.sent(resumed, {
+            ...NOTHING_ADDED,
+            messagePrefix: { gapHours: 27.5 },
+        });
 
-        log.record(resumed);
-        log.record(fresh);
-        log.record(off);
+        log.sent(fresh, {
+            ...NOTHING_ADDED,
+            messagePrefix: { gapHours: null },
+        });
+
+        log.sent(off, NOTHING_ADDED);
         log.flush();
 
         const rows = log.db.prepare(

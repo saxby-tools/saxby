@@ -904,19 +904,19 @@ export async function openDecisionLog(path, config, keyPath = null) {
             prompt_hash_scheme: PROMPT_HASH_SCHEME,
             prompt: logPrompts ? entry.prompt : null,
 
-            system_prefix: entry.systemPrefix ?? null,
-
-            client_defaults: toJson(entry.clientDefaults),
-
-            //  The time note: whether it was on, and the gap the
-            //  latest note named. NULL gap means no sentence.
-            message_prefix: toBool(Boolean(entry.messagePrefix)),
-            message_prefix_gap_hours: entry.messagePrefix?.gapHours ?? null,
-
-            //  How many messages had their audio moved ahead of the
-            //  rest (pipeline/audio-first.js). 0, never NULL, when
-            //  none was: NULL is a row older than the column.
-            audio_moved: entry.audioMoved ?? 0,
+            //  What Saxby adds to the body is not known yet. The body
+            //  is rewritten only once the request is going upstream,
+            //  and sent() fills these in then. Set here and never
+            //  read from the entry, so a route cannot say a body was
+            //  changed before it was: a refused row once carried a
+            //  time note and an audio count for a body that went
+            //  nowhere. 0, never NULL, for the note and the count:
+            //  NULL is a row older than the column.
+            system_prefix: null,
+            client_defaults: null,
+            message_prefix: 0,
+            message_prefix_gap_hours: null,
+            audio_moved: 0,
 
             proxy_kind: caller?.kind ?? null,
             proxy_user: identified?.user ?? null,
@@ -964,11 +964,15 @@ export async function openDecisionLog(path, config, keyPath = null) {
             values: [
                 added.systemPrefix ?? null,
                 toJson(added.clientDefaults),
+
+                //  The time note: whether it was on, and the gap the
+                //  latest note named. NULL gap means no sentence.
                 toBool(Boolean(added.messagePrefix)),
                 added.messagePrefix?.gapHours ?? null,
 
-                //  0, never NULL, when none was: NULL is a row older
-                //  than the column.
+                //  How many messages had their audio moved ahead of
+                //  the rest (pipeline/audio-first.js). 0, never NULL,
+                //  when none was: NULL is a row older than the column.
                 added.audioMoved ?? 0,
                 logId,
             ],
