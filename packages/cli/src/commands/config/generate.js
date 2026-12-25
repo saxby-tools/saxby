@@ -226,11 +226,17 @@ export function renderJsoncConfig(payload, notes = {}) {
  * Which runner serves each installed model, or no answer at all. A
  * backend that cannot say costs only the notes about the MLX runner,
  * so it is warned about and never stops a config from being written.
+ * An adapter with no such method has no runners to tell apart, which
+ * is an empty answer and nothing to warn about.
  * @param {import("@saxby/core").BackendAdapter} adapter
  * @param {string} url
  * @returns {Promise<Map<string, string>>}
  */
-async function readRunners(adapter, url) {
+export async function readRunners(adapter, url) {
+    if (typeof adapter.fetchRunners !== "function") {
+        return new Map();
+    }
+
     try {
         return await adapter.fetchRunners(url);
     } catch (err) {
