@@ -39,7 +39,7 @@ import { watchConfig } from "./config/watch.js";
 import { openDecisionLog } from "./log/db.js";
 import { createBroker } from "./memory/broker.js";
 import { describeLoadedGap, describePinnedGap } from "./memory/budget.js";
-import { describeBootCeiling } from "./memory/ceiling.js";
+import { describeBootCeiling, describeMarginGap } from "./memory/ceiling.js";
 import { isProcessAlive } from "./memory/liveness.js";
 import { announceNeighbours } from "./memory/neighbours.js";
 import { createSizeCache } from "./memory/sizes.js";
@@ -233,6 +233,10 @@ function isUnsizedAtRest(entry) {
  * asks for no setting, since the next reading may work
  * (memory/ceiling.js).
  *
+ * A margin at or above the ceiling is warned about, like a pinned
+ * model with no size: every job is refused until it is lowered, and
+ * the default margin does this to a card of 8 GiB or less.
+ *
  * A model on Ollama's MLX runner with no size_gib gets the same two
  * kinds of line. Pinned or loaded, it is refusing jobs now and is
  * warned about. Otherwise it is only noted, for the ceiling's reason:
@@ -269,6 +273,14 @@ async function announceBroker(broker) {
         console.log(
             `   jobs are refused while one of them is loaded; give each ` +
                 `size_gib (docs/memory-broker.md)`,
+        );
+    }
+
+    const marginGap = describeMarginGap(budget);
+
+    if (marginGap !== null) {
+        console.warn(
+            `⚠️  Jobs will be refused until this is fixed: ${marginGap}`,
         );
     }
 
