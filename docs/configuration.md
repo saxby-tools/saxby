@@ -1101,7 +1101,14 @@ has, it counts as set, so do not set it above what the GPU holds.
 
 A reading that could not be made at all is never filled. On Linux
 that is while an `nvidia-smi` is stuck: jobs are refused until it is
-gone or saxbyd restarts, whatever `ceiling_gib` says.
+gone or saxbyd restarts, whatever `ceiling_gib` says. While a job
+holds memory, a request that has to load a model that is not pinned
+gets a 503 at once.
+
+A `ceiling_gib` above 65,536 is not used: no machine holds that much.
+Neither is a measured number that cannot be a ceiling, such as one
+that is infinite, and `ceiling_gib` does not take its place. While
+nothing else gives a ceiling, every job is refused.
 
 Lower `margin_gib` for a card: the default leaves a card of 8 GiB or
 less no room at all. saxbyd warns about that when it starts, and
