@@ -1424,6 +1424,93 @@ Deno.test("hold — a later request of no known size hides it", async () => {
     );
 });
 
+//  An unknown size refuses every job, so for a job it is the careful
+//  answer. For a pinned model's load it is not: that check sums only
+//  what is known (budget.js, findOverrun), so a hold that turned
+//  unknown counted as nothing, and the load was let into memory
+//  another model was taking. The size one request knew has to count
+//  beside the unknown. 96 - 8 - 21 pinned leaves 67 in both tests.
+const HELD_PIN = "fixture-pin:20b";
+const COMING = "fixture-coming:40b";
+
+function pinHarness(coming) {
+    return harness({
+        config: {
+            catalog: {
+                [HELD_PIN]: { pinned: true, size_gib: 20 },
+                [COMING]: { pinned: false, ...coming },
+            },
+        },
+        loaded: [],
+    });
+}
+
+function assertPinWaits(got) {
+    assertEquals(got.admitted, false);
+    assertStringIncludes(got.reason, `'${HELD_PIN}' is pinned`);
+    assertStringIncludes(got.reason, "over by at least 23.0 GiB");
+    assertStringIncludes(got.reason, "reserved 60.0 GiB");
+    assertStringIncludes(
+        got.reason,
+        `'${COMING}' is loading with no known size`,
+    );
+}
+
+Deno.test("hold — a size learned late counts against a pin", async () => {
+    const control = pinHarness({});
+    const { broker } = control;
+
+    //  Nothing has sized the model, and no job is held.
+    track(broker, COMING, "req_1");
+
+    //  It loads at 40 GiB, which is measured. A job of 20 fits.
+    control.setLoaded([{ name: COMING, bytes: gibToBytes(40) }]);
+    assert((await reserve(broker, 20)).admitted);
+
+    //  The backend drops it with the first request still waiting, and
+    //  a second one asks ten minutes later. It fits: 67 - 20 = 47.
+    control.setLoaded([]);
+    await sweepAfter(control, TEN_MINUTES_MS);
+    assert((await gate(broker, COMING)).admitted);
+
+    //  A client that skips Saxby loads 30 GiB: 67 - 20 - 40 - 30.
+    control.setLoaded([{
+        name: "fixture-stray:7b",
+        bytes: gibToBytes(30),
+    }]);
+
+    assertPinWaits(await gate(broker, HELD_PIN));
+});
+
+Deno.test("hold — a size lost to a saved config counts too", async () => {
+    const control = pinHarness({ size_gib: 40 });
+    const { broker } = control;
+
+    assert((await reserve(broker, 20)).admitted);
+    assert((await gate(broker, COMING)).admitted);
+
+    //  A saved config takes the size_gib away, and a second request
+    //  joins the hold with no size to give.
+    const next = testConfig({
+        catalog: {
+            [HELD_PIN]: { pinned: true, size_gib: 20 },
+            [COMING]: { pinned: false },
+        },
+    });
+
+    next.upstream_url = "http://ollama.test";
+
+    broker.reconfigure(next);
+    assert((await gate(broker, COMING)).admitted);
+
+    control.setLoaded([{
+        name: "fixture-stray:7b",
+        bytes: gibToBytes(30),
+    }]);
+
+    assertPinWaits(await gate(broker, HELD_PIN));
+});
+
 //  While a job holds memory, a request for a model that is loading
 //  joins its hold without the budget being asked, for the hold's first
 //  ten minutes. A hold that old used to be gone, and the request was
