@@ -228,9 +228,9 @@ function startBroker(config, log) {
  * says it is read again for every job, and names memory.ceiling_gib
  * only for a failure that does not pass. A reading that a stuck
  * program blocked says when it will be read again. A number that
- * cannot be a ceiling is told where to be put right, and
- * memory.ceiling_gib is named for it only when the number is that
- * setting's own (memory/ceiling.js).
+ * cannot be a ceiling gets advice by who gave it: the line says to
+ * set memory.ceiling_gib only when the number is that setting's own
+ * (memory/ceiling.js).
  *
  * A margin at or above the ceiling is warned about, like a pinned
  * model with no size: every job is refused until it is lowered, and
