@@ -179,7 +179,22 @@ live, like any other saxbyd.
 The API token is not in this file; see [The API token](#the-api-token).
 
 Unknown fields are an error, not a warning. A misspelled key such as
-`listen_prot` stops the boot instead of being ignored.
+`listen_prot` stops the boot instead of being ignored. That holds at
+the top of the file and inside every entry, and for a field with a
+name JavaScript's own objects answer to, such as `constructor` or
+`toString`.
+
+Three names cannot name an entry either: `constructor`, `prototype`
+and `__proto__`. The validator leaves them out of every map keyed by
+a name you choose, which is `personas`, `catalog`, `client_names`,
+`client_defaults`, `client_routes` and `semantic.profiles`. A
+persona, a model or a client entry under one of them would be dropped
+with nothing said. Saxby stops the boot and names the line instead:
+
+```
+❌ Invalid config in ~/.config/saxby/config.jsonc:
+- personas.prototype: 'prototype' cannot be a name here. The config validator leaves that name out, so the entry would be dropped with nothing said. Use another name.
+```
 
 ## The catalog
 
@@ -206,12 +221,39 @@ backend.
 one, or added as a new first message. Several local models honor
 only the first system message. Whatever was applied is recorded in
 the decision log, so a response shaped by an injected prompt is never
-invisible.
+invisible. Its size counts against this model's `max_context`: a
+request is checked against each model with that model's own prefix
+added, and a long prefix leaves that much less room on every request.
+The logged estimate holds the prefix of the model that was picked;
+see
+[Fitting the context window](routing.md#fitting-the-context-window).
 
 **An embedding model must never be in the catalog.** Anything in the
 catalog can be picked as a chat target, and an embedder cannot answer
 a chat request. Embedders belong only in `semantic.profiles`.
 `config generate` keeps them out of the chat pickers.
+
+saxbyd warns when a catalog model is also the `model` of a semantic
+profile, active or not. It says so at every boot and each time a
+saved config is applied:
+
+```
+⚠️  Catalog model 'bge-m3' is also the embedding model of semantic.profiles.bge-m3. An embedding model cannot answer a chat request, and any catalog model can be sent one, by name or by routing. If 'bge-m3' is an embedding model, take it out of the catalog. If it is a chat model, point the profile at an embedding model.
+```
+
+It is a warning, not an error. The config still loads, so this check
+never stops a config that ran before it existed. A profile is the
+only place this file says a model is an embedder, so an embedder that
+no profile names is not caught, and the two names are compared as
+written.
+
+**To keep a model out of routing, leave it unclaimed.** Give it no
+`capabilities`, and do not name it as `global_default_model` or as a
+persona's `default_model`. It stays in the catalog and takes a
+request that asks for it by name, as `saxby/<model>` or through a
+[client route](#client-routes). Routing never picks it. That holds
+even when every model routing can reach is too small for a request:
+the request is refused, and the 400 names the model that had room.
 
 `pinned` and `size_gib` belong to the memory broker. A pinned model's
 space counts as taken whether it is loaded or not, so a job started
@@ -450,7 +492,35 @@ scheme as the prompt hash: the conversation's first user message,
 each message, and the time. Never text. A conversation idle for
 ninety days is dropped from it. The table is observability's: with no
 decision log, every message gets the arrival time, and `--verbose`
-prints a `NOTE` line saying so.
+prints a `NOTE` line saying so. A request Saxby refuses is not
+stamped, so it leaves no time behind: a message is first seen when a
+request that carries it is sent.
+
+A message's hash covers everything the message holds: its text, and
+every image, sound clip or other part. Two voice messages are two
+messages, and the same clip sent back on the next turn is the same
+message it was. Nothing of an image or a clip is stored, and no hash
+of one by itself: the table holds one hash for the whole message.
+Through v0.9.10 the hash covered the text alone. Every message with
+no text was then the same message, so a new conversation that opened
+with a voice message was stamped with the time of the oldest one and
+could be told it had resumed after weeks away. A message that is text
+alone hashes as it always has. One that holds an image or a clip
+hashes differently now. If an older build saw it first, it gets the
+time of the next request that carries it, once, and keeps that time.
+In a conversation that old it can then carry a later date than the
+messages after it. If it is the conversation's first message, every
+message gets the new time.
+
+Covering them means reading them. A client sends every image and clip
+in the conversation back on each turn, and with the note on Saxby
+hashes them all each time, one after another. Measured on Dec. 25,
+2026, on an M5 Max: 0.65 ms for a message with a 30-second WAV clip,
+and 11.6 ms for a conversation of twenty such messages, a request of
+24 MiB. That is about half a millisecond for each MiB of images and
+clips. Each part also costs about 13 microseconds whatever its size,
+which shows only when a message holds very many: one with 1,000 small
+parts took 14 ms. With the note off, nothing is hashed.
 
 A message with a sound clip keeps the clip first. The note goes in
 front of the message's text, behind the audio; see
@@ -458,19 +528,69 @@ front of the message's text, behind the audio; see
 
 The decision log records that the note was on (`message_prefix`) and
 the gap in hours the latest note named (`message_prefix_gap_hours`),
-never the note's text: when you were at the keyboard is yours.
+never the note's text: when you were at the keyboard is yours. The
+row of a request that was never sent reads as off, since nothing was
+stamped.
+
+The notes make a request larger, and Saxby counts them when it checks
+that a request fits a model; see
+[Fitting the context window](routing.md#fitting-the-context-window).
 
 Edits apply on save. `config generate` does not ask about it; add the
 block by hand.
 
 Known limits, all named in the report: a user who moves zones without
 saying so; half-hour offsets; a daylight saving change inside one
-conversation; any model but Gemma 4. Two of Saxby's own: a client
-that drops the oldest message from the history is treated as a new
-conversation, so every message gets that request's time; and a client
-that states the user's zone itself (Open WebUI puts the browser's
-zone in its prompt variables) is not read yet. That is a separate
-issue once a client sends it in a header.
+conversation; any model but Gemma 4.
+
+Four more are Saxby's own. A client that drops the oldest message
+from the history is treated as a new conversation, so every message
+gets that request's time. Two conversations that open with the same
+first message are one conversation to Saxby, which knows a
+conversation by that message and nothing else: a new chat that opens
+with "hello", three weeks after another one did, has that message
+stamped with the old date on its second turn, and can be told it
+resumed after 3 weeks away. A message that holds an image or a clip
+is the same message only while the client sends that part back
+exactly as it did. If anything in the part changes between turns, the
+message is new and gets that request's time: an image URL with a
+signature that is reissued, the part's fields in another order, a
+cache marker a client moves from one message to the next. When it is
+the conversation's first message, every message is new, on every turn
+it changes, and no time away is named. No real client was checked for
+this. And a client that states the user's zone itself (Open WebUI
+puts the browser's zone in its prompt variables) is not read yet.
+That is a separate issue once a client sends it in a header.
+
+"Any model but Gemma 4" has a number for one more model. On Dec. 25,
+2026, an audio model, Voxtral Mini 3B, was sent 20 short spoken
+sentences, each as one message holding the text "Transcribe this
+audio." and the clip. The backend was a patched Ollama 0.40.26 build,
+and requests were non-streaming at temperature 0. A reply passed when
+it held at least 90% of the sentence's words.
+
+| The message held | Time note | Passed                       |
+| ---------------- | --------- | ---------------------------- |
+| text and a clip  | off       | 18 of 20, and 17 on a repeat |
+| text and a clip  | on        | 12 of 20                     |
+| a clip alone     | off       | 19 of 20                     |
+| a clip alone     | on        | 19 of 20                     |
+
+The clip-alone rows are 20 spoken questions, passed when the reply
+held the answer. In this run a spoken-only message was not hurt, and
+a message that held text and a clip was. The note's two parts were
+then sent apart, straight to the backend with the clip first. The
+note in front of the text, with no line in the system prompt, passed
+12 of 20. The line in the system prompt, with no note, passed 10 of
+20. On that backend the line also takes the place of the model's own
+default system prompt, which is added only to a request that has
+none.
+
+It was synthetic speech, one model and one run for each case, and the
+one repeat moved a count by one. The note is one setting for every
+model, the audio model included.
+[Issue #101](https://github.com/saxby-tools/saxby/issues/101) holds
+the numbers and the choices.
 
 ## Listening
 
@@ -546,10 +666,9 @@ to the backend; [Audio goes first](routing.md#audio-goes-first) says
 why. The row's `audio_moved` column holds how many messages that
 changed: a number, and nothing from any message. 0 means nothing was
 moved. A row written before Saxby did this has NULL there. No setting
-turns the move off. The count describes the body Saxby built, and the
-row's `outcome` says whether that body was sent: a request refused by
-routing or by the memory gate keeps its count and never reached the
-backend.
+turns the move off. The count describes a body that was sent: a
+request refused by routing or by the memory gate was never rewritten,
+and its row holds 0.
 
 **Who called through a proxy is off unless you turn it on.** A
 request that came in through a [trusted proxy](#trusted-proxies)
@@ -614,6 +733,18 @@ when it sends an `X-Title` header; see
 "client_names": { "python-httpx": "my-script" }
 ```
 
+Write the key as the signature. A key such as `"OpenClaw"` matches no
+client, since the signature is `openclaw`, so its name is never used.
+Saxby still starts, and warns about the key at every boot and each
+time a saved config is applied:
+
+```
+⚠️  client_names.OpenClaw: a client signature holds only lowercase letters, digits, '_', '.' and '-', such as 'leantype'. No client matches this key, so its name is never used and the log shows the client's own signature. Write the key as the signature, or take the entry out.
+```
+
+Through v0.9.10 such a key passed with nothing said. The name itself
+can be any text.
+
 The raw `User-Agent` is stored on every row too, so a name added
 later still applies to old traffic.
 
@@ -630,6 +761,22 @@ signature `client_names` uses:
 }
 ```
 
+A key here, or in `client_routes`, must be a signature a client could
+have. That is lowercase letters, digits, `_`, `.` and `-`. It never
+starts with a hyphen, and it ends with one only if it starts with a
+letter. A signature read from an `X-Title` header may start with a
+digit, as `3d-studio` does. Any other key could never match a
+client, so the config is refused, and the message says which rule
+the key broke:
+
+```
+- client_defaults.LeanType: a client signature holds only lowercase letters, digits, '_', '.' and '-', such as 'leantype'
+```
+
+A `client_names` key that breaks the same rule is warned about, not
+refused. A default or a route that never applies changes what a
+request gets. A name that never applies changes nothing.
+
 `reasoning_effort` is the only field, and `"none"` is its only value.
 It turns off a model's reasoning for that client. `saxby config
 generate` writes the key empty, with a comment, since it knows no
@@ -644,7 +791,8 @@ Three rules:
   `saxby/<model>` or a raw name.
 - What Saxby added is stored on the row, in the `client_defaults`
   column, and printed by `--verbose` as a `DEFAULT` line. A row with
-  nothing there was sent as the client wrote it.
+  nothing there was sent as the client wrote it, or was refused and
+  never sent.
 
 Only `"none"` is accepted because it is the only value safe on every
 model. Ollama answers 400 to any other value when the model has no
@@ -660,7 +808,9 @@ restrict what a client may do.
 `saxby`. It is for a client whose text says nothing about the job. A
 grammar checker is handed prose about code, routing by content reads
 that as code, and the check lands on the coder. The key is the same
-signature `client_names` uses, and the value is a catalog key:
+signature `client_names` uses, checked as a
+[client default's](#client-defaults) key is, and the value is a
+catalog key:
 
 ```jsonc
 "client_routes": {
@@ -963,11 +1113,19 @@ The Linux readings have not run on real hardware yet. See
 ## When the file is wrong
 
 A config that fails validation stops the boot. Saxby prints
-`❌ Invalid config in <path>:` and lists everything that failed; see
-[Troubleshooting](troubleshooting.md). Besides the field rules
-above, it checks that every model named anywhere exists in the
-catalog — `global_default_model`, each persona's `default_model`, and
-`semantic.active` among the profiles.
+`❌ Invalid config in <path>:` and the problems it found, one to a
+line. That is not always every problem in the file. Wrong values are
+all listed, but one unknown field is named for each object that has
+any, and two checks run only on a file whose shape is right: first
+the names the validator would leave out, then the names that point at
+something missing, one at a time. So fixing one message can bring up
+the next; see
+[Troubleshooting](troubleshooting.md#the-config-is-broken).
+
+Besides the field rules above, it checks that every model named
+anywhere exists in the catalog: `global_default_model`, each
+persona's `default_model` and each client route. It also checks that
+`semantic.active` names one of `semantic.profiles`.
 
 A config that is not valid JSON or JSONC also stops the boot and
 names the file.

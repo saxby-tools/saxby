@@ -21,6 +21,39 @@ catalog entry, so a client's model picker can offer both. Every
 request is logged either way: routed requests with their tier,
 the other two as `bypass` and `raw`.
 
+## A body Saxby cannot read
+
+Before anything else, Saxby checks that it can read the request:
+
+- The body is a JSON object.
+- `model`, when sent, is a string.
+- `messages`, when sent, is an array of objects.
+- A message's `content` is a string or an array of parts, or is left
+  out, as on an agent's tool-call turn.
+- Each part is an object, and a text part's `text`, when sent, is a
+  string.
+
+A body that fails is refused with a 400 and code `invalid_body`. The
+message names the field by its place and never repeats what was in
+it:
+
+```json
+{
+    "error": {
+        "message": "'messages[2].content' must be a string or an array of parts.",
+        "type": "invalid_request_error",
+        "code": "invalid_body"
+    }
+}
+```
+
+This holds however the request names a model. Nothing is sent
+upstream and no model is loaded.
+
+Saxby checks only what it reads or rewrites itself. A request with no
+`messages` or no `model` passes, and the backend answers for it. So
+does one whose roles, tools or tool calls are of any shape.
+
 ## The tiers
 
 A routed request goes through up to three tiers, cheapest first. The
@@ -187,9 +220,18 @@ recorded.
 
 If every candidate is too small, Saxby falls back to the global
 default, but only if it fits and meets any requirement. Otherwise it
-uses the capable model with the largest context window. If no model
-in the catalog can take the request, it refuses with the size it
-needed and the largest window available.
+uses the capable model with the largest context window, chosen from
+the models routing can reach: one that claims a tag in
+`capabilities`, or that a persona names as its `default_model`. A
+model with neither is in the catalog to be asked for by name, and it
+is never a fallback; see
+[The catalog](configuration.md#the-catalog).
+
+If no model routing can reach can take the request, Saxby refuses
+it. The refusal gives the size it needed and the largest window in
+the catalog. When a model kept out of routing had room, the refusal
+names that model instead, and the decision's `skipped` list records
+why it was passed over.
 
 A client route has one candidate and no fallback. If the request
 does not fit the route's model, Saxby refuses it with the size it
@@ -197,17 +239,57 @@ needed, that model's window and the route's name. It does not move
 the request to a bigger model: the route says where this client's
 requests go, and a quiet move would undo it without anyone seeing.
 
-The estimate reads three things: the text of every message, the
-`tools` array, and the name and arguments of every tool call. Nothing
-else adds to it:
+A model's own `system_prefix` counts against its own window. It is
+sent with every request to that model and to no other, so Saxby adds
+it model by model: each candidate is weighed as the request plus its
+own prefix. A model that has room for the request and not for its
+prefix as well is skipped like any other, and the reason gives the
+size it was weighed at:
+
+```
+context 150 < needed 160
+```
+
+The last resort and a client route are held to the same sum. A
+refusal names the request's size without any prefix, since the
+models it turned down each have their own. If a prefix is what ruled
+a model out, the refusal ends by naming that model and its size:
+
+```
+No model in this Saxby catalog fits a request of about 60 tokens. The largest context window in the catalog is 150. A model's own system_prefix is counted with the request, which makes it about 160 tokens for 'small-model'.
+```
+
+A client route has one model, so its refusal gives the one size,
+prefix included, and says so: "This request is about 160 tokens with
+that model's system_prefix, and that model's context window is 150."
+Through v0.9.10 the check left the prefix out, and a request within a
+prefix's length of a model's window was sent to that model.
+
+The estimate reads three things in the request: the text of every
+message, the `tools` array, and the name and arguments of every tool
+call. Then it adds what Saxby itself will add before the request is
+sent:
+
+- The [time note](configuration.md#message-prefix), when it is on:
+  one note for each user message, and the line it puts in the system
+  prompt. That is about 100 tokens on a request with one user
+  message, and about 15 more for each further one. The note is sized
+  before a model is picked, so the fit check weighs it for every
+  candidate.
+- A model's `system_prefix`, at four characters per token. The fit
+  check adds each candidate's own, as said above. The logged estimate
+  holds the prefix of the model that was picked, so for that model it
+  is the size the check weighed.
+
+Nothing else adds to it:
 
 - Images and audio are counted in the request but do not yet add to
   its size.
 - No other field of a message is read, such as reasoning text a
   client sends back with an assistant turn.
-- The estimate is made before Saxby adds a model's `system_prefix` or
-  the [time note](configuration.md#message-prefix), so neither is in
-  it.
+- The sentence the latest time note may carry about time away, about
+  a dozen tokens, is left out. So are the spaces and line breaks
+  Saxby joins its own text with.
 - The backend wraps the request in its own chat template, which adds
   tokens Saxby never sees.
 
@@ -242,6 +324,42 @@ this change, when it passed the parts on in the client's order.
 Ollama's own `/api/chat` put the clip first by itself and transcribed
 it.
 
+It was measured again on Dec. 25, 2026, with the move in place. The
+backend was Ollama build `0.40.26+saxby.421d5fe9`, a newer patched
+build; stock Ollama was not tested this time either. The model was
+the same Voxtral Mini 3B, at `Q4_K_M`. Twenty clips of one spoken
+sentence each, 9 to 11 words and 2.8 to 3.6 seconds long, were sent
+as a stock client sends them: the text "Transcribe this audio.", then
+the clip. Every request was non-streaming, at temperature 0, one at a
+time, with the reply capped at 64 tokens. A reply passed when it held
+at least 90% of the sentence's words, a rule fixed before the first
+request.
+
+| The same 20 messages, text then audio | Prompt tokens | Passed   |
+| ------------------------------------- | ------------- | -------- |
+| through Saxby, which moved each clip  | 393           | 18 of 20 |
+| straight to `/v1/chat/completions`    | 392           | 0 of 20  |
+
+All 20 replies to the direct requests said the model could not
+transcribe audio. A second pass through Saxby scored 17 of 20. In
+both passes the model used the words of every clip, and the misses
+were replies that answered or reworded the sentence instead of
+writing it down.
+
+The same run checked a message that is a clip and nothing else with
+the [time note](configuration.md#message-prefix) on. The clip then
+goes out ahead of a text part that holds only the note, an order that
+had not been measured. Twenty spoken questions, each 1.5 to 2.4
+seconds, were answered 19 times of 20 with the note on and 19 of 20
+with it off, and both missed the same clip. A message that holds text
+and a clip did worse with the note on; see
+[Message prefix](configuration.md#message-prefix).
+
+The limits of that run: the speech was synthetic, one clean voice in
+English, every clip under four seconds; one model; and one run for
+each case. The one repeat moved a count by one, so read each count as
+give or take one.
+
 How it works:
 
 - It applies however the request names a model: `saxby`,
@@ -256,6 +374,15 @@ How it works:
   they did the turn before.
 - A message with no audio, or with its audio already in front, keeps
   the order it came in.
+
+Only `POST /v1/chat/completions` is reordered, and only at that exact
+path: `/v1/chat/completions/`, with a slash on the end, is another
+path. Every other path goes to the backend as it came. Nothing on it
+is moved, and nothing else Saxby adds to a chat request is added: no
+client default, no `system_prefix`, no time note. A clip sent some
+other way reaches the backend in the order the client chose. Ollama's
+own `/api/chat` put the clip first by itself when it was measured, as
+said above.
 
 Three cautions:
 
@@ -273,11 +400,12 @@ audio alone counts too: its note is text, and the clip is moved ahead
 of it. `/saxby/v1/explain` does not show the move, since it reports
 the routing decision and forwards nothing.
 
-The count describes the body Saxby built, not what the backend got.
-The move is made before routing can refuse a request and before the
-memory gate, so a request that was never sent still has its count.
-The row's `outcome` says whether it was sent: `refused` and
-`memory_refused` rows never reached the backend.
+The count describes a body that was sent. A request Saxby stops
+first is never rewritten, so nothing in it is moved and its row holds
+0: one refused by routing or by the memory gate, or one whose client
+left while it waited for memory. The other columns that record what
+Saxby added follow the same rule; see
+[In the decision log](#in-the-decision-log).
 
 ## Seeing why
 
@@ -296,6 +424,15 @@ It reads `model` the way a chat request does. Send `saxby` to see
 the tiers at work. A `saxby/<model>` or any other name comes back as
 tier `bypass` or `raw` with that model selected, the same way the
 decision log records it.
+
+It weighs the request the way a chat request is weighed too. The
+time note and the picked model's `system_prefix` are sized, never
+added, so `evidence.metrics.estimatedTokens` is the number the
+decision log's `est_tokens` would hold.
+
+[A body Saxby cannot read](#a-body-saxby-cannot-read) is a 400 here
+as well, in the same words. `explain` also asks for `messages`: with
+none there is no decision to explain.
 
 ```bash
 curl -s http://127.0.0.1:11435/saxby/v1/explain \
@@ -333,7 +470,7 @@ The fields worth reading first:
 | `intent.tags`                     | What Tier 2 found                                        |
 | `abstentions`                     | Why each tier that declined, declined                    |
 | `semantic`                        | Tier 3's best match, score and margin, even when it lost |
-| `skipped`                         | Candidates that did not fit, and why                     |
+| `skipped`                         | Models considered and turned down, and why               |
 
 For many prompts at once, `saxby probe` prints Tier 3 scores and
 margins for a list of prompts. Running the daemon with `--trace`
@@ -346,22 +483,24 @@ Every chat request is one row in the `decision_log` table. The tiers
 read the last user message and the fit check weighs the whole
 request, so some columns describe one and some the other:
 
-| Column                               | Describes                                                   |
-| ------------------------------------ | ----------------------------------------------------------- |
-| `tags`                               | The last user message, plus `stream: false` on the request  |
-| `features`, `histogram`              | The last user message                                       |
-| `lines`, `code_ratio`                | The last user message                                       |
-| `confidence`                         | The last user message: Tier 3's best score for it, or NULL  |
-| `prompt_hash`, `prompt`              | The last user message                                       |
-| `chars`                              | The text of every message, and nothing else                 |
-| `est_tokens`                         | The whole request: message text, `tools` and tool calls     |
-| `prompt_tokens`, `completion_tokens` | The backend's own count: the prompt it built, and its reply |
+| Column                               | Describes                                                                 |
+| ------------------------------------ | ------------------------------------------------------------------------- |
+| `tags`                               | The last user message, plus `stream: false` on the request                |
+| `features`, `histogram`              | The last user message                                                     |
+| `lines`, `code_ratio`                | The last user message                                                     |
+| `confidence`                         | The last user message: Tier 3's best score for it, or NULL                |
+| `prompt_hash`, `prompt`              | The last user message                                                     |
+| `chars`                              | The text of every message, and nothing else                               |
+| `est_tokens`                         | The whole request: message text, `tools`, tool calls, and what Saxby adds |
+| `prompt_tokens`, `completion_tokens` | The backend's own count: the prompt it built, and its reply               |
 
 So `chars` and `lines` do not go together. A one-line question at the
 end of a long conversation has 1 in `lines` and tens of thousands in
 `chars`. Tool JSON is not text, so it is in `est_tokens` and not in
 `chars`, and a request with many tools can show an estimate larger
-than its `chars`. What the estimate leaves out is listed under
+than its `chars`. What Saxby adds is in `est_tokens` as well and
+never in `chars`: the time note, and the picked model's
+`system_prefix`. What the estimate leaves out is listed under
 [Fitting the context window](#fitting-the-context-window). The last
 user message is measured and hashed after a Tier 1 `/command` is
 removed.
@@ -371,11 +510,69 @@ could not score the prompt, as when the embedder is down or the
 prompt is empty; or the row's tier is `refused`, even if Tier 3 had
 scored the prompt first.
 
+`prompt_tokens` and `completion_tokens` are NULL when the backend
+sent no count, and when what it sent is not a whole number, zero or
+more. Saxby stores the backend's count or nothing. It does not round
+a fraction or read a number out of a string.
+
 A request for `saxby/<model>`, or for any other model by name, is not
 routed, so nothing in it is measured. Its row, tier `bypass` or
 `raw`, holds zeros and empty values in every column above, except the
 backend's two counts and `prompt_hash`, which is the hash of an empty
 prompt.
+
+Those zeros are not measurements, so the views leave them out of
+anything they average. `v_client_mix` counts a `bypass` or `raw` row
+in `requests`, because it is traffic, and leaves it out of
+`avg_est_tokens`. A client that only ever names its model has NULL
+there, not 0.
+
+[A body Saxby could not read](#a-body-saxby-cannot-read) has a row
+too, so a client that sends such bodies is still counted. Its tier is
+`refused` and its `route` names the part at fault: `invalid:json`,
+`invalid:body`, `invalid:model` or `invalid:messages`. Nothing in it
+was measured, so it holds the same zeros, and `v_client_mix` leaves
+it out of `avg_est_tokens` the same way. `requested_model` is empty
+unless the request's `model` was a string.
+
+Four columns record what Saxby added to a body: `system_prefix`,
+`client_defaults`, `message_prefix` with `message_prefix_gap_hours`,
+and `audio_moved`. They describe a body that went to the backend. A
+row is written when the routing decision is made, with nothing in
+them, and they are filled in when the body is rewritten and sent. A
+request Saxby stopped was never rewritten, so its row goes on saying
+nothing was added: `system_prefix`, `client_defaults` and the gap are
+empty, and `message_prefix` and `audio_moved` are 0. That is every row
+whose `outcome` is `refused`, `memory_refused` or `router_error`, an
+`aborted` row whose client left while the request waited for memory,
+and the open row of a request that was still waiting when saxbyd
+stopped.
+
+`router_error` is the outcome of a request whose body Saxby itself
+failed to rewrite. The client got a 500 and nothing was sent. The row
+is closed with that outcome so it does not read as a request that was
+in flight when saxbyd stopped. It should not happen: a row that says
+it is a bug in Saxby, and worth an issue.
+
+One kind of row can say less than what happened. The log's writes are
+queued and written about every half second. If saxbyd is killed
+outright just after a request went upstream, by `SIGKILL`, a crash or
+a power cut, the row may be on disk already while the write that
+fills these four columns is lost. That row is open, with no
+`outcome`, and says nothing was added to a request that was in fact
+rewritten and sent. A normal stop writes the queue first, so it
+leaves no such row.
+
+`est_tokens` is worked out at the decision, before anything is added.
+So a stopped row's estimate still counts the time note, and the
+picked model's `system_prefix` when a model was picked, though the
+row says neither was added. It is the size the request would have
+gone out at. A refused row has no picked model, so its estimate holds
+no prefix. That is the size a refusal names for the request. The one
+exception is a client route to a model with a `system_prefix`: its
+refusal names the size with the prefix, and the row's `skipped`
+column holds that number while `est_tokens` holds the request
+without it.
 
 ### Checking the estimate
 
@@ -413,10 +610,34 @@ equal `requests` and the ratios can read low on healthy traffic. Read
 `worst_gap` there. A shortfall of tens of tokens is noise.
 
 `bypass` and `raw` rows are left out, since they are never
-estimated. The view is split by month because the log does not record
-which version of Saxby wrote a row. A fix, or a client that changed
-what it sends, shows up as a change from one month to the next. One
-average over every row would blur it.
+estimated. The view is split by month so that a fix, or a client that
+changed what it sends, shows up as a change from one month to the
+next. One average over every row would blur it. To split at a release
+instead, use `saxby_version`, below.
+
+### Which release wrote a row
+
+A row holds the version of the Saxby that wrote it, in
+`saxby_version`: the number `saxbyd --version` prints, such as
+`0.9.10`. A fix changes what the rows after it mean, and this column
+is where its first row can be read:
+
+```bash
+sqlite3 -header -column ~/.config/saxby/decision-log.db \
+    "SELECT saxby_version, COUNT(*) AS requests,
+            MIN(received_at) AS first_row, MAX(received_at) AS last_row
+     FROM decision_log GROUP BY saxby_version ORDER BY first_row;"
+```
+
+Two limits. A row written by a build older than the column has NULL,
+and nothing can say now which build that was. v0.9.10 as released is
+one of those builds, and so is any older build that is run again on
+the same file later. And the column tells releases apart, not builds:
+a build made from a checkout between two releases, as
+`deno task deploy` makes, carries the number of the earlier one. So
+`0.9.10` in the column is a build from a checkout after that release,
+never the release itself. The rows of `memory_events` hold the same
+column.
 
 ## Examples
 

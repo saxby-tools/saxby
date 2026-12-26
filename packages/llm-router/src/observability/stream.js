@@ -19,7 +19,9 @@
 //                   up to a cap, since these are utility-task sized.
 //
 //  If usage never arrives the columns stay NULL, which is the honest
-//  outcome — a guessed token count is worse than no token count.
+//  outcome — a guessed token count is worse than no token count. The
+//  same goes for a count that arrives and is not a whole number
+//  (readCount).
 //
 //  Exactly one of onEnd and onCancel fires. A client that leaves after
 //  the response has started cancels the stream, and flush never runs;
@@ -34,6 +36,31 @@ const SSE_DONE = "[DONE]";
 const MAX_BUFFERED_BYTES = 256 * 1024;
 
 /**
+ * A token count as the backend sent it, or null when it is not one.
+ *
+ * A count is a whole number, zero or more, that a double holds
+ * exactly. A fraction, a negative, a string, even one of digits, and
+ * a number too large to be exact are all "not recorded": nothing is
+ * rounded or parsed into a count, since that would be a guess.
+ *
+ * The decision log stores the two counts in INTEGER columns of a
+ * STRICT table, in the update that closes the row. A value SQLite
+ * refuses there lost the whole update, so a request that finished
+ * was logged as one that never did.
+ */
+function readCount(value) {
+    if (!Number.isSafeInteger(value)) {
+        return null;
+    }
+
+    if (value < 0) {
+        return null;
+    }
+
+    return value;
+}
+
+/**
  * Pulls a usage object out of a parsed payload, normalised.
  */
 function readUsage(payload) {
@@ -44,8 +71,8 @@ function readUsage(payload) {
     }
 
     return {
-        promptTokens: usage.prompt_tokens ?? null,
-        completionTokens: usage.completion_tokens ?? null,
+        promptTokens: readCount(usage.prompt_tokens),
+        completionTokens: readCount(usage.completion_tokens),
     };
 }
 

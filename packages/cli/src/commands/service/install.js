@@ -1,5 +1,5 @@
 import { Command } from "@cliffy/command";
-import { join, resolve } from "@std/path";
+import { resolve } from "@std/path";
 import {
     fetchInstanceStatus,
     getInstanceDir,
@@ -37,7 +37,13 @@ const HEAD_BYTES = 512;
 
 //  Carried into the service so it reads the same config `saxby` just
 //  checked. A supervisor does not inherit your shell's environment.
-const FORWARDED_ENV = ["XDG_CONFIG_HOME"];
+//
+//  Each one names a folder, and each is written as that folder's
+//  absolute path. `saxby` reads a relative one against the folder it
+//  runs in, and a supervisor starts the service somewhere else: the
+//  same text there names another folder, or none. Through v0.9.10 the
+//  value was written as given.
+const FORWARDED_FOLDERS = ["XDG_CONFIG_HOME"];
 
 //  Set on every service. A service writes to a log file or the
 //  journal, never a terminal, and Deno keeps color on regardless, so
@@ -61,6 +67,18 @@ async function isExecutableFile(path) {
     return (info.mode & EXECUTABLE_BITS) !== 0;
 }
 
+//  The first executable `name` in a PATH-style list, as an absolute
+//  path. A shell reads a relative entry against the folder it is in,
+//  and so does this, before the file is looked for: the path that
+//  comes back is the one that was checked. Through v0.9.10 a relative
+//  entry came back relative and went into the service file that way,
+//  and a supervisor does not start a service from this folder.
+//
+//  Two places this is not what a shell does. An empty entry, which a
+//  shell reads as the current folder, is skipped. And `..` in an
+//  entry is folded as text, so `link/..` names the folder that holds
+//  the link, where a shell would go to the parent of what the link
+//  points at.
 async function findOnPath(name, searchPath) {
     const dirs = searchPath.split(":");
 
@@ -69,7 +87,7 @@ async function findOnPath(name, searchPath) {
             continue;
         }
 
-        const candidate = join(dir, name);
+        const candidate = resolve(dir, name);
 
         if (await isExecutableFile(candidate)) {
             return candidate;
@@ -79,8 +97,8 @@ async function findOnPath(name, searchPath) {
     return null;
 }
 
-//  `--bin` when given, else the first saxbyd on PATH. Throws with a
-//  message for whoever ran the command.
+//  `--bin` when given, else the first saxbyd on PATH. Absolute either
+//  way. Throws with a message for whoever ran the command.
 async function locateBinary(flag, searchPath) {
     if (flag) {
         const path = resolve(flag);
@@ -149,14 +167,22 @@ function describeWrapper(path) {
 
 /**
  * An absolute path to the binary the service will run, fixed at
- * install time. A service never searches PATH at boot.
+ * install time. A service never searches PATH at boot. A relative
+ * `--bin`, and a relative entry on PATH, count from the folder the
+ * command runs in. A file that is a link is kept as the link, never
+ * traded for the file it points at: Homebrew's `bin/saxbyd` is one,
+ * and an upgrade repoints it. The folder a relative path counts from
+ * is another matter. It is the real folder, as the system names it,
+ * so from a folder entered through a link the path written holds the
+ * link's target.
  *
  * Refuses a `deno install` wrapper, found on PATH or named by
  * `--bin`. The wrapper runs `deno` through PATH, and a supervisor
  * starts a service with a short PATH of its own. PATH is searched as
  * before: a wrapper found first is refused, never skipped for a
  * binary further along, so the service runs the same saxbyd a
- * terminal would.
+ * terminal would, but for an empty entry on PATH, which is skipped
+ * where a shell would look in the current folder.
  *
  * A file that cannot be read is let through, with the reason handed
  * back for the caller to print. A shell cannot run a script it cannot
@@ -192,14 +218,28 @@ export async function resolveBinary(flag, searchPath) {
     return { path, unchecked: null };
 }
 
-function collectEnvironment() {
+function readProcessEnvironment(key) {
+    return Deno.env.get(key);
+}
+
+/**
+ * The variables a service runs with: the ones every service gets,
+ * and each forwarded folder that is set, as an absolute path. A
+ * relative folder counts from the folder the command runs in, which
+ * is where `saxby` just read the config from.
+ * @param {(key: string) => string | undefined} [read] - Reads one
+ *     variable. The process's own environment when omitted; a test
+ *     passes its own, so it changes nothing.
+ * @returns {Object<string, string>}
+ */
+export function collectEnvironment(read = readProcessEnvironment) {
     const environment = { ...SERVICE_ENV };
 
-    for (const key of FORWARDED_ENV) {
-        const value = Deno.env.get(key);
+    for (const key of FORWARDED_FOLDERS) {
+        const value = read(key);
 
         if (value) {
-            environment[key] = value;
+            environment[key] = resolve(value);
         }
     }
 

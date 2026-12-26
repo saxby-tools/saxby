@@ -1,4 +1,4 @@
-import { assertEquals, assertStringIncludes } from "@std/assert";
+import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import {
     gibToBytes,
     isSharedMemoryCeiling,
@@ -9,6 +9,7 @@ import {
     describeBootCeiling,
     describeCeilingGap,
     describeMarginGap,
+    findCeilingFault,
     resolveCeiling,
 } from "./ceiling.js";
 
@@ -187,13 +188,59 @@ Deno.test("ceiling — sizes that round alike are given in bytes", () => {
     );
 });
 
-Deno.test("ceiling — a non-finite measurement is not what counts", () => {
-    //  Not this function's to refuse, but the smaller of the two must
-    //  not come out as the larger.
-    const broken = reading(Infinity, "nvidia-smi memory.total");
-    const got = resolveCeiling(broken, { ceiling_gib: 4 }, LOWERS);
+//  Numbers that cannot be a ceiling. The formula turns each into an
+//  unknown (budget.test.js), so what matters here is that the number
+//  gets there: with the config in its place, a job would run against
+//  a ceiling no reading stands behind.
+const BROKEN = [NaN, Infinity, 1.93e25, 2 ** 46 + 1, -Infinity, 0, -1];
 
-    assertEquals(got.ceilingBytes, gibToBytes(4));
+Deno.test("ceiling — a broken measurement keeps the config out", () => {
+    for (const bytes of BROKEN) {
+        const broken = reading(bytes, "nvidia-smi memory.total");
+
+        for (const gib of [0.5, 4, 24, 1024]) {
+            const got = resolveCeiling(broken, { ceiling_gib: gib }, LOWERS);
+            const where = `measured ${bytes}, ceiling_gib ${gib}`;
+
+            assertEquals(got.ceilingBytes, bytes, where);
+            assertEquals(got.ceilingSource, "nvidia-smi memory.total", where);
+            assert(findCeilingFault(got.ceilingBytes) !== null, where);
+        }
+    }
+});
+
+Deno.test("ceiling — a broken config never beats a measurement", () => {
+    //  JSON reads 1e999 as Infinity, and the schema asks only for a
+    //  number above 0. The card was read, so the card counts.
+    for (const gib of [Infinity, 65537]) {
+        const got = resolveCeiling(CARD, { ceiling_gib: gib }, LOWERS);
+
+        assertEquals(got.ceilingBytes, gibToBytes(4), `ceiling_gib ${gib}`);
+    }
+});
+
+Deno.test("ceiling — a broken config stands in for nothing", () => {
+    //  Held to the kept total it would come out as the total itself,
+    //  and a kept total is never the ceiling on its own.
+    const last = { bytes: gibToBytes(4), source: "nvidia-smi memory.total" };
+
+    for (const gib of [Infinity, 65537]) {
+        for (const kept of [null, last]) {
+            const got = resolveCeiling(
+                FAILED,
+                { ceiling_gib: gib },
+                LOWERS,
+                kept,
+            );
+            const where = `ceiling_gib ${gib}, kept ${kept?.bytes}`;
+
+            assert(findCeilingFault(got.ceilingBytes) !== null, where);
+            assertStringIncludes(
+                got.ceilingSource,
+                "memory.ceiling_gib, because",
+            );
+        }
+    }
 });
 
 //  =====================================================================
@@ -468,8 +515,10 @@ Deno.test("ceiling — a resolver never keeps a total that is no number", () => 
     const resolve = createCeilingResolver({ ceiling_gib: 24 }, LOWERS);
 
     resolve(CARD);
-    resolve(reading(NaN, "nvidia-smi memory.total"));
-    resolve(reading(Infinity, "nvidia-smi memory.total"));
+
+    for (const bytes of BROKEN) {
+        resolve(reading(bytes, "nvidia-smi memory.total"));
+    }
 
     //  Still held to the last real total.
     assertEquals(resolve(FAILED).ceilingBytes, gibToBytes(4));

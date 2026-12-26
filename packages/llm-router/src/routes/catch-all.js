@@ -31,6 +31,13 @@
 //  that is not JSON, or names no model, is forwarded as it came with
 //  no hold: the broker cannot judge a load it cannot name, and the
 //  backend will say what is wrong with the request.
+//
+//  No body is rewritten here, on any path. What the chat route adds
+//  to a request, a client's defaults, a system_prefix and the time
+//  note, is not added, and audio is not moved ahead of text
+//  (pipeline/audio-first.js). A path is matched exactly, so
+//  /v1/chat/completions/ with a slash on the end is not the chat
+//  route: it comes through here as it was sent.
 
 import { USER_HEADER_PREFIX } from "@saxby/core";
 import { observeResponse } from "../observability/stream.js";
@@ -227,7 +234,7 @@ async function forwardLoad(c) {
     }
 
     const tracer = startTrace("proxy");
-    const loadHold = createLoadHold();
+    const loadHold = createLoadHold(c.env?.completed);
 
     //  While a job holds a reservation, the load must fit first
     //  (docs/memory-broker.md). The same gate as the chat route
@@ -269,9 +276,11 @@ async function forwardLoad(c) {
     try {
         upstreamRes = await forward(c, text);
     } catch (err) {
-        //  The hold would be reaped after its TTL; freeing it now is
-        //  the only thing this path does that the streaming one does
-        //  not. The error goes on to the same 500 as before.
+        //  Left here, the hold would count until the broker's sweep
+        //  found it, ten minutes after it was taken at the soonest.
+        //  Freeing it now is the only thing this path does that the
+        //  streaming one does not. The error goes on to the same 500
+        //  as before.
         loadHold.release();
 
         throw err;

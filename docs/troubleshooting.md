@@ -45,11 +45,40 @@ comments; it does not forgive broken structure.
 - unknown field 'listen_prot' — check the spelling
 ```
 
-Every problem is listed at once, each with its path. Unknown fields
-are errors on purpose, so a typo cannot be silently ignored. A model
-named anywhere — `global_default_model`, a persona's
-`default_model`, `semantic.active` — must exist in the catalog. See
+Wrong values are all listed at once, each with its path. Unknown
+fields are listed one for each object that has any: two misspelled
+fields in the same entry show one line, and fixing it shows the
+next. They are errors on purpose, so a typo cannot be silently
+ignored. A model named anywhere — `global_default_model`, a persona's
+`default_model`, a client route — must exist in the catalog, and
+`semantic.active` must name one of `semantic.profiles`. See
 [Configuration](configuration.md).
+
+Two checks run only on a file whose shape is right: first the keys
+the validator would leave out with nothing said, all listed together,
+then the names that point at something missing, one at a time. So
+fixing one message can bring up the next.
+
+```
+- personas.prototype: 'prototype' cannot be a name here. The config validator leaves that name out, so the entry would be dropped with nothing said. Use another name.
+```
+
+`constructor`, `prototype` and `__proto__` cannot name an entry in
+`personas`, `catalog`, `client_names`, `client_defaults`,
+`client_routes` or `semantic.profiles`. Rename the entry. Written as
+a field anywhere else, each is an unknown field like any other.
+
+```
+- client_routes.LeanType: a client signature holds only lowercase letters, digits, '_', '.' and '-', such as 'leantype'
+- client_routes.-agent: no client has this signature: none starts with '-', and only one that starts with a letter ends with '-'
+```
+
+A key in `client_routes` or `client_defaults` must be a signature a
+client could have. `/saxby/v1/explain` shows the signature Saxby
+reads for a client; see
+[Requests go to the wrong model](#requests-go-to-the-wrong-model). A
+`client_names` key that breaks the same rule does not stop the boot;
+see [A client name no client can have](#a-client-name-no-client-can-have).
 
 ### The port is taken
 
@@ -87,6 +116,45 @@ typo. `TAG_WRITER` and `TAG_LONG_CONTEXT` are the other case: they
 were removed from the vocabulary, and older generated configs often
 claim them.
 
+### An embedding model in the catalog
+
+```
+⚠️  Catalog model 'bge-m3' is also the embedding model of semantic.profiles.bge-m3. An embedding model cannot answer a chat request, and any catalog model can be sent one, by name or by routing. If 'bge-m3' is an embedding model, take it out of the catalog. If it is a chat model, point the profile at an embedding model.
+```
+
+A model is in the catalog and a semantic profile also embeds with it.
+Anything in the catalog can be asked for as `saxby/<model>`, and an
+embedding model cannot answer a chat request. Delete its catalog
+entry. Tier 3 reads the profile, not the catalog, so it keeps
+working; if the entry carried a `size_gib`, move that to the profile.
+The warning is printed at every boot, and each time a saved config is
+applied, until the entry is gone. Saxby still runs.
+
+### A client name no client can have
+
+```
+⚠️  client_names.OpenClaw: a client signature holds only lowercase letters, digits, '_', '.' and '-', such as 'leantype'. No client matches this key, so its name is never used and the log shows the client's own signature. Write the key as the signature, or take the entry out.
+```
+
+A `client_names` key is matched against a client's signature, and a
+signature is lowercase: `OpenClaw/2026.6.11` in a `User-Agent` is
+`openclaw`. So the name under `"OpenClaw"` is never used. Write the
+key as the signature. `/saxby/v1/explain` shows the signature Saxby
+reads for a client, and the `client_signature` column of the decision
+log holds it for every past request.
+
+A key can break a second rule, about how it starts and ends, and the
+warning then says so:
+
+```
+⚠️  client_names.-agent: no client has this signature: none starts with '-', and only one that starts with a letter ends with '-'. No client matches this key, so its name is never used and the log shows the client's own signature. Write the key as the signature, or take the entry out.
+```
+
+The warning is printed at every boot, and each time a saved config is
+applied, until the key is fixed or gone. Saxby still runs. The same
+key in `client_routes` or `client_defaults` is an error, since a
+route or a default that never applies is not harmless.
+
 ### Tier 3 is off
 
 ```
@@ -106,9 +174,47 @@ ollama pull bge-m3
 The profile's `dim` does not match the model. Set it to the number
 the message reports.
 
+```
+⚠️  No persona exemplars configured; Tier 3 has nothing to match against.
+```
+
+No persona in the config has an `exemplars` entry. Add some; see
+[Configuration](configuration.md).
+
+```
+⚠️  Tier 3 needs the decision log for its vector cache; semantic routing disabled.
+```
+
+The decision log could not be opened, and Tier 3 keeps its vectors in
+it. When saxbyd started it printed `Decision log unavailable,
+continuing without it`, with the cause.
+
 Routing keeps working on Tiers 1 and 2 either way. A fix in the
 config applies when you save it. After a fix outside the config, such
 as pulling the model, restart.
+
+A request that falls to the global default while Tier 3 is off says
+so in `abstentions`, on `/saxby/v1/explain` and in the decision log.
+It gives one of two reasons:
+
+| Reason                                                                                  | Means                                          |
+| --------------------------------------------------------------------------------------- | ---------------------------------------------- |
+| `semantic not configured`                                                               | The config has no `semantic` block             |
+| `semantic configured but not running; see saxbyd's output from boot or the last reload` | The config asks for Tier 3 and none is running |
+
+The second reason does not say why. One of the warnings above was
+printed when saxbyd started, or when it last reloaded the config, and
+that output is the only place that says which. Under a service it is
+in the log; see [Services](services.md).
+
+`saxby probe` prints the same reason on each such row:
+
+```
+hello there                               tier fallback  (no score — Tier 3 is off: semantic not configured)
+```
+
+Through v0.9.10 both cases recorded `semantic not configured`, so an
+older row with that reason may be either one.
 
 ### A warning about request.signal
 
@@ -176,6 +282,20 @@ events, a network share among them. Restart after an edit there.
 
 ## Requests fail
 
+### 400, invalid_body
+
+```
+'messages[2].content' must be a string or an array of parts.
+```
+
+The request's body is not one Saxby can read, and the message names
+the field at fault. The numbers are positions, counted from 0: this
+one is the third message. Nothing was sent to the backend. The fix is
+in the client that built the request. `Body must be valid JSON.` and
+`Body must be a JSON object.` are the same refusal for a body that is
+wrong as a whole. See
+[A body Saxby cannot read](routing.md#a-body-saxby-cannot-read).
+
 ### 400, unmet_requirement
 
 ```
@@ -195,6 +315,35 @@ No model in this Saxby catalog fits a request of about 1500000 tokens. The large
 The whole conversation is bigger than any model's `max_context`.
 Start a new conversation, or have the client trim history.
 
+The message can end with one more sentence:
+
+```
+A model's own system_prefix is counted with the request, which makes it about 160 tokens for 'small-model'.
+```
+
+That model had room for the request and not for its own
+`system_prefix` as well, which is sent with every request to it.
+Shorten the prefix, or add a model with a larger window to the
+catalog. See
+[Fitting the context window](routing.md#fitting-the-context-window).
+
+### 400, only a model kept out of routing has room
+
+```
+No model that automatic routing may pick fits a request of about 150000 tokens. Large enough, but reachable by name only: 'big-model:70b'. A model with no capabilities that is not a default model is kept out of automatic routing.
+```
+
+A model in the catalog has room, and routing may not use it. It
+claims no `capabilities`, and it is not `global_default_model` or a
+persona's `default_model`, which is how a model is kept for requests
+that name it. Ask for it by name, as `saxby/<model>`. To let routing
+use it, give it a tag or make it a default; see
+[The catalog](configuration.md#the-catalog).
+
+This message can end with the same sentence about a `system_prefix`
+as the one above, and it means the same: the model it names had room
+for the request and not for its own prefix as well.
+
 ### 400, a client route's model cannot take it
 
 ```
@@ -204,10 +353,12 @@ The client route client_routes.leantype sends this client to 'phi4-mini:latest' 
 The client has a `client_routes` entry, so one model is its only
 candidate. That model is too small for the request, or it does not
 claim `TAG_VISION` or `TAG_AUDIO` for an image or audio the request
-carries. Saxby refuses instead of moving the request to another
+carries. The size counts that model's own `system_prefix`, and the
+message then reads "about 7600 tokens with that model's
+system_prefix". Saxby refuses instead of moving the request to another
 model. Point the entry at a model that can take what this client
 sends, or remove it and the request is routed by its content. The
-code is `unmet_requirement`, as for the two above. See
+code is `unmet_requirement`, as for the three above. See
 [Client routes](configuration.md#client-routes).
 
 ### 502, upstream unreachable
@@ -424,7 +575,9 @@ sets `stream: false`, which marks it as background work. Many SDKs do
 this. See "Background requests" in [Routing](routing.md).
 
 **A model is skipped.** `skipped` in the `explain` output says why,
-usually that the conversation does not fit its `max_context`.
+usually that the conversation does not fit its `max_context`. On a
+refused request it also names a model that had room and is kept out
+of routing.
 
 **One client always gets the same model, or a client route is
 ignored.** `explain` answers for whoever calls it, so ask as that
@@ -433,6 +586,83 @@ Tier `client` means a `client_routes` entry chose the model. If the
 entry did not apply, `client` in the answer says who Saxby took the
 caller for, and `abstentions` names the signature it looked up. The
 entry's key must be that signature exactly.
+
+## The decision log
+
+A failed log write never fails a request. The messages below mean
+rows are missing from the log, and every request was still answered.
+
+A log that cannot be written can slow requests down, though. Writes
+are batched off the request path, but each flush runs on the same
+event loop that serves requests. While another program holds the
+file, a flush waits for it, and every request waits with the flush,
+for about five seconds. "A whole batch was dropped", below, is that
+case.
+
+### A row was dropped
+
+```
+⚠️  decision log dropped a decision_log row [req_9f2c4e1a7b3d5f60]: value 4 (client_id) is of type function, which SQLite cannot store
+⚠️  decision log stored that batch row by row: 49 of 50 written
+```
+
+SQLite refused one row, and that row is the only one lost. The rows
+queued with it were stored one at a time, and the second line counts
+them. The first line says what was lost and gives the reason: a
+column and a type, or SQLite's own message. It names the request
+when the write carries its id, as a `decision_log row` does, and a
+`memory_events row` about a request's model load. Neither line holds
+anything from the request, so both are safe to paste into an issue.
+Please open one: a row Saxby builds and cannot store is a bug in
+Saxby.
+
+When the first line says `decision_log outcome`, the request's row
+was stored and only its ending was refused. That row reads as a
+request that never finished, and the line has no request id.
+
+When it says `decision_log additions`, the row was stored and the
+write that says what Saxby added to the request's body was refused:
+a `system_prefix`, a client's defaults, the time note and the count
+of messages whose audio was moved. That row reads as if nothing was
+added, though the request was sent. This line has no request id
+either.
+
+If the file itself stops taking writes partway through that pass, the
+last line is this one instead:
+
+```
+⚠️  decision log flush failed partway (5 of 20 rows written, last 14 dropped): database or disk is full
+```
+
+The rows already stored are kept, and the rest of the batch is
+dropped. The twentieth row is the refused one, named on the line
+above. The words after the colon are SQLite's, and the next entry
+says what they mean.
+
+### A whole batch was dropped
+
+```
+⚠️  decision log flush failed (50 rows dropped): database is locked
+```
+
+The file could not be written at all, so nothing in the batch was
+stored. The words after the colon are SQLite's.
+
+`database is locked` means another program held the file for writing
+for more than five seconds, as a `VACUUM` or a write left open in
+`sqlite3` does. saxbyd waited about five seconds before it gave up,
+and while it waited it did nothing else: no request was routed and
+no response moved. Every flush waits again for as long as the file
+is held, and a flush starts half a second after a row is queued, or
+at once when 50 are waiting. So let the other program finish, or
+close it, before anything else.
+
+`database or disk is full` and `disk I/O error` are about the disk
+the instance's folder is on. The five-second wait is for a lock
+only, so a full disk is refused at once.
+
+Later batches are tried as usual, so the log picks up again once the
+cause is gone.
 
 ## The service
 
@@ -496,6 +726,150 @@ different `listen_port`.
 
 Linux only. There is no user service manager here, which is common
 in containers and some minimal installs.
+
+```
+❌ systemctl was not found. Is this a systemd host?
+```
+
+Linux only. Install could not find the `systemctl` program. Either
+the machine does not use systemd, or `PATH` does not reach it. On
+Linux, Saxby installs a `systemd --user` unit and nothing else.
+Without systemd, start `saxbyd` with whatever starts programs on that
+machine. In a container, see [Docker](docker.md).
+
+```
+❌ "/home/you/it's here/saxbyd" cannot run as a systemd service: its path holds an apostrophe.
+   systemd does not start a program whose path holds a quote, an apostrophe, a backslash or a control character, such as a tab or a line break.
+   Link or move the program to a path with none of them, and pass that path with --bin.
+```
+
+Linux only. The path to `saxbyd` holds a character systemd will not
+have in the path of a program it runs, however the unit file is
+written. So install stops before it writes one. The first line names
+the character it found. The path is printed the way JSON writes text,
+so a tab shows as `\t` and a line break as `\n`.
+
+Give systemd a path without the character. A link is enough:
+
+```bash
+ln -s "/home/you/it's here/saxbyd" ~/.local/bin/saxbyd
+saxby service install --bin ~/.local/bin/saxbyd
+```
+
+The same characters in `XDG_CONFIG_HOME` are fine.
+[Services](services.md) has the reasons.
+
+```
+❌ No service manager is supported on windows.
+```
+
+`saxby service` works with launchd on macOS and `systemd --user` on
+Linux. The last word of the message is the system it found instead,
+and there is nothing for install to write there. Start `saxbyd` with
+that system's own tools, or in a terminal.
+
+```
+❌ HOME is not set. launchd keeps a user's services under ~/Library/LaunchAgents, and without HOME that folder cannot be found. Set HOME and run the command again.
+```
+
+macOS only. The service file and the service's logs live under your
+home folder, and `HOME` is not set where the command ran. Setting
+`XDG_CONFIG_HOME` does not help here: it says where the config is,
+not where launchd keeps services. Every `saxby service` command stops
+this way, before it reads the config or asks launchd anything. Set
+`HOME` and run it again.
+
+Install also reads the instance's config, so it can stop with a
+message from [No config](#no-config) or
+[The config is broken](#the-config-is-broken). A bad `-i` name stops
+it with the message under [Instances](#instances). On Linux, with
+neither `HOME` nor `XDG_CONFIG_HOME` set, it can stop with the one
+under [The shell and the system](#the-shell-and-the-system).
+
+### install stops part way
+
+Every message above comes before install changes anything. These
+come after it has started.
+
+```
+❌ tools.saxby.router is still loaded 25 s after launchctl bootout. Check it with 'launchctl print gui/501/tools.saxby.router'.
+```
+
+macOS only, when a service was already installed. Install unloads the
+old service first and waits for launchd to let it go. After 25
+seconds launchd still held it. The service file was not touched. Run
+the command the message names. Once its answer is
+`Could not find service`, launchd has let go, and
+`saxby service install` goes through.
+
+```
+❌ launchctl bootstrap gui/501 /Users/you/Library/LaunchAgents/tools.saxby.router.plist failed: Bootstrap failed: 5: Input/output error
+```
+
+macOS only. launchd refused a step, and everything after `failed:` is
+launchd's own text. With `bootstrap` in the line, the service file
+was written and launchd would not load it; `saxby service status`
+then shows the file with `Loaded` as `no`. With `bootout` in the
+line, launchd would not unload the old service, and the file was not
+touched. Run `saxby service install` again. If launchd refuses
+again, open an issue with the whole line.
+
+```
+❌ systemctl --user restart saxbyd.service failed: ...
+```
+
+Linux only. A `systemctl` step failed: `daemon-reload`, `enable` or
+`restart`, whichever the line names. Everything after `failed:` is
+systemd's own text. The unit file is written before the first of
+those steps, so it is in place. These say more:
+
+```bash
+systemctl --user status saxbyd
+```
+
+```bash
+journalctl --user -u saxbyd
+```
+
+```
+❌ Permission denied (os error 13): writefile '/Users/you/Library/LaunchAgents/tools.saxby.router.plist'
+```
+
+Install could not make a folder or write the service file. The text
+is the system's own, and the path in it is the one that failed.
+Install writes to `~/Library/LaunchAgents/` and
+`~/Library/Logs/saxby/` on macOS. On Linux it writes to
+`~/.config/systemd/user/`, or to `systemd/user/` under
+`XDG_CONFIG_HOME` when that is set. Make sure your user owns that
+folder and can write to it.
+
+The same kind of line with `readfile` and the config's path, and no
+`❌`, means install could not read the config. That one comes before
+anything is changed.
+
+### install says it is not answering yet
+
+```
+⚠️  Not answering yet. Check the logs: /Users/you/Library/Logs/saxby/tools.saxby.router.out.log
+```
+
+Install did its part: the service file is written and the service
+manager started it. Then install waited 30 seconds, and no newly
+started saxbyd answered for this instance on its port. It is a
+warning, not a refusal, and the command exits 0.
+`saxby service restart` can end the same way.
+
+A first start can take longer than that while Tier 3 embeds its
+exemplars. Ask again in a moment:
+
+```bash
+saxby service status
+```
+
+If the port still does not answer, read the log. On macOS, errors go
+to the `.error.log` file beside the one the message names. On Linux
+the message names a `journalctl` command, not a file. The usual
+causes are under [Saxby will not start](#saxby-will-not-start).
 
 ### restart says nothing is loaded
 
@@ -564,6 +938,14 @@ command yet. Run `rehash`, or open a new terminal.
 
 **"Background Items Added".** macOS shows this the first time a
 service is installed. It is expected.
+
+**"FATAL: Could not determine user home directory."** Saxby keeps
+its config under `XDG_CONFIG_HOME`, or under `~/.config` when that is
+not set, and here neither it nor `HOME` is set. `saxby` and `saxbyd`
+both stop this way. Set `HOME`, or set `XDG_CONFIG_HOME` to the
+folder that holds `saxby/`. On macOS, set `HOME`: the `saxby service`
+commands need it whatever `XDG_CONFIG_HOME` says, and stop with a
+message of their own, under [install refuses](#install-refuses).
 
 **A downloaded binary will not open on macOS.** Releases after
 v0.9.9 are signed with a Developer ID and notarized, so Gatekeeper

@@ -18,6 +18,7 @@
 //  Run:  deno test packages/llm-router/src/pipeline/
 
 import { assert, assertEquals } from "@std/assert";
+import { estimatePrefixTokens, withAddedTokens } from "./added-weight.js";
 import { resolveIntent, resolvePipeline, selectModel } from "./resolve.js";
 
 //  ---------------------------------------------------------------------
@@ -452,6 +453,76 @@ Deno.test("tier 3 — unconfigured semantics abstain cleanly", async () => {
     assert(tier3, "tier 3 must say it was not configured");
 });
 
+//  saxbyd runs no Tier 3 for two kinds of config: one that asks for
+//  none, and one that asks for it when it could not be started, as
+//  when the embedder did not answer at boot. Both once recorded
+//  "semantic not configured", which sent whoever read it to a config
+//  that plainly was.
+const SEMANTIC_BLOCK = {
+    active: "real",
+    profiles: {
+        real: { model: "fake-embedder", dim: 3, threshold: 0.6 },
+    },
+};
+
+function tier3Reasons(decision) {
+    return decision.abstentions
+        .filter((abstention) => abstention.tier === 3)
+        .map((abstention) => abstention.reason);
+}
+
+Deno.test("tier 3 — with no semantic block, not configured", async () => {
+    const decision = await resolvePipeline(
+        makeExtracted([]),
+        makeConfig(),
+        null,
+    );
+
+    assertEquals(tier3Reasons(decision), ["semantic not configured"]);
+});
+
+Deno.test("tier 3 — configured and not running says so", async () => {
+    const config = makeConfig({ semantic: SEMANTIC_BLOCK });
+
+    const decision = await resolvePipeline(makeExtracted([]), config, null);
+
+    assertEquals(decision.tier, "fallback");
+    assertEquals(decision.model, "fallback-model");
+    assertEquals(decision.semantic, null);
+
+    assertEquals(tier3Reasons(decision), [
+        "semantic configured but not running; see saxbyd's output " +
+        "from boot or the last reload",
+    ]);
+});
+
+Deno.test("tier 3 — neither reason can pass for the other", async () => {
+    //  A saved query on the old text must not match the new case.
+    const off = await resolvePipeline(
+        makeExtracted([]),
+        makeConfig({ semantic: SEMANTIC_BLOCK }),
+        null,
+    );
+
+    assertEquals(tier3Reasons(off)[0].includes("not configured"), false);
+});
+
+Deno.test("tier 3 — a running Tier 3 gives neither reason", async () => {
+    //  Below the threshold, so Tier 3 abstains with its score.
+    const semantic = makeSemantic(Float32Array.from([0, 0, 1]));
+    const config = makeConfig({ semantic: SEMANTIC_BLOCK });
+
+    const decision = await resolvePipeline(
+        makeExtracted([]),
+        config,
+        semantic,
+    );
+
+    for (const reason of tier3Reasons(decision)) {
+        assertEquals(reason.includes("configured"), false, reason);
+    }
+});
+
 //  Tier 3 is the expensive tier. It must not run when a cheap tier
 //  already answered.
 Deno.test("tier 3 — does not run when tier 2 matched", async () => {
@@ -659,6 +730,148 @@ Deno.test("exhaustion — nothing fits, so the pipeline refuses", async () => {
     assertEquals(decision.model, null);
     assertEquals(decision.candidates, ["small-blind"]);
     assert(decision.refusal.includes("largest context window"));
+});
+
+//  ---------------------------------------------------------------------
+//  Exhaustion — a model kept out of routing stays out
+//  ---------------------------------------------------------------------
+//  `held-back` is the largest model here and claims nothing: it has no
+//  capabilities, no persona names it, and it is not the global
+//  default. That is how a model is kept in the catalog for requests
+//  that ask for it by name and for nothing else. The last resort once
+//  chose among every catalog model, so a request too big for the
+//  candidates reached it anyway.
+
+function heldBackCatalog() {
+    return makeConfig({
+        global_default_model: "small-default",
+        catalog: {
+            "small-default": {
+                name: "small-default",
+                max_context: 100,
+                capabilities: [],
+            },
+            "held-back": {
+                name: "held-back",
+                max_context: BIG_CONTEXT,
+                capabilities: [],
+            },
+        },
+        personas: {},
+    });
+}
+
+Deno.test("exhaustion — a model kept out of routing is not picked", () => {
+    const config = heldBackCatalog();
+    const intent = { candidates: ["small-default"] };
+
+    const result = selectModel(intent, 5000, config);
+
+    assertEquals(result.model, null);
+    assertEquals(result.exhausted, true);
+
+    //  The decision records why the one model with room was passed
+    //  over, beside the candidate that was too small.
+    assertEquals(result.skipped, [
+        { modelId: "small-default", reason: "context 100 < needed 5000" },
+        {
+            modelId: "held-back",
+            reason: "large enough, but kept out of automatic routing: " +
+                "no capabilities, and not a default model",
+        },
+    ]);
+
+    //  The refusal does not say the catalog is too small. It is not.
+    assert(result.refusal.includes("automatic routing may pick"));
+    assert(result.refusal.includes("reachable by name only: 'held-back'"));
+    assert(!result.refusal.includes("largest context window"));
+});
+
+Deno.test("exhaustion — a smaller model routing can reach wins", () => {
+    const config = heldBackCatalog();
+
+    config.catalog["mid-tagged"] = {
+        name: "mid-tagged",
+        max_context: 10000,
+        capabilities: ["TAG_CODER"],
+    };
+
+    const intent = { candidates: ["small-default"] };
+    const result = selectModel(intent, 5000, config);
+
+    //  `held-back` is ten times larger and still not chosen.
+    assertEquals(result.model, "mid-tagged");
+
+    //  Nothing was refused, so the model passed over needs no reason.
+    assertEquals(result.skipped.length, 1);
+});
+
+Deno.test("exhaustion — a persona's default model can be reached", () => {
+    const config = heldBackCatalog();
+
+    config.personas = { writer: { default_model: "held-back", tags: [] } };
+
+    const intent = { candidates: ["small-default"] };
+    const result = selectModel(intent, 5000, config);
+
+    assertEquals(result.model, "held-back");
+});
+
+Deno.test("exhaustion — the global default can always be reached", () => {
+    const config = heldBackCatalog();
+
+    config.global_default_model = "held-back";
+
+    const intent = { candidates: ["small-default"] };
+    const result = selectModel(intent, 5000, config);
+
+    assertEquals(result.model, "held-back");
+});
+
+//  A client route reaches one model for one client. It does not make
+//  the model a fallback for everyone else.
+Deno.test("exhaustion — a client route's model stays held back", () => {
+    const config = heldBackCatalog();
+
+    config.client_routes = { "grammar-check": "held-back" };
+
+    const intent = { candidates: ["small-default"] };
+    const result = selectModel(intent, 5000, config);
+
+    assertEquals(result.model, null);
+});
+
+Deno.test("exhaustion — the pipeline's refusal keeps the reason", async () => {
+    const config = heldBackCatalog();
+
+    const decision = await resolvePipeline(
+        makeExtracted([], { tokens: 5000 }),
+        config,
+    );
+
+    assertEquals(decision.tier, "refused");
+    assertEquals(decision.route, "unmet:context");
+    assertEquals(decision.model, null);
+    assertEquals(decision.exhausted, true);
+
+    const heldBack = decision.skipped.find((s) => s.modelId === "held-back");
+
+    assert(heldBack.reason.includes("kept out of automatic routing"));
+    assert(decision.refusal.includes("'held-back'"));
+});
+
+Deno.test("exhaustion — a held-back model too small is not named", () => {
+    const config = heldBackCatalog();
+
+    config.catalog["held-back"].max_context = 200;
+
+    const intent = { candidates: ["small-default"] };
+    const result = selectModel(intent, 5000, config);
+
+    assertEquals(result.model, null);
+    assertEquals(result.skipped.length, 1);
+    assert(result.refusal.includes("largest context window"));
+    assert(!result.refusal.includes("held-back"));
 });
 
 //  ---------------------------------------------------------------------
@@ -907,4 +1120,393 @@ Deno.test("client route — a model outside the catalog refuses", async () => {
     assertEquals(decision.tier, "refused");
     assertEquals(decision.model, null);
     assert(decision.refusal.includes("'ghost-model' is not in the catalog"));
+});
+
+//  ---------------------------------------------------------------------
+//  The fit check counts a model's own system_prefix
+//  ---------------------------------------------------------------------
+//  A model's `system_prefix` is sent with every request to it, so it
+//  takes room in that model's window and in no other's. The check
+//  once weighed every candidate with one number, worked out before
+//  any model was picked: a request passed for a model it would
+//  overflow by the length of that model's own prefix, and the row
+//  then held an estimate above the window with no skip recorded.
+//
+//  `wordy` holds 150 tokens and its prefix takes 100 of them.
+
+const WORDY_PREFIX = "Be brief. ".repeat(40);
+const WORDY_PREFIX_TOKENS = 100;
+const WORDY_CONTEXT = 150;
+
+function prefixedConfig(overrides = {}) {
+    return makeConfig({
+        global_default_model: "roomy",
+        catalog: {
+            "wordy": {
+                name: "wordy",
+                max_context: WORDY_CONTEXT,
+                capabilities: ["TAG_CODER"],
+                system_prefix: WORDY_PREFIX,
+            },
+            "roomy": {
+                name: "roomy",
+                max_context: BIG_CONTEXT,
+                capabilities: [],
+            },
+        },
+        personas: {},
+        ...overrides,
+    });
+}
+
+Deno.test("prefix fit — the fixture's prefix is 100 tokens", () => {
+    assertEquals(
+        estimatePrefixTokens(prefixedConfig(), "wordy"),
+        WORDY_PREFIX_TOKENS,
+    );
+});
+
+//  60 tokens fit in 150. With the 100 the model's own prefix adds,
+//  they do not.
+Deno.test("prefix fit — a model too small with its prefix is skipped", () => {
+    const config = prefixedConfig();
+    const intent = { candidates: ["wordy"] };
+
+    const result = selectModel(intent, 60, config);
+
+    assertEquals(result.model, "roomy");
+    assertEquals(result.exhausted, true);
+    assertEquals(result.skipped, [
+        { modelId: "wordy", reason: "context 150 < needed 160" },
+    ]);
+});
+
+//  The chat and explain routes add the picked model's prefix to the
+//  estimate the row holds, with the two functions used here. That sum
+//  has to be the number the check weighed for the same model: a
+//  window of exactly that size takes the request, and one token less
+//  does not. Counted twice, the first of these would be skipped.
+Deno.test("prefix fit — the size weighed is the row's size", async () => {
+    const config = prefixedConfig();
+    const extracted = makeExtracted(["TAG_CODER"], { tokens: 50 });
+
+    const decision = await resolvePipeline(extracted, config);
+
+    const onTheRow = withAddedTokens(
+        extracted,
+        estimatePrefixTokens(config, decision.model),
+    ).metrics.estimatedTokens;
+
+    assertEquals(decision.model, "wordy");
+    assertEquals(decision.skipped, []);
+    assertEquals(onTheRow, WORDY_CONTEXT);
+
+    const oneMore = await resolvePipeline(
+        makeExtracted(["TAG_CODER"], { tokens: 51 }),
+        config,
+    );
+
+    assertEquals(oneMore.model, "roomy");
+    assertEquals(oneMore.skipped, [
+        { modelId: "wordy", reason: `context 150 < needed ${onTheRow + 1}` },
+    ]);
+});
+
+//  A model with no prefix is weighed as it always was.
+Deno.test("prefix fit — a model with no prefix is charged nothing", () => {
+    const config = prefixedConfig();
+    const intent = { candidates: ["roomy"] };
+
+    assertEquals(selectModel(intent, BIG_CONTEXT, config), {
+        model: "roomy",
+        skipped: [],
+    });
+});
+
+//  The last resort asks the same question of the global default and
+//  of every model it may fall back to.
+Deno.test("prefix fit — the last resort counts the prefix too", () => {
+    const config = prefixedConfig({ global_default_model: "wordy" });
+
+    config.catalog["tiny-coder"] = {
+        name: "tiny-coder",
+        max_context: 100,
+        capabilities: ["TAG_CODER"],
+    };
+
+    const intent = { candidates: ["tiny-coder"] };
+
+    //  120 tokens: too many for `tiny-coder`, and for the default once
+    //  its prefix is on them. `roomy` claims nothing and no persona
+    //  names it, so with `wordy` as the default it is held back.
+    const refused = selectModel(intent, 120, config);
+
+    assertEquals(refused.model, null);
+
+    config.catalog.roomy.capabilities = ["TAG_DATA"];
+
+    const moved = selectModel(intent, 120, config);
+
+    assertEquals(moved.model, "roomy");
+    assertEquals(moved.exhausted, true);
+});
+
+//  A refusal that gave only the request's size and the largest window
+//  would read as a mistake here: 60 tokens, and a window of 150.
+Deno.test("prefix fit — a refusal says the prefix is why", () => {
+    const config = prefixedConfig({ global_default_model: "wordy" });
+
+    delete config.catalog.roomy;
+
+    const result = selectModel({ candidates: ["wordy"] }, 60, config);
+
+    assertEquals(result.model, null);
+    assertEquals(result.skipped, [
+        { modelId: "wordy", reason: "context 150 < needed 160" },
+    ]);
+
+    assertEquals(
+        result.refusal,
+        "No model in this Saxby catalog fits a request of about 60 " +
+            "tokens. The largest context window in the catalog is 150. " +
+            "A model's own system_prefix is counted with the request, " +
+            "which makes it about 160 tokens for 'wordy'.",
+    );
+});
+
+//  With no prefix in the way the refusal is word for word what it was.
+Deno.test("prefix fit — a refusal without one says nothing of it", () => {
+    const config = prefixedConfig({ global_default_model: "wordy" });
+
+    delete config.catalog.roomy;
+
+    const result = selectModel({ candidates: ["wordy"] }, 5000, config);
+
+    assertEquals(
+        result.refusal,
+        "No model in this Saxby catalog fits a request of about 5000 " +
+            "tokens. The largest context window in the catalog is 150.",
+    );
+});
+
+//  The added sentence is for a model its prefix ALONE ruled out. A
+//  model that cannot see the image was never going to take the
+//  request, and naming its prefix as the reason would send whoever
+//  reads the refusal to shorten a prefix that is not in the way.
+Deno.test("prefix fit — a model short a requirement is not named", () => {
+    const config = prefixedConfig({ global_default_model: "wordy" });
+
+    delete config.catalog.roomy;
+
+    const result = selectModel({ candidates: [] }, 60, config, [
+        "TAG_VISION",
+    ]);
+
+    assertEquals(
+        result.refusal,
+        "No model in this Saxby catalog fits a request of about 60 " +
+            "tokens and claims TAG_VISION. The largest context window " +
+            "in the catalog is 150.",
+    );
+});
+
+//  Two models ruled out by their prefixes are named in name order,
+//  whichever the catalog lists first. Catalog key order must never
+//  change what Saxby says, any more than what it picks.
+Deno.test("prefix fit — the models named do not follow key order", () => {
+    const wordy = {
+        max_context: WORDY_CONTEXT,
+        capabilities: ["TAG_CODER"],
+        system_prefix: WORDY_PREFIX,
+    };
+
+    const orders = [["alpha", "zeta"], ["zeta", "alpha"]];
+
+    for (const order of orders) {
+        const catalog = {};
+
+        for (const name of order) {
+            catalog[name] = { name, ...wordy };
+        }
+
+        const config = prefixedConfig({
+            global_default_model: "alpha",
+            catalog,
+        });
+
+        const result = selectModel({ candidates: [] }, 60, config);
+
+        assertEquals(
+            result.refusal,
+            "No model in this Saxby catalog fits a request of about 60 " +
+                "tokens. The largest context window in the catalog is " +
+                "150. A model's own system_prefix is counted with the " +
+                "request, which makes it about 160 tokens for 'alpha', " +
+                "about 160 tokens for 'zeta'.",
+            order.join(),
+        );
+    }
+});
+
+//  A model kept out of routing is named as large enough only when it
+//  is, prefix and all.
+Deno.test("prefix fit — a held-back model is sized with its prefix", () => {
+    const config = prefixedConfig({ global_default_model: "small-default" });
+
+    config.catalog = {
+        "small-default": { name: "small-default", max_context: 40 },
+        "held-back": {
+            name: "held-back",
+            max_context: WORDY_CONTEXT,
+            system_prefix: WORDY_PREFIX,
+        },
+    };
+
+    const intent = { candidates: ["small-default"] };
+
+    const fits = selectModel(intent, 50, config);
+
+    assert(fits.refusal.includes("reachable by name only: 'held-back'"));
+
+    const tooBig = selectModel(intent, 60, config);
+
+    assert(!tooBig.refusal.includes("reachable by name only"));
+    assert(tooBig.refusal.includes("about 160 tokens for 'held-back'"));
+});
+
+//  A client route has one model and no fallback, so the prefix turns
+//  a request that fit into a refusal that names both sizes.
+Deno.test("prefix fit — a client route is refused for it", async () => {
+    const config = prefixedConfig({
+        client_routes: { "grammar-check": "wordy" },
+    });
+
+    const fits = await resolvePipeline(
+        makeExtracted([], { tokens: 50 }),
+        config,
+        null,
+        CHECKER,
+    );
+
+    assertEquals(fits.model, "wordy");
+
+    const decision = await resolvePipeline(
+        makeExtracted([], { tokens: 60 }),
+        config,
+        null,
+        CHECKER,
+    );
+
+    assertEquals(decision.tier, "refused");
+    assertEquals(decision.route, "client:grammar-check");
+    assertEquals(decision.model, null);
+    assertEquals(decision.exhausted, true);
+
+    assertEquals(decision.skipped, [
+        { modelId: "wordy", reason: "context 150 < needed 160" },
+    ]);
+
+    assert(decision.refusal.includes("client_routes.grammar-check"));
+
+    assert(
+        decision.refusal.includes(
+            "This request is about 160 tokens with that model's " +
+                "system_prefix, and that model's context window is 150.",
+        ),
+    );
+});
+
+//  ---------------------------------------------------------------------
+//  Names every object answers to
+//  ---------------------------------------------------------------------
+//  `catalog` and `personas` are plain objects, and a name such as
+//  `constructor` or `toString` is a key every one of them answers to.
+//  Read as a plain property, such a name passed for a model with no
+//  context limit, or for a persona with no model. validateConfig and
+//  extractIntent keep these names out; the reads here hold on their
+//  own, for a config or a request built some other way.
+
+const BUILT_INS = ["constructor", "toString", "hasOwnProperty", "valueOf"];
+
+Deno.test("own keys — a built-in's name is not a catalog model", () => {
+    const config = makeConfig();
+
+    for (const name of BUILT_INS) {
+        const intent = { candidates: [name, "generalist-coder"] };
+        const result = selectModel(intent, 10, config);
+
+        assertEquals(result.model, "generalist-coder", name);
+
+        assertEquals(result.skipped, [
+            { modelId: name, reason: "not in catalog" },
+        ], name);
+    }
+});
+
+Deno.test("own keys — a built-in's name is not the global default", () => {
+    for (const name of BUILT_INS) {
+        const config = makeConfig({ global_default_model: name });
+        const result = selectModel(
+            { candidates: ["tiny-model"] },
+            5000,
+            config,
+        );
+
+        assert(result.model !== name, name);
+        assert(Object.hasOwn(config.catalog, result.model), name);
+    }
+});
+
+Deno.test("own keys — a built-in's name is not a persona", () => {
+    const config = makeConfig();
+    const extracted = makeExtracted([], { override: "constructor" });
+
+    const intent = resolveIntent(extracted, config);
+
+    assertEquals(intent.tier, "fallback");
+    assertEquals(intent.candidates, ["fallback-model"]);
+
+    const tier1 = intent.abstentions.find((a) => a.tier === 1);
+
+    assertEquals(tier1.reason, "/constructor names no persona");
+});
+
+//  Tier 3's labels come from the vector cache, which can outlive the
+//  persona they were cached for.
+Deno.test("own keys — a cached label is no persona by its name", async () => {
+    const config = makeConfig();
+    const semantic = makeSemantic(CODER_VECTOR);
+
+    semantic.candidates = [
+        { label: "constructor", exemplar: "refactor", vector: CODER_VECTOR },
+    ];
+
+    const decision = await resolvePipeline(
+        makeExtracted([]),
+        config,
+        semantic,
+    );
+
+    assertEquals(decision.tier, "fallback");
+    assertEquals(decision.model, "fallback-model");
+    assertEquals(decision.exhausted, false);
+
+    const tier3 = decision.abstentions.find((a) => a.tier === 3);
+
+    assert(tier3.reason.includes("'constructor' no longer exists"));
+});
+
+Deno.test("own keys — a route to a built-in's name refuses", async () => {
+    for (const name of BUILT_INS) {
+        const decision = await resolvePipeline(
+            makeExtracted([]),
+            routedConfig(name),
+            null,
+            CHECKER,
+        );
+
+        assertEquals(decision.tier, "refused", name);
+        assertEquals(decision.model, null, name);
+        assert(decision.refusal.includes("is not in the catalog"), name);
+    }
 });

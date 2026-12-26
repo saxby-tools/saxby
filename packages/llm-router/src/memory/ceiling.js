@@ -77,6 +77,21 @@
 //  and failed counts no more than the config, and one that did not
 //  look admits nothing.
 //
+//  A NUMBER THAT CANNOT BE A CEILING IS NEVER REPLACED. One that is
+//  not finite, not above 0, or past 64 TiB (findCeilingFault) is a
+//  fault in whatever gave it, and it goes to the formula as it came:
+//  the formula's own guard turns it into an unknown and says what was
+//  wrong with it (budget.js, checkCeiling). On every platform a
+//  number the probe got wrong keeps memory.ceiling_gib out, lower or
+//  not. "The smaller of the two" would let the config in there: 24
+//  GiB is less than Infinity, and a job would run against a number no
+//  reading stands behind. Such a number is not kept as the last total
+//  either, and one in the config stands in for nothing.
+//
+//  That is about a number handed over. A probe that sees its own
+//  reading is no size, as when nvidia-smi prints "[N/A]", reports no
+//  ceiling at all, and the config stands in for that as above.
+//
 //  THREE KINDS OF UNKNOWN. All admit nothing, and all refuse at once.
 //  They differ in what the operator is told, because what gets a job
 //  running differs:
@@ -105,6 +120,61 @@
 //  same way.
 
 import { formatGib, gibToBytes } from "@saxby/core";
+
+//  The most the formula takes for a ceiling: 64 TiB. That is all the
+//  memory Linux maps on an x86-64 machine with four-level page tables
+//  ("direct mapping of all physical memory", 64 TB, in the kernel's
+//  Documentation/arch/x86/x86_64/mm.rst). GPU memory, on a card or
+//  shared with the CPU, is a small part of a machine's memory, so a
+//  ceiling above what a whole machine of that kind can hold was not
+//  measured: it is a counter that overflowed or a field read in the
+//  wrong unit. The bound is no check that a smaller number is right.
+const MAX_CEILING_BYTES = 2 ** 46;
+
+//  ---------------------------------------------------------------------
+//  Whether a number can be one
+//  ---------------------------------------------------------------------
+
+/**
+ * Why a number cannot be the ceiling, worded to end "a ceiling of N
+ * bytes ...", or null when it can be one.
+ *
+ * Every test the formula makes is "is the request more than what is
+ * left?". Against NaN that is never true, and against Infinity or
+ * 1e25 nothing is ever more, so a job of any size fits. A ceiling of
+ * zero or less refuses everything on its own arithmetic; it is named
+ * here all the same, so the refusal says the ceiling is the fault
+ * and not the size of the job.
+ *
+ * Asked twice of a measured number: here, before the config may lower
+ * it, and by the formula of whatever it is handed (budget.js).
+ * @param {unknown} bytes
+ * @returns {string | null}
+ */
+export function findCeilingFault(bytes) {
+    if (typeof bytes !== "number") {
+        return "is not a number";
+    }
+
+    if (Number.isNaN(bytes)) {
+        return "is not a number";
+    }
+
+    if (!Number.isFinite(bytes)) {
+        return "is not finite";
+    }
+
+    if (bytes <= 0) {
+        return "is not above 0";
+    }
+
+    if (bytes > MAX_CEILING_BYTES) {
+        return `is more than ${formatGib(MAX_CEILING_BYTES)}, the most ` +
+            `the broker takes for one machine`;
+    }
+
+    return null;
+}
 
 //  ---------------------------------------------------------------------
 //  Resolving it
@@ -165,6 +235,13 @@ function standIn(reading, configBytes, bound) {
     }
 
     const filled = `memory.ceiling_gib, because ${reading.ceilingSource}`;
+
+    //  Handed on as it is, for the formula to refuse. Held to the
+    //  kept total it would read as a config that counts, and the kept
+    //  total would be the ceiling with nothing beside it.
+    if (findCeilingFault(configBytes) !== null) {
+        return known(configBytes, filled);
+    }
 
     if (bound === null) {
         return known(configBytes, filled);
@@ -233,6 +310,13 @@ export function resolveCeiling(
         return known(measuredBytes, reading.ceilingSource);
     }
 
+    //  Before the two are compared: against Infinity or 1e25 the
+    //  config is the smaller, and would count with no reading behind
+    //  it. The formula's guard refuses the number and names it.
+    if (findCeilingFault(measuredBytes) !== null) {
+        return known(measuredBytes, reading.ceilingSource);
+    }
+
     if (configBytes === measuredBytes) {
         return known(measuredBytes, reading.ceilingSource);
     }
@@ -264,8 +348,8 @@ export function resolveCeiling(
  *
  * The kept total is used only for a probe whose ceiling the config
  * may lower (resolveCeiling), so macOS resolves exactly as it did
- * before. A total that is not a finite number is not kept: it could
- * hold nothing down.
+ * before. A number that cannot be a ceiling is not kept: it was no
+ * measurement, and the last real one still holds.
  * @param {{ ceiling_gib?: number }} memory - The config's `memory`.
  * @param {boolean} configLowers - Whether the broker's probe lets
  *     memory.ceiling_gib lower its ceiling.
@@ -276,7 +360,7 @@ export function createCeilingResolver(memory, configLowers) {
     let lastMeasured = null;
 
     function remember(reading) {
-        if (!Number.isFinite(reading.ceilingBytes)) {
+        if (findCeilingFault(reading.ceilingBytes) !== null) {
             return;
         }
 

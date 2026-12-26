@@ -27,12 +27,127 @@ const UNIT_BASE = "saxbyd";
 const UNIT_DIR = "systemd/user";
 const RESTART_SEC = 5;
 
-//  systemd splits ExecStart on whitespace and reads `"` and `\`, so
-//  every argument and assignment is quoted with those escaped.
+//  What systemd will not have in the path of the program a unit
+//  runs, and what the refusal calls each. systemd reads the path out
+//  of its quotes and then turns the unit down, with "Executable path
+//  contains special characters", if the path holds a control
+//  character, a quote of either kind, a backslash or DEL. Its man
+//  page gives part of that: "The command to execute may contain
+//  spaces, but control characters are not allowed"
+//  (systemd.service(5), "Command lines", at 263). The quotes, the
+//  backslash and DEL are in its source alone: `config_parse_exec` in
+//  src/core/load-fragment.c and `string_is_safe` in
+//  src/basic/string-util.c, read at v257. systemd 257 was seen to
+//  refuse three of them, a double quote, a backslash and a line
+//  break. The others were not tried.
+//
+//  No escaping gets such a path through, so no unit is written for
+//  one. Through v0.9.10 the unit was written and systemd refused it.
+//  An Environment= value may hold any of them (`env_value_is_valid`
+//  in src/basic/env-util.c, v257).
+const REFUSED_IN_PROGRAM = new Map([
+    ['"', "a double quote"],
+    ["'", "an apostrophe"],
+    ["\\", "a backslash"],
+    ["\t", "a tab"],
+    ["\n", "a line break"],
+    ["\r", "a line break"],
+]);
+
+//  Every other character below a space, and DEL.
+const CONTROL_CHARACTER = "a control character";
+const SPACE_CODE = 0x20;
+const DELETE_CODE = 0x7f;
+
+//  One ExecStart= argument or Environment= assignment, written so
+//  systemd reads back the text it was given. What systemd reads
+//  specially in those two settings is from its own man pages
+//  (systemd 263, read Dec. 25, 2026). What systemd 257 did was seen
+//  the same day with `systemd --test` in a container: units were
+//  loaded, and no service was started.
+//
+//    white space   splits one item from the next, so each item is
+//                  wrapped in double quotes (systemd.syntax(7),
+//                  "Quoting")
+//    `"` and `\`   end the item and start an escape inside quotes,
+//                  so they are written `\"` and `\\` (the same page).
+//                  That is for an Environment= value: a program
+//                  whose path holds either is refused before this
+//                  (REFUSED_IN_PROGRAM)
+//    a line break  ends the unit's line. Inside quotes `\n` and `\r`
+//                  are a newline and a carriage return (the same
+//                  page). Written raw, either one cost the unit its
+//                  whole Environment= line: systemd 257 loaded the
+//                  unit without the forwarded folder, and read what
+//                  followed the break as a line of its own.
+//    `%`           starts a specifier in both settings: `%h` is the
+//                  home folder and `%l` the host's short name. `%%`
+//                  is a plain percent sign (systemd.unit(5),
+//                  "Specifiers"). Through v0.9.10 a `%` was written
+//                  as it came, so a folder named `100%local` became
+//                  another path in the unit, and a letter that is no
+//                  specifier stopped the unit from loading.
+//    `$`           written as it comes. It means nothing in
+//                  Environment= (systemd.exec(5)). In ExecStart= it
+//                  starts a variable and `$$` is a plain dollar sign
+//                  (systemd.service(5), "Command lines"), but the
+//                  page does not say that holds for the first
+//                  argument, the program, and that is the only one
+//                  written here that can hold a `$`: an instance
+//                  name cannot. systemd 257 took the program's path
+//                  as written, and given `$$` there it looked for a
+//                  file with `$$` in its name.
+//
+//  The backslash goes first, so the ones the other escapes add are
+//  not doubled.
 function quote(value) {
-    const escaped = value.replaceAll("\\", "\\\\").replaceAll('"', '\\"');
+    const escaped = value
+        .replaceAll("\\", "\\\\")
+        .replaceAll('"', '\\"')
+        .replaceAll("\n", "\\n")
+        .replaceAll("\r", "\\r")
+        .replaceAll("%", "%%");
 
     return `"${escaped}"`;
+}
+
+/**
+ * What systemd refuses in a program's path, in words, or null when
+ * the path holds nothing it refuses. The first one found is named.
+ */
+function findRefusedCharacter(path) {
+    for (const char of path) {
+        if (REFUSED_IN_PROGRAM.has(char)) {
+            return REFUSED_IN_PROGRAM.get(char);
+        }
+
+        const code = char.codePointAt(0);
+
+        if (code < SPACE_CODE) {
+            return CONTROL_CHARACTER;
+        }
+
+        if (code === DELETE_CODE) {
+            return CONTROL_CHARACTER;
+        }
+    }
+
+    return null;
+}
+
+/**
+ * The refusal for a program systemd will not run, for whoever ran
+ * the command. The path is shown as JSON text, so a tab or a line
+ * break in it can be seen and does not cut the message in two.
+ */
+function describeRefusedProgram(path, what) {
+    return `${JSON.stringify(path)} cannot run as a systemd service: ` +
+        `its path holds ${what}.\n` +
+        `   systemd does not start a program whose path holds a ` +
+        `quote, an apostrophe, a backslash or a control character, ` +
+        `such as a tab or a line break.\n` +
+        `   Link or move the program to a path with none of them, ` +
+        `and pass that path with --bin.`;
 }
 
 function systemctl(args) {
@@ -120,8 +235,17 @@ export class SystemdAdapter {
     /**
      * The unit as text. Separate from install so it can be inspected
      * without touching systemd.
+     * @throws {Error} when the program's path holds a character
+     *     systemd will not run a program from, with a message for
+     *     whoever ran the command. No unit exists for such a path.
      */
     static render({ instance, binary, environment }) {
+        const refused = findRefusedCharacter(binary);
+
+        if (refused !== null) {
+            throw new Error(describeRefusedProgram(binary, refused));
+        }
+
         const args = [binary];
 
         if (instance) {
@@ -156,15 +280,19 @@ export class SystemdAdapter {
      * @param {Object<string, string>} spec.environment - Variables the
      *     service runs with.
      * @returns {Promise<void>}
-     * @throws {Error} when systemctl fails, with its own stderr.
+     * @throws {Error} when systemd would not run the program, before
+     *     anything is written, or when systemctl fails, with its own
+     *     stderr.
      */
     static async install({ instance, binary, environment }) {
         const unit = this.name(instance);
         const unitPath = this.path(instance);
 
-        await Deno.mkdir(join(getConfigDir(), UNIT_DIR), { recursive: true });
-
+        //  First: it throws for a program systemd will not run, and
+        //  no folder or file should be made for one.
         const text = this.render({ instance, binary, environment });
+
+        await Deno.mkdir(join(getConfigDir(), UNIT_DIR), { recursive: true });
 
         await Deno.writeTextFile(unitPath, text);
 

@@ -100,6 +100,11 @@ short `PATH` that may not include it. To run Saxby as a service,
 install it one of the other ways. [Services](services.md) has the
 whole message and the reasons.
 
+`deno install` also takes `--compile`, which writes a compiled
+program in place of the script. `saxby service install` accepts that
+file, but a `saxbyd` built that way has not been run as a service.
+[Services](services.md#install) says what was checked.
+
 ### From a release
 
 Pick your platform — `darwin-arm64`, `darwin-x64`, `linux-x64` or

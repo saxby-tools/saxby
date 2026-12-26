@@ -22,6 +22,13 @@
 //  audio model was measured. A message that puts text between two
 //  clips on purpose loses that layout: both clips lead, then the text.
 //
+//  Only the chat route calls this (routes/v1/chat.js), in all three
+//  of its modes, on a request it is about to send. The catch-all
+//  (routes/catch-all.js) passes every other path to the backend as it
+//  came and reorders nothing. Ollama's own /api/chat put the clip
+//  first by itself when that was measured. On any other path that
+//  takes parts in order, the order is the client's.
+//
 //  Every message is moved, not only the latest, and the same way each
 //  time. A client keeps its own copy of the conversation and sends it
 //  all back on the next turn, text first again. If only the latest
@@ -31,11 +38,13 @@
 //  it would be read again, and the model would meet that clip behind
 //  its text, the order that failed.
 //
-//  Nothing that reads a message's text sees a difference. The text
-//  parts keep their order among themselves, so readMessageContent
+//  Nothing that reads a message sees a difference. The text parts
+//  keep their order among themselves, so readMessageContent
 //  (extract.js) returns the same text and the same counts before and
-//  after: the prompt hash, the conversation key and the message_seen
-//  hashes do not move.
+//  after, and the prompt hash does not move. The conversation key and
+//  the message_seen hashes cover a message's other parts as well as
+//  its text, and read them in no order (prefix/apply.js), so a clip
+//  moved ahead of an image does not move them either.
 
 const PART_AUDIO = "input_audio";
 

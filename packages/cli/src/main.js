@@ -5,10 +5,14 @@
  * install it with `deno install -g -n saxby jsr:@saxby/cli` and run
  * `saxby --help`.
  *
- * @example Write a config and run the daemon as a service
+ * `saxby service install` runs a compiled `saxbyd` only: one from a
+ * release, Homebrew or the AUR. It refuses the `saxbyd` that a plain
+ * `deno install` writes, which is a script that runs `deno`.
+ *
+ * @example Write a config, then ask whether the daemon is answering
  * ```bash
  * saxby config generate
- * saxby service install
+ * saxby status
  * ```
  * @module
  */

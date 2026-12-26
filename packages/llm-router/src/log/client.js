@@ -65,12 +65,19 @@ const APP_HEADERS = [
 //  lowercased, so it is a key client_names can hold: each run of
 //  anything else becomes one hyphen, and the ends are trimmed.
 //  "My Agent (dev)" -> "my-agent-dev"
+//
+//  Unlike a product token it may start with a digit, "_" or ".", as
+//  "3D Studio" -> "3d-studio" does. The config's check on a signature
+//  key (core's config/schema.js) takes both shapes and is written
+//  from the patterns here; change one and change it too.
 const TITLE_OTHER = /[^a-z0-9_.-]+/g;
 const TITLE_EDGE = /^-+|-+$/g;
 
-//  Prefix of a browser extension's signature: "ext-<id>". The prefix
-//  keeps a Firefox id, which may start with a digit, in the shape
-//  the config accepts for a signature.
+//  Prefix of a browser extension's signature: "ext-<id>". It says the
+//  name was read from an Origin. It was added when a signature key in
+//  the config had to start with a letter, which a Firefox id may not.
+//  The config now takes a key that starts with a digit, and the
+//  prefix stays, since the log's rows already carry it.
 const EXTENSION_PREFIX = "ext-";
 
 //  Product token, i.e. everything before the first slash or space.
@@ -158,6 +165,24 @@ function readUserAgentProduct(userAgent) {
 }
 
 /**
+ * The friendly name the config gives a signature, or the signature
+ * itself when it gives none.
+ *
+ * Read as an own key only. The signature comes from a header, and
+ * `constructor` is a key every plain object answers to. Read as a
+ * plain property it gave back a function for `User-Agent:
+ * constructor/1.0`, the decision log could not store that as a
+ * client id, and the batch holding the row was dropped whole.
+ */
+function nameFor(signature, names) {
+    if (!Object.hasOwn(names, signature)) {
+        return signature;
+    }
+
+    return names[signature] || signature;
+}
+
+/**
  * Identifies the calling client.
  *
  * @param {(name: string) => string|undefined} getHeader
@@ -179,7 +204,7 @@ export function identifyClient(getHeader, config) {
 
     if (fromOrigin) {
         return {
-            id: names[fromOrigin] || fromOrigin,
+            id: nameFor(fromOrigin, names),
             signature: fromOrigin,
             source: "origin",
             userAgent,
@@ -191,7 +216,7 @@ export function identifyClient(getHeader, config) {
 
     if (fromApp) {
         return {
-            id: names[fromApp] || fromApp,
+            id: nameFor(fromApp, names),
             signature: fromApp,
             source: "app_header",
             userAgent,
@@ -203,7 +228,7 @@ export function identifyClient(getHeader, config) {
 
     if (product) {
         return {
-            id: names[product] || product,
+            id: nameFor(product, names),
             signature: product,
             source: "user_agent",
             userAgent,

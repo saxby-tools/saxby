@@ -183,7 +183,9 @@ OpenClaw sizes conversations against `contextWindow`. Saxby checks
 each request against the chosen model's `max_context` and moves on to
 a bigger model when one is too small. A window larger than your
 smallest models means long conversations get rerouted, and refused
-only when no model in the catalog fits.
+only when no model routing can reach fits. A model you keep out of
+routing is never used for this, even when it has room; see
+[Fitting the context window](routing.md#fitting-the-context-window).
 
 OpenClaw uses the OpenAI JavaScript SDK, so the decision log calls it
 `openai`, and so is any other client built on that SDK. To have it
@@ -331,6 +333,10 @@ one hyphen: `X-Title: OpenClaw` logs as `openclaw`, and `My Agent
 `User-Agent` applies. The raw `User-Agent` is still stored on every
 row, and Saxby does not pass the header on to the backend on chat
 requests.
+
+A name may start with a digit: `3D Studio` logs as `3d-studio`, and
+that is a key `client_names`, `client_defaults` and `client_routes`
+accept.
 
 `client_names`, `client_defaults` and `client_routes` key on the
 signature, so `{"openclaw": "OpenClaw"}` still applies. Rows written

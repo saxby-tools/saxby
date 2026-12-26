@@ -6,7 +6,9 @@
 //    free = ceiling - margin - pinned - loaded - reserved
 //
 //    ceiling   the most the GPU may hold: the platform's memory probe
-//              and memory.ceiling_gib, as ceiling.js resolves them
+//              and memory.ceiling_gib, as ceiling.js resolves them. A
+//              number that cannot be a ceiling counts as no ceiling
+//              at all (checkCeiling)
 //    margin    kept free beyond everything else (memory.margin_gib)
 //    pinned    every pinned model at full size, LOADED OR NOT, so a
 //              job can never take its space
@@ -27,11 +29,20 @@
 //  terms and decides what to do with the answer.
 
 import { formatGib, RUNNER_MLX } from "@saxby/core";
-import { describeCeilingGap, describeMarginGap } from "./ceiling.js";
+import {
+    describeCeilingGap,
+    describeMarginGap,
+    findCeilingFault,
+} from "./ceiling.js";
 
 //  Why the backend's number is not taken for the size of a model on
-//  the MLX runner, and the one fix. Every sentence about such a model
-//  ends with it, so a refusal always says what to do.
+//  the MLX runner, and the one fix. A sentence about such a model
+//  with no size_gib carries it, so that refusal says what to do. Two
+//  kinds of sentence differ. One that goes on to name another
+//  spelling (describeAlias) ends with that, after this. One about a
+//  model whose size_gib is on a profile that is not active
+//  (PROFILE_GAP) leaves this out and names no fix: the size_gib is
+//  written already, and counts once the model is loaded.
 //
 //  "May be" is on purpose. A stock Ollama reports only what the
 //  runner holds so far; a build that predicts reports the larger of
@@ -40,6 +51,15 @@ import { describeCeilingGap, describeMarginGap } from "./ceiling.js";
 const MLX_GAP = `what Ollama reports for that runner may be only ` +
     `what it holds so far; give it size_gib in the config, sized at ` +
     `the context length it is loaded with`;
+
+//  Said of a model that is not loaded yet when a semantic profile
+//  that is not the active one gives it a size_gib. The broker counts
+//  such a size_gib only for a model the backend lists as loaded
+//  (broker.js, sizeGibOfRow), so before that the model's size is
+//  unknown. "Has no size_gib" would be false, and "give it size_gib"
+//  a fix already made.
+const PROFILE_GAP = `the size_gib on its semantic profile counts only ` +
+    `once the model is loaded, because that profile is not the active one`;
 
 /**
  * One model as the budget counts it, pinned or loaded.
@@ -51,6 +71,10 @@ const MLX_GAP = `what Ollama reports for that runner may be only ` +
  * @property {"loaded" | "measured" | "size_gib" | "unknown"} source
  * @property {string | null} runner - The runner the backend names for
  *     the model, or null when it names none.
+ * @property {string} [alias] - Only on a model of no known size: the
+ *     same name in another case, as the config spells it where it
+ *     gives a size_gib. Such a size_gib raises a size that is known
+ *     and never stands in for one that is not (broker.js, foldSizes).
  */
 
 /**
@@ -67,10 +91,15 @@ const MLX_GAP = `what Ollama reports for that runner may be only ` +
  * @property {ModelTerm[]} pinned
  * @property {ModelTerm[]} loaded - Not pinned.
  * @property {number} reservedBytes - Every job, plus every forwarded
- *     load of known size the backend does not list yet.
- * @property {{ model: string, runner: string | null }[]} unknownLoads -
- *     Forwarded loads the backend does not list yet whose models have
- *     no known size.
+ *     load the backend does not list yet, at its known size. A load in
+ *     `unknownLoads` may have a part here: the largest size any of the
+ *     requests sharing it was sized at.
+ * @property {{ model: string, runner: string | null, alias?: string,
+ *     profileSized?: boolean }[]} unknownLoads - Forwarded loads the
+ *     backend does not list yet whose models have no known size.
+ *     `profileSized` is true when a semantic profile that is not the
+ *     active one gives the model a size_gib, which counts only once
+ *     the model is loaded.
  * @property {string | null} residencyError - Why the backend could
  *     not say what it has loaded, or null when it did.
  * @property {string | null} runnersError - Why the backend could not
@@ -97,10 +126,27 @@ function isOnMlx(term) {
     return term.runner === RUNNER_MLX;
 }
 
+//  Said at the end of every sentence about a size the broker does
+//  not have, when the config gives a size_gib to the same name in
+//  another case. Without it the sentence tells the operator to give
+//  the model a size_gib they have already written, under a spelling
+//  the backend does not use. Empty when there is no such spelling.
+function describeAlias(term) {
+    if (!term.alias) {
+        return "";
+    }
+
+    return `; the config gives size_gib to '${term.alias}', which ` +
+        `differs only in case, so spell the two the same way`;
+}
+
 /**
  * The sentence for a model on the MLX runner with no size_gib, said
  * of the model alone. Exported so the reservations report gives the
- * same reason before a job is refused as the refusal gives after.
+ * reason a refusal would, before a job is refused. It is built from
+ * the name alone, so it cannot name another spelling of the model
+ * that the config does size. The refusal's own sentence can and does
+ * (describeAlias), and in that one case says more than this.
  * @param {string} model - Canonical name.
  * @returns {string}
  */
@@ -118,11 +164,12 @@ export function describeMlxGap(model) {
  */
 export function describePinnedGap(term) {
     if (isOnMlx(term)) {
-        return `pinned model ${describeMlxGap(term.model)}`;
+        return `pinned model ${describeMlxGap(term.model)}` +
+            describeAlias(term);
     }
 
     return `pinned model '${term.model}' has no known size; load it ` +
-        `once, whole, or give it size_gib`;
+        `once, whole, or give it size_gib` + describeAlias(term);
 }
 
 /**
@@ -134,37 +181,110 @@ export function describePinnedGap(term) {
 export function describeLoadedGap(term) {
     if (isOnMlx(term)) {
         return `'${term.model}' is loaded on Ollama's MLX runner and ` +
-            `has no size_gib: ${MLX_GAP}`;
+            `has no size_gib: ${MLX_GAP}` + describeAlias(term);
     }
 
-    return `'${term.model}' is loaded with no known size`;
+    return `'${term.model}' is loaded with no known size` +
+        describeAlias(term);
 }
 
 function describeLoadingGap(load) {
     if (isOnMlx(load)) {
+        if (load.profileSized) {
+            return `'${load.model}' is loading on Ollama's MLX runner, ` +
+                `where only a size_gib sizes a model, and ${PROFILE_GAP}`;
+        }
+
         return `'${load.model}' is loading on Ollama's MLX runner and ` +
-            `has no size_gib: ${MLX_GAP}`;
+            `has no size_gib: ${MLX_GAP}` + describeAlias(load);
+    }
+
+    if (load.profileSized) {
+        return `'${load.model}' is loading with no known size: it has ` +
+            `not been seen loaded, and ${PROFILE_GAP}`;
     }
 
     return `'${load.model}' is loading with no known size: it has not ` +
-        `been seen loaded and has no size_gib`;
+        `been seen loaded and has no size_gib` + describeAlias(load);
 }
 
 function describeTargetGap(target) {
     if (isOnMlx(target)) {
-        return describeMlxGap(target.model);
+        if (target.profileSized) {
+            return `'${target.model}' is on Ollama's MLX runner, where ` +
+                `only a size_gib sizes a model, and ${PROFILE_GAP}`;
+        }
+
+        return describeMlxGap(target.model) + describeAlias(target);
+    }
+
+    if (target.profileSized) {
+        return `'${target.model}' has no known size: it has not been ` +
+            `seen loaded, and ${PROFILE_GAP}`;
     }
 
     return `'${target.model}' has no known size: it has not been seen ` +
-        `loaded and has no size_gib`;
+        `loaded and has no size_gib` + describeAlias(target);
+}
+
+//  The sentence for a pinned model the load gate cannot let through,
+//  because no size is known for it. Not describePinnedGap's: that one
+//  says to load the model once, and this is the load being refused.
+//  It loads unchecked, and is measured, once no job holds memory.
+function describePinnedTargetGap(target) {
+    const head = `'${target.model}' is pinned, but no space is held for it`;
+
+    if (isOnMlx(target)) {
+        return `${head}: ${describeMlxGap(target.model)}` +
+            describeAlias(target);
+    }
+
+    return `${head}: it has no known size; give it size_gib, or load ` +
+        `it once, whole, while no job holds memory` + describeAlias(target);
+}
+
+//  The ceiling as the formula may use it. The broker hands over what
+//  the probe measured or what memory.ceiling_gib says, as ceiling.js
+//  resolved the two. Either can be wrong in a way the formula would
+//  not notice, so this is the formula's own guard, whatever the
+//  source: a number that cannot be a ceiling becomes null, an unknown
+//  term, and the source says what was wrong with it.
+//
+//  memory.ceiling_gib does not stand in for a number the probe got
+//  wrong, and on Linux, where it may lower a measured ceiling, it
+//  does not lower one either: ceiling.js hands such a number over as
+//  it came. The config fills in for a probe that says it cannot
+//  measure, with a null. A probe that hands over a broken number is a
+//  broken probe, and the safe answer to that is no ceiling, not a
+//  second opinion.
+function checkCeiling(terms) {
+    if (terms.ceilingBytes === null) {
+        return { ceilingBytes: null, ceilingSource: terms.ceilingSource };
+    }
+
+    const fault = findCeilingFault(terms.ceilingBytes);
+
+    if (fault === null) {
+        return {
+            ceilingBytes: terms.ceilingBytes,
+            ceilingSource: terms.ceilingSource,
+        };
+    }
+
+    return {
+        ceilingBytes: null,
+        ceilingSource: `a ceiling of ${String(terms.ceilingBytes)} bytes ` +
+            `${fault}; it came from ${terms.ceilingSource}`,
+    };
 }
 
 //  Two kinds of unknown. A config gap (no ceiling, a pinned model with
 //  no size) stays until someone edits the config, so waiting on it
-//  only delays the refusal. A backend that did not answer may answer
-//  on the next poll, a load of unknown size ends with its request,
-//  and a loaded model the budget cannot count goes when the backend
-//  unloads it, so those are waited on.
+//  only delays the refusal. A ceiling that cannot be one is no ceiling
+//  (checkCeiling), so it is a gap of the same kind. A backend that did
+//  not answer may answer on the next poll, a load of unknown size ends
+//  with its request, and a loaded model the budget cannot count goes
+//  when the backend unloads it, so those are waited on.
 //
 //  A ceiling reading that failed this once, or that a stuck program
 //  blocked, is refused at once too, with the first kind. The probe
@@ -228,10 +348,13 @@ function findUnknowns(terms, configGaps) {
 }
 
 /**
- * Applies the formula.
- * @param {BudgetTerms} terms
+ * Applies the formula. The budget that comes back carries the ceiling
+ * as it was counted: null, with the reason as its source, when the
+ * number handed in could not be one.
+ * @param {BudgetTerms} given
  */
-export function computeBudget(terms) {
+export function computeBudget(given) {
+    const terms = { ...given, ...checkCeiling(given) };
     const configGaps = findConfigGaps(terms);
     const unknowns = findUnknowns(terms, configGaps);
 
@@ -262,6 +385,53 @@ export function computeBudget(terms) {
     };
 }
 
+//  A size for a message, where it must not read as nothing.
+//  formatGib keeps one decimal, so anything under about 51 MiB prints
+//  as 0.0 GiB. A budget one byte over then read "over by 0.0 GiB ...
+//  -0.0 GiB free", with every figure rounding to a budget that fits.
+//  A size that is not zero and would print as zero is given in bytes.
+function formatExact(bytes) {
+    const text = formatGib(bytes);
+
+    if (bytes === 0) {
+        return text;
+    }
+
+    if (Number.parseFloat(text) !== 0) {
+        return text;
+    }
+
+    if (Math.abs(bytes) === 1) {
+        return `${bytes} byte`;
+    }
+
+    return `${bytes} bytes`;
+}
+
+//  Free memory for a message. Below zero it is why something was
+//  refused, so it is never rounded away to "-0.0 GiB".
+function formatFree(bytes) {
+    if (bytes < 0) {
+        return formatExact(bytes);
+    }
+
+    return formatGib(bytes);
+}
+
+//  The terms of the formula as a refusal shows them, in its order.
+//  Pinned and loaded are the sums of the sizes that are known.
+function describeTerms(budget) {
+    const terms = [
+        `ceiling ${formatGib(budget.ceilingBytes)}`,
+        `margin ${formatGib(budget.marginBytes)}`,
+        `pinned ${formatGib(budget.pinnedBytes)}`,
+        `loaded ${formatGib(budget.loadedBytes)}`,
+        `reserved ${formatGib(budget.reservedBytes)}`,
+    ];
+
+    return terms.join(" - ");
+}
+
 /**
  * "30.2 GiB free (ceiling 96.0 - margin 8.0 - pinned 31.1 - loaded
  * 25.9 - reserved 0.0)". Every message that refuses or waits carries
@@ -274,15 +444,56 @@ export function describeBudget(budget) {
         return `free memory is unknown: ${budget.unknowns.join("; ")}`;
     }
 
-    const terms = [
-        `ceiling ${formatGib(budget.ceilingBytes)}`,
-        `margin ${formatGib(budget.marginBytes)}`,
-        `pinned ${formatGib(budget.pinnedBytes)}`,
-        `loaded ${formatGib(budget.loadedBytes)}`,
-        `reserved ${formatGib(budget.reservedBytes)}`,
-    ];
+    return `${formatFree(budget.freeBytes)} free (${describeTerms(budget)})`;
+}
 
-    return `${formatGib(budget.freeBytes)} free (${terms.join(" - ")})`;
+//  How far over the budget is, in bytes, counting only the terms that
+//  are known. Zero when what is known fits, and when there is no
+//  ceiling to be over.
+//
+//  With every term known this is how far free is below zero. With a
+//  term unknown, free is null, and reading that as "not over" let a
+//  held load go the moment one read of the backend failed: pinned 51
+//  and reserved 60 are 23 GiB over a room of 88 whatever is loaded.
+//  An unknown term is a model or a load, so it can only add to the
+//  terms that are known. If those alone are more than fits, the
+//  budget is over, by at least this much.
+//
+//  It does not run the other way. An unknown is not counted as
+//  anything here, so a budget whose known terms fit is not called
+//  over because a term is missing. That is why an overrun made only
+//  of loaded models goes unseen on a poll where the backend could not
+//  say what is loaded: nothing known says it is there.
+function findOverrun(budget) {
+    if (budget.ceilingBytes === null) {
+        return 0;
+    }
+
+    const left = budget.ceilingBytes - budget.marginBytes -
+        budget.pinnedBytes - budget.loadedBytes - budget.reservedBytes;
+
+    if (left >= 0) {
+        return 0;
+    }
+
+    return -left;
+}
+
+//  The reason a pinned model's load waits on an overrun. With every
+//  term known it gives the budget as any refusal does. With one
+//  unknown, the figure is a least, and the sentence shows the known
+//  terms it comes from before it says what is unknown.
+function describeOverrun(name, budget, overrun) {
+    const over = formatExact(overrun);
+
+    if (budget.unknowns.length === 0) {
+        return `${name} is pinned, but the budget is over by ${over}, ` +
+            `so its space is not free; ${describeBudget(budget)}`;
+    }
+
+    return `${name} is pinned, but the budget is over by at least ` +
+        `${over}, so its space is not free; that counts only what is ` +
+        `known (${describeTerms(budget)}), and ${describeBudget(budget)}`;
 }
 
 function verdict(fits, reason, neverFits = false) {
@@ -337,17 +548,50 @@ export function decideReservation(budget, bytes) {
 }
 
 /**
- * Whether loading a model fits now. A pinned model always fits: its
- * space is already held out of `free`, so loading it changes nothing.
+ * Whether loading a model fits now. A pinned model of known size
+ * fits while the budget is not over: its space is already held out
+ * of `free`, so loading it changes nothing. A pinned model of no
+ * known size never does: no space was held for it, so its load would
+ * land in memory nothing set aside, beside a job that is using its
+ * own. And while the budget is over, a pinned model's space is held
+ * on paper only, so its load waits like any other. Over is judged by
+ * the terms that are known, so an unknown term does not end the wait.
  * @param {ReturnType<typeof computeBudget>} budget
  * @param {{ model: string, pinned: boolean, bytes: number | null,
- *     source: string, runner: string | null }} target
+ *     source: string, runner: string | null, alias?: string,
+ *     profileSized?: boolean }} target - `alias` and `profileSized`
+ *     as on a ModelTerm and an unknown load.
  * @returns {{ fits: boolean, neverFits: boolean, reason: string }}
  */
 export function decideLoad(budget, target) {
     const name = `'${target.model}'`;
 
+    //  An unknown pinned size is an unknown term like any other, and
+    //  it admits nothing, the model's own load included. It is a
+    //  config gap, as it is for a job: waiting cannot fill it, so the
+    //  refusal is immediate.
     if (target.pinned) {
+        if (target.bytes === null) {
+            return verdict(false, describePinnedTargetGap(target), true);
+        }
+
+        //  "Its space is already held" is true only while everything
+        //  counted still fits. Free already has this model's bytes
+        //  taken out, so free below zero means that much of what is
+        //  counted is not there: some of this model's space is in use
+        //  by something else. That is the state after a reload pins a
+        //  model under a running job, after a job registers again
+        //  over budget, and after a loaded model grows past the room
+        //  left. Waited on, since a job may end or a model unload.
+        //
+        //  The terms that are known settle it (findOverrun), so the
+        //  wait does not end because one of them could not be read.
+        const overrun = findOverrun(budget);
+
+        if (overrun > 0) {
+            return verdict(false, describeOverrun(name, budget, overrun));
+        }
+
         return verdict(true, `${name} is pinned; its space is already held`);
     }
 

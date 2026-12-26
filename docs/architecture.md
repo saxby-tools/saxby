@@ -98,54 +98,73 @@ which Node's own `fetch` sends from server code.
 [`routes/v1/chat.js`](../packages/llm-router/src/routes/v1/chat.js),
 once the guard has let it through:
 
-1. **Identify the client** from app headers or the `User-Agent`
+1. **Check the body**
+   ([`pipeline/body-check.js`](../packages/llm-router/src/pipeline/body-check.js)).
+   A body Saxby cannot read is refused with a 400 before anything
+   reads it, and the refusal is recorded.
+2. **Identify the client** from app headers or the `User-Agent`
    ([`log/client.js`](../packages/llm-router/src/log/client.js)).
-2. **Extract intent**
+3. **Extract intent**
    ([`pipeline/extract.js`](../packages/llm-router/src/pipeline/extract.js)).
    Intent comes from the last user message; weight comes from the whole
-   payload. Image and audio parts are counted, never stringified.
-3. **Resolve**
+   payload. Image and audio parts are counted, never stringified. The
+   time note, when it is on, is sized and added to the weight here
+   ([`pipeline/added-weight.js`](../packages/llm-router/src/pipeline/added-weight.js)),
+   so step 5 weighs the request as it will be sent.
+4. **Resolve**
    ([`pipeline/resolve.js`](../packages/llm-router/src/pipeline/resolve.js)).
    Tiers 1 and 2 are synchronous and cost microseconds. Tier 3 makes one
    embedding call, so it runs only when both abstain. Every tier that
    declines records why. A `client_routes` entry for the client from
-   step 1 answers between tiers 1 and 2 and ends routing there, with
+   step 2 answers between tiers 1 and 2 and ends routing there, with
    one model and no fallback.
-4. **Select.** The first candidate whose context window fits wins.
-   Requests nothing can serve are refused with a 400 here, without
-   touching the backend.
-5. **Record.** The decision is queued for the log.
-6. **Gate** ([`memory/broker.js`](../packages/llm-router/src/memory/broker.js)).
+5. **Select.** The first candidate whose context window fits wins.
+   A request that no model routing may pick can serve is refused with
+   a 400 here, without touching the backend.
+6. **Record.** The decision is queued for the log, before any wait
+   at the gate. The row says nothing yet about what Saxby adds to the
+   body. A request refused at step 1 or 5 is recorded and closed
+   there.
+7. **Gate** ([`memory/broker.js`](../packages/llm-router/src/memory/broker.js)).
    Only while a `saxby reserve` job holds memory, and only for a model
    that is not loaded: wait until it fits, or answer 503. With no job
-   held this is one synchronous check. See
-   [Memory broker](memory-broker.md).
-7. **Proxy.** The request goes upstream with only `Content-Type` and
+   held this is one synchronous check, and the load is noted in the
+   broker's ledger in the same turn, with nothing awaited between the
+   two. See [Memory broker](memory-broker.md).
+8. **Rewrite.** Only now is the body made what goes upstream: the
+   client's defaults, the `/command` strip, the model's
+   `system_prefix`, the time note and the audio move. Then the row is
+   told what was added. A request stopped at step 5 or 7 is never
+   rewritten, so its row never says anything was. If the rewrite
+   itself fails, the client gets a 500 and the row is closed with the
+   outcome `router_error`.
+9. **Proxy.** The request goes upstream with only `Content-Type` and
    `Authorization`, asking the backend to report token usage.
-8. **Observe**
-   ([`observability/stream.js`](../packages/llm-router/src/observability/stream.js)).
-   Each chunk is passed to the client first and inspected second, so
-   watching the stream never delays it. Time to first byte and token
-   counts are read on the way past.
-9. **Complete.** When the stream ends, the log row is updated with
-   the outcome and timings.
+10. **Observe**
+    ([`observability/stream.js`](../packages/llm-router/src/observability/stream.js)).
+    Each chunk is passed to the client first and inspected second, so
+    watching the stream never delays it. Time to first byte and token
+    counts are read on the way past.
+11. **Complete.** When the stream ends, the log row is updated with
+    the outcome and timings.
 
-`saxby/<model>` and other model names skip steps 2 to 4 but are still
+`saxby/<model>` and other model names skip steps 3 to 5 but are still
 recorded, as `bypass` and `raw`.
 
-In all three modes, the last change made to the body before step 5 is
-to move each message's audio parts ahead of its other parts
+In all three modes, the last change step 8 makes to the body is to
+move each message's audio parts ahead of its other parts
 ([`pipeline/audio-first.js`](../packages/llm-router/src/pipeline/audio-first.js)).
 It runs after the `/command` strip, the catalog's `system_prefix` and
 the time note, so nothing can put text back in front of a clip.
-[Routing](routing.md#audio-goes-first) has the reason.
+[Routing](routing.md#audio-goes-first) has the reason. No other route
+rewrites a body.
 
 ## The other routes
 
 | Route                    | What it does                                       |
 | ------------------------ | -------------------------------------------------- |
 | `GET /v1/models`         | Lists `saxby` and `saxby/<model>`                  |
-| `POST /saxby/v1/explain` | Runs steps 1 to 4 only; returns the decision       |
+| `POST /saxby/v1/explain` | Runs steps 1 to 5 only; returns the decision       |
 | `GET /saxby/v1/status`   | Instance, port, pid and version                    |
 | `/saxby/v1/reservations` | The memory broker's API, for `saxby reserve`       |
 | anything else            | Proxied to the backend unchanged, minus management |
@@ -171,18 +190,63 @@ nothing that complicates cross-compiling.
 
 **Two-phase.** A row is inserted when the decision is made and
 updated when the response finishes. A row that never got its update
-is a request that never finished, which is worth counting.
+is a request that never finished, which is worth counting: a request
+still waiting at the memory gate when saxbyd stops leaves one. One
+more update comes between the two, when the body goes upstream: what
+Saxby added to it. Until then the row says nothing was added.
 
 **Off the request path.** `DatabaseSync` is synchronous, so writes
 are queued and flushed in batches — every 50 rows or 500 ms,
-whichever comes first — in one transaction. The insert and the update
-share one queue, so an update can never land before its row exists.
-On `SIGINT` or `SIGTERM` the queue is flushed before exit.
+whichever comes first — in one transaction. The insert and both
+updates share one queue, so an update can never land before its row
+exists. On `SIGINT` or `SIGTERM` the queue is flushed before exit.
+
+A hard kill flushes nothing, so whatever was queued in the last half
+second is lost. For a request that had just gone upstream, that can
+be the update that says what Saxby added, with the insert already on
+disk from an earlier flush. Its row stays open and says nothing was
+added, though the body was rewritten and sent. That is the cost of
+writing the row before the body is rewritten.
+
+The flush itself runs on the event loop, from a timer or from the
+request that queued the 50th row. It is fast when the file can be
+written. When another program holds the file, the flush waits for it
+for about five seconds (`busy_timeout`), and nothing else is served
+in that time. One flush against a locked file held the loop for
+about 5.4 seconds when it was measured on Dec. 25, 2026. That wait
+is a known gap.
+
+**One bad row costs only itself.** A batch is one transaction, so a
+write SQLite refuses undoes every row in it. When the refusal is the
+row's own fault, such as a value of a type SQLite cannot store, the
+batch is written again row by row and only that row is dropped.
+saxbyd prints a line for it with the reason, and with the request id
+when the write carries one. Nothing from the row is printed. When
+the fault is the file's, such as a lock or a full disk, the writer
+stops at once and drops every row it has not stored: the whole
+batch, or what is left of it once the row-by-row pass has begun.
+Every row would fail, and each try could wait on the lock. A flush
+never throws, so a failed write cannot fail a request. The messages
+are in [Troubleshooting](troubleshooting.md#the-decision-log).
 
 **Strict and migrated.** Tables are `STRICT`, so a bad write fails
 loudly instead of being coerced. Migrations are append-only and
 numbered. The file runs in WAL mode so a reader can open it while
 Saxby writes.
+
+**Every row names its release.** The writer stamps `saxby_version`,
+the number `saxbyd --version` prints, on each `decision_log` and
+`memory_events` row, so the first row a fix wrote can be read from
+the log. A row written by a build older than the column has NULL.
+[Routing](routing.md#which-release-wrote-a-row) says how to use it,
+and what it cannot tell apart.
+
+**Request ids join the tables.** Each request gets an id, `req_` and
+16 hex characters, that starts its lines in saxbyd's output and is
+stored as `request_id` on its `decision_log` row and on any
+`memory_events` row about it. Through v0.9.10 the id had 4
+characters and repeated within a log; a row with no `saxby_version`
+has one of those.
 
 **Views** for the questions asked most: `v_routing_funnel`,
 `v_client_mix`, `v_token_estimate`, `v_unclaimed_tags`,

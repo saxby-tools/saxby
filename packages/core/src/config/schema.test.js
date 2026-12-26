@@ -1,5 +1,10 @@
 import { assert, assertEquals, assertThrows } from "@std/assert";
-import { hostTimeZone, validateConfig } from "./schema.js";
+import {
+    describeCatalogEmbedders,
+    describeDeadClientNames,
+    hostTimeZone,
+    validateConfig,
+} from "./schema.js";
 
 function config(overrides = {}) {
     return {
@@ -41,6 +46,167 @@ Deno.test("config — a model missing from the catalog is named", () => {
     const message = messageFor(config({ global_default_model: "ghost" }));
 
     assert(message.includes("global_default_model 'ghost'"));
+});
+
+//  =====================================================================
+//  Names the validator leaves out
+//  =====================================================================
+//  The validator drops a key named `constructor`, `prototype` or
+//  `__proto__` from every map, as a guard of its own. The entry then
+//  passed validation and was gone from the config, with nothing said:
+//  a client route that routed nothing, a persona no /command reached.
+
+//  A map as the config parser builds it, where `__proto__` is a key
+//  like any other. An object literal would set the prototype instead.
+function mapWith(key, value) {
+    return JSON.parse(`{ ${JSON.stringify(key)}: ${JSON.stringify(value)} }`);
+}
+
+const RESERVED = ["constructor", "prototype", "__proto__"];
+
+Deno.test("config — a reserved name is refused, never dropped", () => {
+    const model = { name: "model-b", max_context: 4096 };
+    const profile = { model: "embed-model", dim: 3, threshold: 0.6 };
+
+    for (const key of RESERVED) {
+        const cases = [
+            ["catalog", {
+                catalog: { ...mapWith(key, model), "model-a": model },
+            }],
+            ["personas", {
+                personas: mapWith(key, { default_model: "model-a" }),
+            }],
+            ["client_names", { client_names: mapWith(key, "friendly") }],
+            ["client_routes", { client_routes: mapWith(key, "model-a") }],
+            [
+                "client_defaults",
+                { client_defaults: mapWith(key, { reasoning_effort: "none" }) },
+            ],
+            [
+                "semantic.profiles",
+                {
+                    semantic: {
+                        active: "real",
+                        profiles: { ...mapWith(key, profile), real: profile },
+                    },
+                },
+            ],
+        ];
+
+        for (const [path, overrides] of cases) {
+            const message = messageFor(config(overrides));
+
+            assert(
+                message.includes(`${path}.${key}: '${key}' cannot be a name`),
+                `${path}.${key}: ${message}`,
+            );
+        }
+    }
+});
+
+Deno.test("config — every reserved name in a file is listed", () => {
+    const message = messageFor(config({
+        client_names: mapWith("constructor", "friendly"),
+        client_routes: mapWith("prototype", "model-a"),
+    }));
+
+    assert(message.includes("client_names.constructor"));
+    assert(message.includes("client_routes.prototype"));
+});
+
+//  =====================================================================
+//  Fields named for a built-in
+//  =====================================================================
+//  The validator asks whether a field is known with `key in entries`,
+//  and every plain object answers to `constructor`, `toString` and
+//  their kin. A field of that name passed as known and was then left
+//  out: the one kind of unknown field that did not stop the boot.
+
+const BUILT_IN_FIELDS = [
+    "constructor",
+    "__proto__",
+    "toString",
+    "valueOf",
+    "hasOwnProperty",
+];
+
+Deno.test("config — a field named for a built-in is unknown too", () => {
+    const profile = { model: "embed-model", dim: 3, threshold: 0.6 };
+
+    for (const field of BUILT_IN_FIELDS) {
+        const stray = mapWith(field, true);
+
+        const cases = [
+            [field, stray],
+            [`catalog.model-a.${field}`, {
+                catalog: {
+                    "model-a": { name: "model-a", max_context: 4096, ...stray },
+                },
+            }],
+            [`personas.coder.${field}`, {
+                personas: { coder: { default_model: "model-a", ...stray } },
+            }],
+            [`memory.${field}`, { memory: stray }],
+            [`message_prefix.${field}`, { message_prefix: stray }],
+            [`client_defaults.leantype.${field}`, {
+                client_defaults: { leantype: stray },
+            }],
+            [`trusted_proxies.0.${field}`, {
+                trusted_proxies: [{
+                    kind: "tailscale-serve",
+                    host: "box.example.ts.net",
+                    ...stray,
+                }],
+            }],
+            [`semantic.${field}`, {
+                semantic: {
+                    active: "real",
+                    profiles: { real: profile },
+                    ...stray,
+                },
+            }],
+            [`semantic.profiles.real.${field}`, {
+                semantic: {
+                    active: "real",
+                    profiles: { real: { ...profile, ...stray } },
+                },
+            }],
+        ];
+
+        for (const [path, overrides] of cases) {
+            const message = messageFor(config(overrides));
+
+            assert(
+                message.includes(`unknown field '${path}'`),
+                `${path}: ${message}`,
+            );
+        }
+    }
+});
+
+//  The comparison that finds such a field must not turn on a config
+//  that says nothing wrong: every default, and a field a caller in
+//  code leaves undefined.
+Deno.test("config — a field left out or undefined is not unknown", () => {
+    validateConfig(config({ semantic: undefined, log_path: undefined }));
+
+    validateConfig(config({
+        memory: {},
+        message_prefix: {},
+        client_names: {},
+        trusted_proxies: [],
+        allowed_hosts: ["compose-service"],
+        catalog: {
+            "model-a": {
+                name: "model-a",
+                max_context: 4096,
+                capabilities: ["TAG_CODER"],
+            },
+        },
+        personas: {
+            coder: { default_model: "model-a", exemplars: ["refactor"] },
+        },
+    }));
 });
 
 Deno.test("config — prompt text is not logged unless asked for", () => {
@@ -194,6 +360,31 @@ Deno.test("config — an embedder profile may carry a size", () => {
     assertEquals(parsed.semantic.profiles["bge-m3"].size_gib, 0.7);
 });
 
+//  `profiles` is a plain object, and `constructor` is a key every one
+//  answers to. Read as a plain property it passed for a profile, and
+//  saxbyd then tried to embed with a function for a profile. An empty
+//  name was never looked up at all, and saxbyd stopped at boot on the
+//  profile it did not find.
+Deno.test("config — semantic.active must name a profile in the file", () => {
+    for (const active of ["missing", "constructor", "toString", ""]) {
+        const message = messageFor(config({
+            semantic: {
+                active,
+                profiles: {
+                    real: { model: "embed-model", dim: 3, threshold: 0.6 },
+                },
+            },
+        }));
+
+        assert(
+            message.includes(
+                `semantic.active '${active}' is not one of semantic.profiles`,
+            ),
+            active,
+        );
+    }
+});
+
 //  =====================================================================
 //  Trusted proxies
 //  =====================================================================
@@ -253,6 +444,205 @@ Deno.test("config — a proxy with no host is refused", () => {
 });
 
 //  =====================================================================
+//  Client signatures
+//  =====================================================================
+//  A key in client_defaults or client_routes is a signature as the
+//  router's log/client.js spells one. The check takes every shape a
+//  header can give and no other, and says which rule a key broke: a
+//  key starting with a digit was once refused as "not lowercase". A
+//  client_names key is held to the same rule by a warning ("Client
+//  names", below).
+
+const SIGNATURE_CHARACTERS = "a client signature holds only lowercase " +
+    "letters, digits, '_', '.' and '-'";
+
+const SIGNATURE_ENDS = "no client has this signature";
+
+//  What a header can give. A User-Agent's first word starts with a
+//  letter and may end with a hyphen. An X-Title may start with a
+//  digit, an underscore or a dot, and never ends with a hyphen.
+const SIGNATURES = [
+    "leantype",
+    "python-httpx",
+    "a",
+    "x-",
+    "node.js",
+    "3d-studio",
+    "7zip",
+    "_internal",
+    ".hidden",
+    "9",
+    "ext-1b2c3d4e-0000-4000-8000-123456789abc",
+];
+
+//  The right characters in a shape no header gives.
+const NEVER_SIGNATURES = ["-lead", "-", "3d-", "_x-", ".-"];
+
+Deno.test("config — every shape a signature takes may be a key", () => {
+    for (const key of SIGNATURES) {
+        const parsed = validateConfig(config({
+            client_defaults: { [key]: { reasoning_effort: "none" } },
+            client_routes: { [key]: "model-a" },
+        }));
+
+        assertEquals(Object.keys(parsed.client_defaults), [key]);
+        assertEquals(Object.keys(parsed.client_routes), [key]);
+    }
+});
+
+Deno.test("config — a shape no header gives is refused for that", () => {
+    for (const key of NEVER_SIGNATURES) {
+        const defaults = messageFor(config({
+            client_defaults: { [key]: { reasoning_effort: "none" } },
+        }));
+
+        const routes = messageFor(config({
+            client_routes: { [key]: "model-a" },
+        }));
+
+        for (const message of [defaults, routes]) {
+            assert(message.includes(SIGNATURE_ENDS), `${key}: ${message}`);
+
+            //  Its characters are fine, and the message must not say
+            //  otherwise.
+            assert(!message.includes(SIGNATURE_CHARACTERS), key);
+        }
+    }
+});
+
+Deno.test("config — a wrong character is refused for that alone", () => {
+    for (const key of ["LeanType", "lean type", "leantype/1.0", ""]) {
+        const message = messageFor(config({
+            client_routes: { [key]: "model-a" },
+        }));
+
+        assert(message.includes(SIGNATURE_CHARACTERS), key);
+        assert(!message.includes(SIGNATURE_ENDS), key);
+    }
+});
+
+//  =====================================================================
+//  Client names
+//  =====================================================================
+//  A friendly name is looked up by signature. Under a key no client
+//  can have it is never used, and the log goes on showing the
+//  signature. Through v0.9.10 such a key passed with nothing said.
+//  It still passes: a name that never applied is harmless, and a
+//  config that ran before an upgrade must run after it. It is warned
+//  about, by the rule that refuses the same key in the two maps
+//  above, where a route or a default that never applies is not
+//  harmless.
+
+const NEVER_USED = "No client matches this key, so its name is never " +
+    "used and the log shows the client's own signature. Write the key " +
+    "as the signature, or take the entry out.";
+
+function namesConfig(names) {
+    return validateConfig(config({ client_names: names }));
+}
+
+Deno.test("config — no client is renamed unless one is set", () => {
+    const parsed = validateConfig(config());
+
+    assertEquals(parsed.client_names, {});
+    assertEquals(describeDeadClientNames(parsed), []);
+});
+
+Deno.test("config — every shape a signature takes may be named", () => {
+    for (const key of SIGNATURES) {
+        const parsed = namesConfig({ [key]: "friendly" });
+
+        assertEquals(parsed.client_names, { [key]: "friendly" });
+        assertEquals(describeDeadClientNames(parsed), [], key);
+    }
+});
+
+Deno.test("config — a name no client can have still loads", () => {
+    //  Refusing it would stop a deploy over a label in the log.
+    for (const key of ["OpenClaw", "open claw", "", ...NEVER_SIGNATURES]) {
+        const parsed = namesConfig({ [key]: "my-agent" });
+
+        assertEquals(parsed.client_names, { [key]: "my-agent" });
+    }
+});
+
+Deno.test("config — a name no client can match is warned of", () => {
+    for (const key of ["OpenClaw", "OpenClaw/2026.6.11", "open claw", ""]) {
+        const parsed = namesConfig({ [key]: "my-agent" });
+
+        assertEquals(describeDeadClientNames(parsed), [
+            `client_names.${key}: ${SIGNATURE_CHARACTERS}, such as ` +
+            `'leantype'. ${NEVER_USED}`,
+        ]);
+    }
+});
+
+Deno.test("config — a name in a shape no header gives is warned of", () => {
+    for (const key of NEVER_SIGNATURES) {
+        const warnings = describeDeadClientNames(
+            namesConfig({ [key]: "my-agent" }),
+        );
+
+        assertEquals(warnings.length, 1, key);
+
+        assert(
+            warnings[0].startsWith(`client_names.${key}: ${SIGNATURE_ENDS}`),
+            `${key}: ${warnings[0]}`,
+        );
+
+        //  Its characters are fine, and the warning must not say
+        //  otherwise.
+        assert(!warnings[0].includes(SIGNATURE_CHARACTERS), key);
+        assert(warnings[0].endsWith(NEVER_USED), key);
+    }
+});
+
+Deno.test("config — each dead name is warned of, and no live one", () => {
+    const warnings = describeDeadClientNames(namesConfig({
+        "python-httpx": "my-script",
+        OpenClaw: "my-agent",
+        openclaw: "OpenClaw",
+        "-lead": "nobody",
+    }));
+
+    assertEquals(warnings.length, 2);
+    assert(warnings[0].startsWith("client_names.OpenClaw: "));
+    assert(warnings[1].startsWith("client_names.-lead: "));
+});
+
+Deno.test("config — the friendly name itself is not a signature", () => {
+    //  Only the key is matched against a client. The value is what
+    //  the log shows, in whatever case its author likes.
+    const parsed = namesConfig({ openclaw: "OpenClaw (work laptop)" });
+
+    assertEquals(parsed.client_names.openclaw, "OpenClaw (work laptop)");
+    assertEquals(describeDeadClientNames(parsed), []);
+});
+
+Deno.test("config — the same key is still refused where it routes", () => {
+    //  A dead route or default is not harmless, so those two maps
+    //  refuse what client_names is only warned about.
+    const routes = messageFor(config({
+        client_routes: { OpenClaw: "model-a" },
+    }));
+
+    const defaults = messageFor(config({
+        client_defaults: { OpenClaw: { reasoning_effort: "none" } },
+    }));
+
+    assert(routes.includes(`client_routes.OpenClaw: ${SIGNATURE_CHARACTERS}`));
+    assert(
+        defaults.includes(`client_defaults.OpenClaw: ${SIGNATURE_CHARACTERS}`),
+    );
+});
+
+Deno.test("config — a config with no client_names warns of none", () => {
+    //  saxbyd's reloader is handed configs in tests that were never
+    //  through validateConfig, and so hold no default.
+    assertEquals(describeDeadClientNames(config()), []);
+});
+
+//  =====================================================================
 //  Client defaults
 //  =====================================================================
 
@@ -298,12 +688,12 @@ Deno.test("config — a client default Saxby cannot add is refused", () => {
 });
 
 Deno.test("config — a signature that could never match is refused", () => {
-    for (const key of ["LeanType", "LeanType/1.0", "lean type"]) {
+    for (const key of ["LeanType", "LeanType/1.0", "lean type", ""]) {
         const message = messageFor(config({
             client_defaults: { [key]: { reasoning_effort: "none" } },
         }));
 
-        assert(message.includes("a client signature is lowercase"), key);
+        assert(message.includes(SIGNATURE_CHARACTERS), key);
     }
 });
 
@@ -340,7 +730,8 @@ Deno.test("config — a route to a missing model names both", () => {
 //  The catalog is the only check on a route's model. A profile may
 //  name any model, and `config generate` offers every one for it, so
 //  a profile that names this model does not make the route wrong.
-//  Keeping embedders out of the catalog is a rule nothing here checks.
+//  Keeping embedders out of the catalog is a warning, not a refusal
+//  (describeCatalogEmbedders, below).
 Deno.test("config — a route may name a model a profile also names", () => {
     const parsed = validateConfig(config({
         semantic: {
@@ -362,7 +753,7 @@ Deno.test("config — a route's signature must be one a client sends", () => {
             client_routes: { [key]: "model-a" },
         }));
 
-        assert(message.includes("a client signature is lowercase"), key);
+        assert(message.includes(SIGNATURE_CHARACTERS), key);
     }
 });
 
@@ -494,4 +885,101 @@ Deno.test("config — a misspelled message_prefix field is named", () => {
     );
 
     assert(message.includes("unknown field 'message_prefix.time_zone'"));
+});
+
+//  =====================================================================
+//  An embedder in the catalog
+//  =====================================================================
+//  A catalog model can be sent a chat request, and an embedding model
+//  cannot answer one. The only place a config says a model is an
+//  embedder is a semantic profile, so a model named both there and in
+//  the catalog is warned about. A warning, not an error: a config
+//  that ran before an upgrade must still run after it.
+
+function embedderConfig(profiles, catalog = {}) {
+    return validateConfig(config({
+        catalog: {
+            "model-a": { name: "model-a", max_context: 4096 },
+            ...catalog,
+        },
+        semantic: { active: Object.keys(profiles)[0], profiles },
+    }));
+}
+
+const EMBEDDER = { name: "embed-model", max_context: 8192 };
+
+Deno.test("embedder — a config with no Tier 3 has nothing to warn of", () => {
+    assertEquals(describeCatalogEmbedders(validateConfig(config())), []);
+});
+
+Deno.test("embedder — one outside the catalog is as it should be", () => {
+    const parsed = embedderConfig({
+        real: { model: "embed-model", dim: 3, threshold: 0.6 },
+    });
+
+    assertEquals(describeCatalogEmbedders(parsed), []);
+});
+
+Deno.test("embedder — one in the catalog still passes validation", () => {
+    const parsed = embedderConfig(
+        { real: { model: "embed-model", dim: 3, threshold: 0.6 } },
+        { "embed-model": EMBEDDER },
+    );
+
+    assert(Object.hasOwn(parsed.catalog, "embed-model"));
+});
+
+Deno.test("embedder — one in the catalog is named, with the reason", () => {
+    const parsed = embedderConfig(
+        { real: { model: "embed-model", dim: 3, threshold: 0.6 } },
+        { "embed-model": EMBEDDER },
+    );
+
+    const warnings = describeCatalogEmbedders(parsed);
+
+    assertEquals(warnings.length, 1);
+    assert(warnings[0].includes("Catalog model 'embed-model'"));
+    assert(warnings[0].includes("semantic.profiles.real"));
+    assert(warnings[0].includes("cannot answer a chat request"));
+});
+
+Deno.test("embedder — a profile that is not active counts too", () => {
+    const parsed = embedderConfig(
+        {
+            real: { model: "other-embedder", dim: 3, threshold: 0.6 },
+            spare: { model: "embed-model", dim: 3, threshold: 0.6 },
+        },
+        { "embed-model": EMBEDDER },
+    );
+
+    const warnings = describeCatalogEmbedders(parsed);
+
+    assertEquals(warnings.length, 1);
+    assert(warnings[0].includes("semantic.profiles.spare"));
+});
+
+Deno.test("embedder — two profiles on one model are one warning", () => {
+    const parsed = embedderConfig(
+        {
+            strict: { model: "embed-model", dim: 3, threshold: 0.8 },
+            loose: { model: "embed-model", dim: 3, threshold: 0.5 },
+        },
+        { "embed-model": EMBEDDER },
+    );
+
+    const warnings = describeCatalogEmbedders(parsed);
+
+    assertEquals(warnings.length, 1);
+    assert(warnings[0].includes("semantic.profiles.strict"));
+    assert(warnings[0].includes("semantic.profiles.loose"));
+});
+
+//  A profile's model is its author's text. `toString` is a key every
+//  plain object answers to, and it is not a catalog model.
+Deno.test("embedder — a built-in's name is not a catalog model", () => {
+    const parsed = embedderConfig({
+        real: { model: "toString", dim: 3, threshold: 0.6 },
+    });
+
+    assertEquals(describeCatalogEmbedders(parsed), []);
 });

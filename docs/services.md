@@ -60,10 +60,22 @@ never starts with `#!`. Any other executable file is taken as given,
 a launcher script of your own included. A file install cannot read is
 taken too, with a warning that it was not checked.
 
+`deno install -g --compile` is a different case. With `--compile`,
+Deno writes a compiled program in place of the script, and install
+takes it like any other binary. The permission flags given to that
+command are fixed inside the program, so it needs the ones
+[Getting started](getting-started.md#from-jsr) lists. That much was
+checked with Deno 2.9.8 on macOS, on a small test script. A `saxbyd`
+built that way from JSR has not been run as a service, so treat it as
+untested. For a service, use a binary from a release, Homebrew or the
+AUR.
+
 If `XDG_CONFIG_HOME` is set when you install, it is written into the
-service so the service reads the same config `saxby` does. Every
-service also gets `NO_COLOR=1`, which keeps terminal color codes out
-of its log.
+service so the service reads the same config `saxby` does. It is
+written as a full path. A relative value, such as `conf`, counts from
+the folder you ran install in, and the service manager does not start
+the service there. Every service also gets `NO_COLOR=1`, which keeps
+terminal color codes out of its log.
 
 |                  | macOS                       | Linux                         |
 | ---------------- | --------------------------- | ----------------------------- |
@@ -71,6 +83,51 @@ of its log.
 | Named instance   | `tools.saxby.router.<name>` | `saxbyd-<name>.service`       |
 | Service file     | `~/Library/LaunchAgents/`   | `~/.config/systemd/user/`     |
 | Logs             | `~/Library/Logs/saxby/`     | `journalctl --user -u <unit>` |
+
+On Linux, with `XDG_CONFIG_HOME` set, install writes the unit file
+under that folder, in `systemd/user/`, and not under `~/.config`.
+
+On Linux, the unit file does not always hold a path letter for
+letter. systemd reads `%` as the start of a placeholder, so `%h` is
+your home folder, and a plain percent sign is written `%%`. Install
+writes a folder named `100%local` as `100%%local`, and systemd reads
+back the folder you meant. In `XDG_CONFIG_HOME`, a double quote and a
+backslash get a backslash in front, and a line break is written `\n`
+or `\r`. Through v0.9.10 a `%` and a line break were written as they
+came. The unit then named another path, failed to load, or lost its
+`XDG_CONFIG_HOME` line.
+
+The path to `saxbyd` itself meets a stricter rule, and the rule is
+systemd's. systemd will not start a program whose path holds a double
+quote, an apostrophe, a backslash or a control character, such as a
+tab or a line break, however the unit file is written. So install
+stops before it writes anything:
+
+```
+❌ "/home/you/it's here/saxbyd" cannot run as a systemd service: its path holds an apostrophe.
+   systemd does not start a program whose path holds a quote, an apostrophe, a backslash or a control character, such as a tab or a line break.
+   Link or move the program to a path with none of them, and pass that path with --bin.
+```
+
+A link is enough, since the service runs the path it is given and
+install keeps a link as a link:
+
+```bash
+ln -s "/home/you/it's here/saxbyd" ~/.local/bin/saxbyd
+saxby service install --bin ~/.local/bin/saxbyd
+```
+
+systemd's man pages give part of this rule. systemd.service(5) says
+"control characters are not allowed" in the command a service runs.
+The quotes and the backslash are not in the man pages. That part, and
+that DEL is refused as well, was read in systemd's source at version
+257. Through v0.9.10 install wrote the unit for such a path and
+systemd refused it. `XDG_CONFIG_HOME` may hold any of these
+characters.
+
+On macOS, the service file and the logs live under your home folder,
+so the `saxby service` commands need `HOME` and stop with a message
+when it is not set.
 
 On macOS, the first install shows a "Background Items Added"
 notification. That is expected.
