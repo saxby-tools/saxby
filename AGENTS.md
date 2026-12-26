@@ -637,10 +637,10 @@ gives no ceiling is another matter: `memory.ceiling_gib` stands in
 for it**, as it always has, so such a job is refused for its ceiling
 only when the config sets none. The stand-in is held to the last
 total the probe measured, the smaller of the two. The kept total is
-never a ceiling by itself and is only ever one side of a "smaller
-of": a kept number can outlive the card it was read from, and used
-this way a stale one can lower the ceiling and never raise it above
-what the config alone gives. Two cases are left where a config above
+never the ceiling by itself, only one side of a "smaller of": a kept
+number can outlive the card it was read from, and used this way a
+stale one can lower the ceiling and never raise it above what the
+config alone gives. Two cases are left where a config above
 the card counts for more than the card has, both after a look that
 failed: no reading has measured since saxbyd started, or the card was
 changed for a smaller one while saxbyd ran, so that the kept total is
@@ -653,7 +653,19 @@ two reviews each found a draft admitting a job the code before it
 refused: first with nothing measured, then with a total kept from a
 card since swapped. So a reading that measured counts no more than
 it measured, one that looked and failed no more than the config, and
-one that did not look admits nothing.
+one that did not look admits nothing. **A number that cannot be a
+ceiling is never replaced, on any platform**: one that is not finite,
+not above 0 or past 64 TiB is a fault in whatever gave it. On Linux
+the config is the smaller number beside an infinite one, so it is
+kept out before the two are compared. The boot line names
+`memory.ceiling_gib` for such a number only when the number is that
+setting's own. **On Linux a pinned model's load is still held back
+while the ceiling is unknown.** It passes on an unknown budget unless
+the known terms are over, and with no ceiling there is nothing to be
+over, so a stuck `nvidia-smi` would let go a load that was waiting.
+The known terms are held to the last ceiling there was a number for,
+the smaller of the config and the kept total. That can only make a
+load wait; it admits nothing.
 A reading that fails is tried once more. When nothing stands in for
 it, the job is refused at once, not waited on. Its reason says to
 try again and names `memory.ceiling_gib` for a failure that does not
@@ -663,12 +675,15 @@ when it is read again, and never "try again".
 on a card of 8 GiB or less. The boot and the refusal name the
 setting. No formula shrinks it, because what else holds memory on a
 card is nothing Saxby can see, and a guessed margin is a number the
-budget would then trust. Five parts of this entry were picked by
-code on Dec. 25, 2026, while the maintainer was away, and are his to
+budget would then trust. Six parts of this entry were picked by code
+on Dec. 25, 2026, while the maintainer was away, and are his to
 confirm: macOS left alone, the refusal at once, keeping the config as
-the stand-in for a failed reading, the kept total that holds it, and
-that a blocked reading is never filled, which refuses every job
-while a stuck `nvidia-smi` is there.
+the stand-in for a failed reading, the kept total that holds it, that
+a blocked reading is never filled, and that a pinned load is held to
+the last ceiling known. The fifth has a cost. While a stuck
+`nvidia-smi` is there every job is refused, and while a job holds
+memory, a chat request that has to load a model that is not pinned
+gets a 503 at once.
 
 **On Linux the RAM cap is for a shared-memory chip only, and nothing
 caps a GPU card.** `saxby reserve` can start a job under
