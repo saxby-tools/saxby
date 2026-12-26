@@ -52,16 +52,20 @@
 //  A kept total can go stale: a card can be swapped while its driver
 //  reloads. It is safe to keep because of how it is used. It is never
 //  a ceiling by itself: with no memory.ceiling_gib, an unknown
-//  reading stays unknown, whatever was measured before. It is only
-//  ever one side of a "smaller of", and only for a reading that
-//  LOOKED AND FAILED, so the result is never above what the config
-//  alone would give, and that is what a look that failed always got.
+//  reading stays unknown, whatever was measured before. In a ceiling
+//  it is only ever one side of a "smaller of", and only for a reading
+//  that LOOKED AND FAILED, so the result is never above what the
+//  config alone would give, and that is what a look that failed
+//  always got. Its one other use can only hold a load back (WHAT A
+//  PINNED LOAD IS STILL HELD TO, below).
 //  A stale total can hold the ceiling lower than it need be, until
 //  the next reading that measures or a restart, and never higher.
 //
 //  A stale total that is too HIGH holds nothing down. After a card is
-//  swapped for a smaller one, a look that fails counts the config,
-//  as it did before any total was kept.
+//  swapped for a smaller one, a look that fails counts the smaller of
+//  the config and the old card's total, which can be more than the
+//  new card has. It is no more than the config, which is what counted
+//  before any total was kept.
 //
 //  A BLOCKED READING IS NEVER FILLED, kept total or not. When a stuck
 //  program kept the probe from looking (ceilingBlocked), the ceiling
