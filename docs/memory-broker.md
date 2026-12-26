@@ -561,7 +561,9 @@ A second request for the same model, while it is still loading,
 joins that hold rather than adding one: the backend loads the model
 once, so its size counts once. The hold stays until the last request
 sharing it has let go
-([How long a load is counted](#how-long-a-load-is-counted)).
+([How long a load is counted](#how-long-a-load-is-counted)). A load
+can still be counted twice for a while, when requests for it arrive
+together or under two names ([Limits](#limits)).
 
 A hold can end while the backend is being asked what it has loaded.
 The answer may then be from before the model was listed, and the
@@ -597,6 +599,22 @@ reference machine that happened 18 times, each time with 1 to 27
 requests still waiting on the hold. No job asked for memory in those
 windows, so no job was let in.
 
+**A backend that never answers keeps its hold until a restart.**
+Saxby sets no time limit on its call to the backend, and on the
+catch-all paths that call outlives the client. So when the backend
+takes such a request and then hangs, the hold stays for good, even
+after the client has left, and jobs that need its room are refused.
+Through v0.9.10 the hold was dropped after 10 minutes. It is
+kept now because Saxby cannot tell a backend that hangs from one that
+is slow, and a load that may still come is not free memory. The way
+out is to restart the backend: that ends the call, and the hold with
+it. Restarting saxbyd works too, since it empties the ledger, and each
+running job then registers again
+([Reservations end with their process](#reservations-end-with-their-process)).
+`GET /saxby/v1/reservations` lists the hold under `holds`, with its
+model and the time it was opened. On the chat route the hold goes when
+the client leaves.
+
 **The backend's list decides whether a hold counts.** While the
 backend lists the model, it counts as loaded and the hold adds
 nothing. If the backend drops the model while a request still waits
@@ -607,8 +625,11 @@ request that joins is sized as if it had opened the hold itself. If
 more is known by then, such as a larger load that was measured or a
 `size_gib` that a saved config raised, the hold counts at the larger
 size from then on. If the joining request's model has no known size,
-the hold's size is unknown from then on. A hold never counts less
-because of a later request.
+the hold's size is unknown from then on, which refuses every job. The
+largest size any of its requests did know still counts beside the
+unknown, because a pinned model's load is judged by what is known
+([Model loads](#model-loads)). So a hold never counts less because of
+a later request.
 
 **While a job holds memory, a request joins a hold with no check only
 in the hold's first 10 minutes.** After that it is checked against the
@@ -618,8 +639,21 @@ that one sum, since it is the same load and not a second one. When
 the model fits, the request joins the hold, and the `memory_events`
 row says whose hold it is. That is the check such a request met
 through v0.9.10, when a hold that old was gone, so a hold that lives
-longer lets nothing through that was refused before. With no job
-held, nothing is checked, as always.
+longer lets nothing through that was refused before, with one
+exception. When two requests for the model arrive together after the
+tenth minute, v0.9.10 charged the one load twice and could refuse the
+second, or a job right behind them; now both join the hold, and the
+load counts once, at its full size. With no job held, nothing is
+checked, as always.
+
+**A load held twice counts once after 10 minutes.** Requests for one
+model that reach the check together, while a job holds memory, are
+each judged before any of them has a hold. If there is room, each
+opens one, and the one load counts once per hold. When such a hold is
+10 minutes old, the next sweep moves its requests into another hold
+for the model. Through v0.9.10 the double count ended at the same age,
+when the holds were dropped. Ending it sooner would let in jobs and
+loads that were refused before.
 
 **saxbyd sweeps for a hold that was left behind.** Every route frees
 its hold itself. In case some path does not, each heartbeat interval
@@ -906,9 +940,12 @@ sharing it had ended without freeing it
 `request_id` is the oldest of those requests. Rows written through
 v0.9.10 mean something else. Their reason is "the load hold outlived
 600 s without being released", and each was written when a hold
-turned 10 minutes old, with a request still waiting on it. Such a row
-names the request that opened the hold, which may have been answered
-long before: other requests had joined the hold since.
+turned 10 minutes old, whether or not a request still waited on it.
+The row does not say which. On the reference machine a request still
+waited at every one of the 18, but a hold that a path forgot to free
+would have left the same row. Such a row names the request that opened
+the hold, which may have been answered long before, when other
+requests had joined the hold since.
 
 Chat requests that were refused, with their reasons:
 
@@ -1017,6 +1054,19 @@ the environment, so an MLX job sets it from `SAXBY_RESERVED_BYTES`
   budget is over ([Model loads](#model-loads)): a request that names
   it waits, and Saxby's own call does not. Give the active profile a
   `size_gib`.
+- **One load can be counted twice.** There are two ways. Both can
+  refuse work that would fit, and neither lets in work that does not:
+  - Requests for one model that arrive together while a job holds
+    memory can each open a hold. That lasts until the holds are 10
+    minutes old
+    ([How long a load is counted](#how-long-a-load-is-counted)).
+  - A request holds a model under the name it used. When the backend
+    lists the model under another name, or another request holds it
+    under one, both are counted until the request has its first byte.
+    There is no time limit. Two spellings are the next entry. Two tags
+    of one stored model do it too: Ollama keeps track of what it has
+    loaded by the model's file, so it loads such a model once. That is
+    read from its source at v0.40.25, not watched.
 - **Two spellings of one name are two models to the broker.** Ollama
   ignores case in a model's name. The broker does not, except to
   raise a size it already knows to the `size_gib` of another spelling
