@@ -638,13 +638,22 @@ budget like a first request for the model, and it waits, or gets the
 that one sum, since it is the same load and not a second one. When
 the model fits, the request joins the hold, and the `memory_events`
 row says whose hold it is. That is the check such a request met
-through v0.9.10, when a hold that old was gone, so a hold that lives
-longer lets nothing through that was refused before, with one
-exception. When two requests for the model arrive together after the
-tenth minute, v0.9.10 charged the one load twice and could refuse the
-second, or a job that asked while both were counted; now both join
-the hold, and the load counts once, at its full size. With no job
-held, nothing is checked, as always.
+through v0.9.10, when a hold that old was gone. With no job held,
+nothing is checked, as always.
+
+**A load on its way is never counted for less than it was through
+v0.9.10, except in one race.** Two requests for one model arrive
+together while a job holds memory, and the model's hold is past its
+10th minute. v0.9.10 had dropped that hold, so each request could open
+a new one, and the one load was counted twice until those were about
+10 minutes old. In that time it could refuse the second request, or a
+job, for room the second count took. Now both requests join the hold
+that is there. The load counts once, at its full size, and the second
+request and the job can be let in.
+
+That is about what a load counts for, not about which jobs get in. A
+hold that lasts longer can refuse a job that used to be let in, and a
+smaller job that asks next may then fit where it did not before.
 
 **A load held twice counts once after 10 minutes.** Requests for one
 model that reach the check together, while a job holds memory, are
@@ -1091,6 +1100,17 @@ the environment, so an MLX job sets it from `SAXBY_RESERVED_BYTES`
   Treating the two spellings as one would fix all five. It would
   also let in jobs that are refused today, so it waits on a decision.
   Spell each name the way `ollama list` shows it.
+- **A model unpinned while it loads is not counted until the backend
+  lists it.** A request for a pinned model takes no hold, since its
+  space is held already. If a saved config then unpins the model, or
+  makes another embedder the active one, nothing counts that load, and
+  a job can be let into its space. Unpin a model while it is loaded or
+  idle, not while a request waits for it to load.
+- **A load that finishes at the moment a job is decided can be
+  missed.** The broker checks that no hold ended while it read the
+  backend, and decides the job one step later. A first byte that lands
+  in that step leaves the model counted nowhere for that one decision.
+  It has been seen only in made-up traffic timed to hit it.
 - **Waiters are not in line.** Each waiting job or load checks again
   once a second. A big job can be passed by smaller ones that fit
   sooner. [Issue #35](https://github.com/saxby-tools/saxby/issues/35).
