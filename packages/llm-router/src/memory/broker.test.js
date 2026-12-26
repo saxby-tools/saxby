@@ -1524,9 +1524,18 @@ Deno.test("hold — a size lost to a saved config counts too", async () => {
 //  While a job holds memory, a request for a model that is loading
 //  joins its hold without the budget being asked, for the hold's first
 //  ten minutes. A hold that old used to be gone, and the request was
-//  judged as a load of its own. It still is, so a hold that now lives
-//  longer lets nothing through that was refused before. The model's
-//  own hold is left out of that one sum: it is the same load.
+//  judged as a load of its own. It still is, so a request that would
+//  not have fit then does not get through now by joining a hold that
+//  lives longer. The model's own hold is left out of that one sum: it
+//  is the same load.
+//
+//  That is one request, and not a promise about every one. Two that
+//  arrive together past ten minutes used to open a hold each, and the
+//  one load counted twice. Now both join the hold that is there, and
+//  the second, or a job, can be let in where the double count refused
+//  it. And a hold that lasts longer can refuse a job, so that a
+//  smaller one which asks next fits (docs/memory-broker.md, "How long
+//  a load is counted").
 //
 //  32 free - 10 held - 20 reserved = 2 here, and voxtral is 10 GiB.
 async function longHeld(control) {
