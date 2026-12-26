@@ -290,20 +290,35 @@ is part of a machine's memory at most, so a larger ceiling was not
 measured. The bound catches a counter that overflowed or a field read
 in the wrong unit. It does not check that a smaller number is right.
 
+The boot line says what to do about it. When the number is
+`memory.ceiling_gib`'s own, it says to set that to what the GPU
+holds. When the probe gave the number, no setting replaces it, and
+the line says that instead:
+
+```
+🧮 Memory broker: ceiling unknown (a ceiling of Infinity bytes is not finite; it came from iogpu.wired_limit_mb); that reading is wrong, and memory.ceiling_gib does not replace it, so every job is refused until it reads right, margin 8.0 GiB
+```
+
+On macOS, set `iogpu.wired_limit_mb` right, with
+`saxby vram-guard-mac`. On Linux the fault is in Saxby or in the
+driver, so open an issue. `saxby reserve --no-broker` still runs a
+job in the meantime, with nothing to keep a model from loading on top
+of it ([When saxbyd cannot be asked](#when-saxbyd-cannot-be-asked)).
+
 ### Six refusals and what each one says
 
 Each state below can turn away a job or a load that releases through
 v0.9.10 let in. Three give a reason of their own. Three show only in
 the arithmetic, so the table says where to look.
 
-| State                                                                                              | Turned away                                           | What the reason says                                                                                                                                                                                                                             |
-| -------------------------------------------------------------------------------------------------- | ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| The ceiling handed over cannot be one                                                              | Every job, at once, and every load that is not pinned | `the memory ceiling is unknown: a ceiling of … bytes …; it came from …`, naming whichever gave the number, the probe's setting or `memory.ceiling_gib`. It does not say that a bad number from the probe is not replaced by `memory.ceiling_gib` |
-| A pinned model has no known size, and a request names it while a job holds memory                  | That request, at once                                 | `'x' is pinned, but no space is held for it: …`, then the fix                                                                                                                                                                                    |
-| The budget is over, and a request names a pinned model that is not loaded while a job holds memory | That request, after the wait                          | `'x' is pinned, but the budget is over by N GiB, so its space is not free; …`, then the arithmetic. `by at least N GiB` when a term is unknown, with the known terms and then the unknown one                                                    |
-| A pinned name is on two rows of `/api/ps`                                                          | A job or load that fit when one row was counted       | The arithmetic only. `pinned` holds the largest row and `loaded` each further one. Both rows are in `GET /saxby/v1/reservations`                                                                                                                 |
-| A `size_gib` sits under another spelling of a model that is loaded, loading or pinned              | A job or load that fit at the backend's number        | The arithmetic only. The model counts at the `size_gib`, and its entry in `pinned` or `loaded` reads `"source": "size_gib"`. The other spelling is named only when the size is unknown                                                           |
-| The active embedder is also a catalog key, and the catalog's `size_gib` is the larger of the two   | A job or load that fit at the profile's `size_gib`    | The arithmetic only. `pinned` counts the larger, and the embedder's entry reads `"source": "size_gib"`                                                                                                                                           |
+| State                                                                                              | Turned away                                           | What the reason says                                                                                                                                                                                                                                                 |
+| -------------------------------------------------------------------------------------------------- | ----------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The ceiling handed over cannot be one                                                              | Every job, at once, and every load that is not pinned | `the memory ceiling is unknown: a ceiling of … bytes …; it came from …`, naming whichever gave the number, the probe's setting or `memory.ceiling_gib`. It does not say that a bad number from the probe is not replaced by `memory.ceiling_gib`; the boot line does |
+| A pinned model has no known size, and a request names it while a job holds memory                  | That request, at once                                 | `'x' is pinned, but no space is held for it: …`, then the fix                                                                                                                                                                                                        |
+| The budget is over, and a request names a pinned model that is not loaded while a job holds memory | That request, after the wait                          | `'x' is pinned, but the budget is over by N GiB, so its space is not free; …`, then the arithmetic. `by at least N GiB` when a term is unknown, with the known terms and then the unknown one                                                                        |
+| A pinned name is on two rows of `/api/ps`                                                          | A job or load that fit when one row was counted       | The arithmetic only. `pinned` holds the largest row and `loaded` each further one. Both rows are in `GET /saxby/v1/reservations`                                                                                                                                     |
+| A `size_gib` sits under another spelling of a model that is loaded, loading or pinned              | A job or load that fit at the backend's number        | The arithmetic only. The model counts at the `size_gib`, and its entry in `pinned` or `loaded` reads `"source": "size_gib"`. The other spelling is named only when the size is unknown                                                                               |
+| The active embedder is also a catalog key, and the catalog's `size_gib` is the larger of the two   | A job or load that fit at the profile's `size_gib`    | The arithmetic only. `pinned` counts the larger, and the embedder's entry reads `"source": "size_gib"`                                                                                                                                                               |
 
 The current budget, in bytes:
 
