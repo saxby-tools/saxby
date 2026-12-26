@@ -560,6 +560,19 @@ Deno.test("ceiling — a resolver hands over the last number there was", () => {
     }
 });
 
+Deno.test("ceiling — the reading in hand is a number there is", () => {
+    //  A ceiling_gib that rounds to 0 bytes: the schema takes anything
+    //  above 0. It is the smaller of the two, so it is what counts,
+    //  and the formula throws it out. The ceiling is then unknown on a
+    //  reading that measured, the first one here, and that total is
+    //  the last number there is.
+    const resolve = createCeilingResolver({ ceiling_gib: 1e-12 }, LOWERS);
+    const got = resolve(CARD);
+
+    assert(findCeilingFault(got.ceilingBytes) !== null);
+    assertEquals(got.lastCeilingBytes, gibToBytes(4));
+});
+
 Deno.test("ceiling — a resolver for macOS hands over none", () => {
     const resolve = createCeilingResolver({ ceiling_gib: 64 }, MEASURED_WINS);
     const unset = reading(null, `${WIRED_LIMIT_KEY} could not be read`);

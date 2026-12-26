@@ -679,6 +679,29 @@ Deno.test("broker — stuck from the start, the config holds it", async () => {
     assertEquals((await broker.snapshot()).budget.ceilingBytes, null);
 });
 
+Deno.test("broker — a config of 0 bytes does not let a load go", async () => {
+    //  A review's case. nvidia-smi is stuck at boot, and the card is
+    //  read for the first time by the load itself. The config rounds
+    //  to 0 bytes, so no ceiling counts, though the card was just
+    //  read. The first look has to hold the load: by the second the
+    //  total has been kept, and the load would be gone.
+    const { broker } = await overBudget({
+        probe: nvidiaProbe([GOT_STUCK, ANSWERED]),
+        memory: { ceiling_gib: 1e-12 },
+    });
+
+    const got = await loadPinned(broker);
+
+    assertEquals(got.admitted, false);
+    assertStringIncludes(got.reason, "last known ceiling 4.0 GiB");
+
+    //  And no job is let in against such a config: it is unknown.
+    const job = await reserve(broker, 0.1);
+
+    assertEquals(job.admitted, false);
+    assertStringIncludes(job.reason, "a ceiling of 0 bytes is not above 0");
+});
+
 Deno.test("broker — a failed reading does not let a load go", async () => {
     const { broker } = await overBudget({
         readings: [CARD, FAILED_READING],

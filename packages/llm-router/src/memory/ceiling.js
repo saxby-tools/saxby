@@ -431,11 +431,14 @@ export function createCeilingResolver(memory, configLowers) {
             lastMeasured,
         );
 
+        //  Remembered first, so the last number there was can be this
+        //  reading's own. It is needed when the reading measured and
+        //  the config's smaller number is no ceiling.
+        remember(reading);
+
         const lastCeilingBytes = configLowers
             ? lastCeiling(memory, lastMeasured)
             : null;
-
-        remember(reading);
 
         return { ...resolved, lastCeilingBytes };
     };
