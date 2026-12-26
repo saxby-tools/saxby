@@ -524,6 +524,47 @@ Deno.test("ceiling — a resolver never keeps a total that is no number", () => 
     assertEquals(resolve(FAILED).ceilingBytes, gibToBytes(4));
 });
 
+Deno.test("ceiling — a resolver hands over the last number there was", () => {
+    //  What a pinned load is held to while the ceiling is unknown: the
+    //  smaller of the config and the last total measured.
+    const cases = [
+        [undefined, [], null],
+        [undefined, [CARD], gibToBytes(4)],
+        [24, [], gibToBytes(24)],
+        [24, [CARD], gibToBytes(4)],
+        [3, [CARD], gibToBytes(3)],
+        [Infinity, [], null],
+        [Infinity, [CARD], gibToBytes(4)],
+        [24, [CARD, reading(Infinity, "smi")], gibToBytes(4)],
+    ];
+
+    for (const [gib, before, expected] of cases) {
+        const memory = gib === undefined ? {} : { ceiling_gib: gib };
+
+        for (const unread of [FAILED, BLOCKED, NO_GPU]) {
+            const resolve = createCeilingResolver(memory, LOWERS);
+
+            for (const earlier of before) {
+                resolve(earlier);
+            }
+
+            assertEquals(
+                resolve(unread).lastCeilingBytes,
+                expected,
+                `ceiling_gib ${gib}, after ${before.length} readings`,
+            );
+        }
+    }
+});
+
+Deno.test("ceiling — a resolver for macOS hands over none", () => {
+    const resolve = createCeilingResolver({ ceiling_gib: 64 }, MEASURED_WINS);
+    const unset = reading(null, `${WIRED_LIMIT_KEY} could not be read`);
+
+    assertEquals(resolve(MAC).lastCeilingBytes, null);
+    assertEquals(resolve(unset).lastCeilingBytes, null);
+});
+
 Deno.test("ceiling — a resolver for macOS uses no kept total", () => {
     const resolve = createCeilingResolver({ ceiling_gib: 120 }, MEASURED_WINS);
     const unset = reading(null, `${WIRED_LIMIT_KEY} could not be read`);

@@ -131,6 +131,123 @@ Deno.test("budget — a ceiling nobody set is not told to try again", () => {
 });
 
 //  =====================================================================
+//  A pinned model's load, while the ceiling is unknown
+//  =====================================================================
+//  A pinned model's load is let through on an unknown budget, unless
+//  the terms that are known are over. On Linux the ceiling is one term
+//  that can go missing for a while, so they are held to the last one
+//  there was a number for.
+
+const PINNED = {
+    model: "fixture-pinned:1b",
+    bytes: gibToBytes(1),
+    source: "size_gib",
+    runner: null,
+};
+
+const STUCK = {
+    ceilingBytes: null,
+    ceilingSource: "nvidia-smi was not started",
+    ceilingBlocked: true,
+};
+
+//  4 GiB less the margin and the pinned model leaves 2.5, and a job
+//  that registered again after a restart holds 3.
+const OVER = { pinned: [PINNED], reservedBytes: gibToBytes(3) };
+
+function loadPinned(overrides) {
+    const budget = computeBudget(terms(overrides));
+
+    return decideLoad(budget, { ...PINNED, pinned: true });
+}
+
+Deno.test("budget — a pinned load still waits with no ceiling read", () => {
+    const got = loadPinned({
+        ...OVER,
+        ...STUCK,
+        lastCeilingBytes: gibToBytes(4),
+    });
+
+    assertEquals(got.fits, false);
+
+    //  Waited on: the job may end.
+    assertEquals(got.neverFits, false);
+    assertEquals(
+        got.reason,
+        "'fixture-pinned:1b' is pinned, but the budget is over by at " +
+            "least 0.5 GiB, so its space is not free; that counts only " +
+            "what is known (last known ceiling 4.0 GiB - margin 0.5 GiB " +
+            "- pinned 1.0 GiB - loaded 0.0 GiB - reserved 3.0 GiB), and " +
+            "free memory is unknown: the memory ceiling cannot be read " +
+            "until a stuck program is gone or saxbyd restarts: " +
+            "nvidia-smi was not started",
+    );
+});
+
+Deno.test("budget — for any kind of unknown ceiling", () => {
+    const broken = {
+        ceilingBytes: Infinity,
+        ceilingSource: "nvidia-smi memory.total",
+    };
+
+    for (const unread of [STUCK, FAILED_READING, NOBODY_SET, broken]) {
+        const got = loadPinned({
+            ...OVER,
+            ...unread,
+            lastCeilingBytes: gibToBytes(4),
+        });
+
+        assertEquals(got.fits, false, unread.ceilingSource);
+        assertStringIncludes(got.reason, "last known ceiling 4.0 GiB");
+    }
+});
+
+Deno.test("budget — a pinned load that fits the last ceiling goes", () => {
+    const got = loadPinned({
+        ...STUCK,
+        pinned: [PINNED],
+        reservedBytes: gibToBytes(2.5),
+        lastCeilingBytes: gibToBytes(4),
+    });
+
+    assertEquals(got.fits, true);
+});
+
+Deno.test("budget — with no number at all nothing is over", () => {
+    assertEquals(loadPinned({ ...OVER, ...STUCK }).fits, true);
+    assertEquals(
+        loadPinned({ ...OVER, ...STUCK, lastCeilingBytes: null }).fits,
+        true,
+    );
+});
+
+Deno.test("budget — the last ceiling is never a ceiling", () => {
+    //  It holds a pinned load back and does nothing else: no job and
+    //  no other load is let in against it, and free stays unknown.
+    const budget = computeBudget(terms({
+        ...STUCK,
+        lastCeilingBytes: gibToBytes(4),
+    }));
+
+    assertEquals(budget.freeBytes, null);
+    assertEquals(budget.roomBytes, null);
+    assertEquals(decideReservation(budget, 1).fits, false);
+    assertEquals(decideLoad(budget, SMALL_MODEL).fits, false);
+});
+
+Deno.test("budget — a ceiling that is known is the one that counts", () => {
+    //  A card swapped for a bigger one: the last ceiling is the old
+    //  card's, and it holds nothing back once the new one is read.
+    const got = loadPinned({
+        ...OVER,
+        ceilingBytes: gibToBytes(24),
+        lastCeilingBytes: gibToBytes(4),
+    });
+
+    assertEquals(got.fits, true);
+});
+
+//  =====================================================================
 //  A margin at or above the ceiling
 //  =====================================================================
 

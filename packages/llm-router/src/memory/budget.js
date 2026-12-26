@@ -87,6 +87,10 @@ const PROFILE_GAP = `the size_gib on its semantic profile counts only ` +
  * @property {boolean} [ceilingBlocked] - True when it is unknown
  *     because a stuck program kept the probe from looking, so the
  *     refusal says when it will be read again (ceiling.js).
+ * @property {number | null} [lastCeilingBytes] - The last ceiling
+ *     there was a number for, read only while `ceilingBytes` is null,
+ *     and only to make a pinned model's load wait (findOverrun). It is
+ *     never a ceiling: `free` stays unknown (ceiling.js).
  * @property {number} marginBytes
  * @property {ModelTerm[]} pinned
  * @property {ModelTerm[]} loaded - Not pinned.
@@ -418,11 +422,31 @@ function formatFree(bytes) {
     return formatGib(bytes);
 }
 
+//  The ceiling the known terms are held against, or null with none:
+//  the one that counts, and while that is unknown, the last there was
+//  a number for (ceiling.js). Only for findOverrun, which can make a
+//  load wait and can admit nothing.
+function findHeldCeiling(budget) {
+    if (budget.ceilingBytes !== null) {
+        return budget.ceilingBytes;
+    }
+
+    return budget.lastCeilingBytes ?? null;
+}
+
+function describeCeilingTerm(budget) {
+    if (budget.ceilingBytes === null) {
+        return `last known ceiling ${formatGib(findHeldCeiling(budget))}`;
+    }
+
+    return `ceiling ${formatGib(budget.ceilingBytes)}`;
+}
+
 //  The terms of the formula as a refusal shows them, in its order.
 //  Pinned and loaded are the sums of the sizes that are known.
 function describeTerms(budget) {
     const terms = [
-        `ceiling ${formatGib(budget.ceilingBytes)}`,
+        describeCeilingTerm(budget),
         `margin ${formatGib(budget.marginBytes)}`,
         `pinned ${formatGib(budget.pinnedBytes)}`,
         `loaded ${formatGib(budget.loadedBytes)}`,
@@ -449,7 +473,7 @@ export function describeBudget(budget) {
 
 //  How far over the budget is, in bytes, counting only the terms that
 //  are known. Zero when what is known fits, and when there is no
-//  ceiling to be over.
+//  ceiling to be over (findHeldCeiling).
 //
 //  With every term known this is how far free is below zero. With a
 //  term unknown, free is null, and reading that as "not over" let a
@@ -464,12 +488,21 @@ export function describeBudget(budget) {
 //  over because a term is missing. That is why an overrun made only
 //  of loaded models goes unseen on a poll where the backend could not
 //  say what is loaded: nothing known says it is there.
+//
+//  The ceiling is a term too, and on Linux one reading of it can fail
+//  where the last one worked. Held to nothing then, a load that was
+//  waiting would go the moment nvidia-smi got stuck. So the known
+//  terms are held to the last ceiling there was a number for. macOS
+//  hands over none, and nothing is over there while its ceiling is
+//  unknown (ceiling.js).
 function findOverrun(budget) {
-    if (budget.ceilingBytes === null) {
+    const ceilingBytes = findHeldCeiling(budget);
+
+    if (ceilingBytes === null) {
         return 0;
     }
 
-    const left = budget.ceilingBytes - budget.marginBytes -
+    const left = ceilingBytes - budget.marginBytes -
         budget.pinnedBytes - budget.loadedBytes - budget.reservedBytes;
 
     if (left >= 0) {
@@ -482,7 +515,8 @@ function findOverrun(budget) {
 //  The reason a pinned model's load waits on an overrun. With every
 //  term known it gives the budget as any refusal does. With one
 //  unknown, the figure is a least, and the sentence shows the known
-//  terms it comes from before it says what is unknown.
+//  terms it comes from before it says what is unknown. When that is
+//  the ceiling, the terms name the last one known in its place.
 function describeOverrun(name, budget, overrun) {
     const over = formatExact(overrun);
 

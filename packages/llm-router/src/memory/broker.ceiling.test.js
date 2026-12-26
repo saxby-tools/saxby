@@ -40,7 +40,9 @@ const PAST_REUSE_MS = 2000;
  * memory.ceiling_gib may lower its ceiling. `probe` replaces all of
  * that with a probe of the test's own.
  */
-function harness({ reading, readings, probe, memory = {}, lowers = false }) {
+function harness(options) {
+    const { reading, readings, probe, memory = {}, lowers = false } = options;
+
     let ms = 0;
     let looks = 0;
 
@@ -63,7 +65,7 @@ function harness({ reading, readings, probe, memory = {}, lowers = false }) {
 
     const broker = createBroker({
         config: {
-            catalog: {},
+            catalog: options.catalog ?? {},
             memory: {
                 margin_gib: 0.5,
                 wait_timeout_s: 10,
@@ -547,4 +549,104 @@ Deno.test("broker — stuck with no config, nothing is admitted", async () => {
 
     assertEquals(got.admitted, false);
     assertStringIncludes(got.reason, "cannot be read until a stuck program");
+});
+
+//  ---------------------------------------------------------------------
+//  A pinned model's load, while the card cannot be read
+//  ---------------------------------------------------------------------
+//  A job can hold more than the budget has: one that registers again
+//  after saxbyd restarts is counted with no check. A request for a
+//  pinned model then waits, since its space is in use. On a 4 GiB card
+//  with a 1 GiB model pinned, a 3 GiB job is 0.5 GiB too many.
+
+const PINNED = "fixture-pinned:1b";
+
+const PINNED_CATALOG = { [PINNED]: { pinned: true, size_gib: 1 } };
+
+async function overBudget(options) {
+    const control = harness({ catalog: PINNED_CATALOG, ...options });
+
+    //  The boot's reading.
+    await control.broker.snapshot();
+
+    await control.broker.reregister({
+        id: "running",
+        bytes: gibToBytes(3),
+        pid: WRAPPER,
+        childPid: null,
+        label: "job",
+    });
+
+    control.later();
+
+    return control;
+}
+
+function loadPinned(broker) {
+    return broker.gateLoad(PINNED, { requestId: "req_fixture" });
+}
+
+Deno.test("broker — a pinned load waits on, nvidia-smi stuck", async () => {
+    //  With the config set and without: the last total read holds it.
+    for (const memory of [{}, TOO_HIGH, { ceiling_gib: 3 }]) {
+        const { broker } = await overBudget({
+            probe: nvidiaProbe([ANSWERED, GOT_STUCK, NOT_STARTED]),
+            memory,
+        });
+
+        const got = await loadPinned(broker);
+
+        assertEquals(got.admitted, false, JSON.stringify(memory));
+        assertStringIncludes(got.reason, "waited 10 s");
+        assertStringIncludes(got.reason, "is pinned, but the budget is over");
+        assertStringIncludes(got.reason, "last known ceiling");
+    }
+});
+
+Deno.test("broker — stuck from the start, the config holds it", async () => {
+    //  Nothing was ever measured. memory.ceiling_gib does not stand in
+    //  as a ceiling, and the load is still not let go past it.
+    const { broker } = await overBudget({
+        probe: nvidiaProbe([GOT_STUCK, NOT_STARTED]),
+        memory: { ceiling_gib: 4 },
+    });
+
+    const got = await loadPinned(broker);
+
+    assertEquals(got.admitted, false);
+    assertStringIncludes(got.reason, "last known ceiling 4.0 GiB");
+    assertEquals((await broker.snapshot()).budget.ceilingBytes, null);
+});
+
+Deno.test("broker — a failed reading does not let a load go", async () => {
+    const { broker } = await overBudget({
+        readings: [CARD, FAILED_READING],
+        lowers: true,
+    });
+
+    assertEquals((await loadPinned(broker)).admitted, false);
+});
+
+Deno.test("broker — a pinned load goes when the last total fits", async () => {
+    //  The same stuck program, with room: 4 - 0.5 - 1 leaves 2.5.
+    const { broker, later } = harness({
+        catalog: PINNED_CATALOG,
+        probe: nvidiaProbe([ANSWERED, GOT_STUCK, NOT_STARTED]),
+    });
+
+    assertEquals((await reserve(broker, 2)).admitted, true);
+
+    later();
+
+    assertEquals((await loadPinned(broker)).admitted, true);
+});
+
+Deno.test("broker — on macOS an unread ceiling holds no load", async () => {
+    //  As before the Linux rules: with no ceiling, nothing is over.
+    const { broker } = await overBudget({
+        readings: [CARD, NOBODY_SET],
+        memory: {},
+    });
+
+    assertEquals((await loadPinned(broker)).admitted, true);
 });

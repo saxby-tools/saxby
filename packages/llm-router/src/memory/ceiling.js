@@ -92,6 +92,19 @@
 //  reading is no size, as when nvidia-smi prints "[N/A]", reports no
 //  ceiling at all, and the config stands in for that as above.
 //
+//  WHAT A PINNED LOAD IS STILL HELD TO. An unknown ceiling admits no
+//  job and no other load. A pinned model's load is let through even
+//  so, since its space is held already, unless the terms that are
+//  known put the budget over (budget.js, findOverrun). With no ceiling
+//  there is nothing to be over, so one reading that failed, or a stuck
+//  program, would let go a load the last reading was holding back. So
+//  on a probe whose ceiling the config may lower, the resolver also
+//  hands over the last ceiling there was a number for: the smaller of
+//  memory.ceiling_gib and the last total measured (lastCeiling). It is
+//  read for that one question, while the ceiling is unknown. It can
+//  only make a load wait, and it never admits anything. macOS has
+//  none, and lets such a load through as it always has.
+//
 //  THREE KINDS OF UNKNOWN. All admit nothing, and all refuse at once.
 //  They differ in what the operator is told, because what gets a job
 //  running differs:
@@ -338,6 +351,28 @@ export function resolveCeiling(
     );
 }
 
+//  The last ceiling there was a number for, or null with neither
+//  number. See WHAT A PINNED LOAD IS STILL HELD TO, in the header.
+function lastCeiling(memory, lastMeasured) {
+    const numbers = [];
+
+    if (memory.ceiling_gib !== undefined) {
+        numbers.push(gibToBytes(memory.ceiling_gib));
+    }
+
+    if (lastMeasured !== null) {
+        numbers.push(lastMeasured.bytes);
+    }
+
+    const usable = numbers.filter((bytes) => findCeilingFault(bytes) === null);
+
+    if (usable.length === 0) {
+        return null;
+    }
+
+    return Math.min(...usable);
+}
+
 /**
  * Makes the function a broker resolves its ceiling with, one for the
  * broker's life. It is resolveCeiling plus one thing remembered: the
@@ -350,11 +385,16 @@ export function resolveCeiling(
  * may lower (resolveCeiling), so macOS resolves exactly as it did
  * before. A number that cannot be a ceiling is not kept: it was no
  * measurement, and the last real one still holds.
+ *
+ * What it returns also carries `lastCeilingBytes`, for the one
+ * question budget.js asks of it while the ceiling is unknown: whether
+ * a pinned model's load has to wait. Null on macOS.
  * @param {{ ceiling_gib?: number }} memory - The config's `memory`.
  * @param {boolean} configLowers - Whether the broker's probe lets
  *     memory.ceiling_gib lower its ceiling.
  * @returns {(reading: import("@saxby/core").MemoryReading) =>
- *     ReturnType<typeof resolveCeiling>}
+ *     ReturnType<typeof resolveCeiling> &
+ *     { lastCeilingBytes: number | null }}
  */
 export function createCeilingResolver(memory, configLowers) {
     let lastMeasured = null;
@@ -378,9 +418,13 @@ export function createCeilingResolver(memory, configLowers) {
             lastMeasured,
         );
 
+        const lastCeilingBytes = configLowers
+            ? lastCeiling(memory, lastMeasured)
+            : null;
+
         remember(reading);
 
-        return resolved;
+        return { ...resolved, lastCeilingBytes };
     };
 }
 
