@@ -146,3 +146,20 @@ Deno.test("hold — with no end to show, a hold is only kept", () => {
     assertEquals(shown, 0);
     assertEquals(released, 1);
 });
+
+//  Deno rejects `completed` when a response was not sent, and a
+//  rejection nobody handles ends the process. The broker handles it
+//  for a hold it is shown. A request for a pinned model takes none,
+//  so nothing but this file is left to. Deno's test runner fails on
+//  an unhandled rejection, which is the whole of this test. The same
+//  under a real server is in routes/client-leaves.test.js.
+Deno.test("hold — an end that fails is handled with no hold", async () => {
+    const hold = createLoadHold(Promise.reject(new Error("not sent")));
+
+    hold.take(null);
+
+    //  An unhandled rejection is reported a turn later.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    assertEquals(hold.taken(), false);
+});
