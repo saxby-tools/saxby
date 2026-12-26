@@ -642,9 +642,9 @@ through v0.9.10, when a hold that old was gone, so a hold that lives
 longer lets nothing through that was refused before, with one
 exception. When two requests for the model arrive together after the
 tenth minute, v0.9.10 charged the one load twice and could refuse the
-second, or a job right behind them; now both join the hold, and the
-load counts once, at its full size. With no job held, nothing is
-checked, as always.
+second, or a job that asked while both were counted; now both join
+the hold, and the load counts once, at its full size. With no job
+held, nothing is checked, as always.
 
 **A load held twice counts once after 10 minutes.** Requests for one
 model that reach the check together, while a job holds memory, are
