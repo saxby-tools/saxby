@@ -58,6 +58,8 @@ function largerSize(a, b) {
 /**
  * One request's share of a hold.
  * @typedef {Object} Holder
+ * @property {string} holdId - The hold it is in now. It changes when
+ *     that hold is folded into another (foldHold).
  * @property {string} requestId
  * @property {number} sinceMs - When the request took its share.
  * @property {boolean} gone - True once the HTTP server has said the
@@ -93,8 +95,8 @@ function largerSize(a, b) {
  * land in one synchronous step.
  * @param {() => number} [now] - Milliseconds; injected by tests.
  * @returns {Object} The ledger's methods: addJob, addHold, get,
- *     findHold, retainHold, releaseHold, markGone, remove, heartbeat,
- *     list, jobs, holds, hasJobs and holdReleases.
+ *     findHold, retainHold, releaseHold, foldHold, markGone, remove,
+ *     heartbeat, list, jobs, holds, hasJobs and holdReleases.
  */
 export function createLedger(now = () => Date.now()) {
     /** @type {Map<string, LedgerEntry>} */
@@ -137,12 +139,13 @@ export function createLedger(now = () => Date.now()) {
     }
 
     /**
+     * @param {string} holdId
      * @param {string} requestId
      * @param {number} sinceMs
      * @returns {Holder}
      */
-    function newHolder(requestId, sinceMs) {
-        return { requestId, sinceMs, gone: false };
+    function newHolder(holdId, requestId, sinceMs) {
+        return { holdId, requestId, sinceMs, gone: false };
     }
 
     /**
@@ -154,9 +157,10 @@ export function createLedger(now = () => Date.now()) {
      */
     function addHold(hold) {
         const at = stamp();
+        const id = crypto.randomUUID();
 
         const entry = {
-            id: crypto.randomUUID(),
+            id,
             kind: KIND_HOLD,
             bytes: hold.bytes,
             knownBytes: hold.bytes ?? 0,
@@ -165,7 +169,7 @@ export function createLedger(now = () => Date.now()) {
             childPid: null,
             model: hold.model,
             requestId: hold.requestId,
-            holders: [newHolder(hold.requestId, at.ms)],
+            holders: [newHolder(id, hold.requestId, at.ms)],
             createdAt: at.iso,
             createdMs: at.ms,
             lastHeartbeatAt: at.iso,
@@ -229,7 +233,7 @@ export function createLedger(now = () => Date.now()) {
             return null;
         }
 
-        const holder = newHolder(requestId, now());
+        const holder = newHolder(id, requestId, now());
 
         entry.holders.push(holder);
         entry.bytes = largerSize(entry.bytes, bytes);
@@ -275,6 +279,32 @@ export function createLedger(now = () => Date.now()) {
         holdsReleased += 1;
 
         return entry;
+    }
+
+    /**
+     * Moves every request of one hold into another hold for the same
+     * model, and drops the first. The two stand for one load, so from
+     * here its size counts once, at the larger of the two, as when a
+     * request joins (retainHold). The hold that stays keeps its own
+     * age, and each request keeps the time it took its share.
+     *
+     * Not counted as a release: the model is held all along, so no
+     * answer from the backend is out of date because of it.
+     * @param {LedgerEntry} from - A hold in the ledger.
+     * @param {LedgerEntry} into - Another, for the same model.
+     */
+    function foldHold(from, into) {
+        for (const holder of from.holders) {
+            holder.holdId = into.id;
+        }
+
+        into.holders = [...from.holders, ...into.holders].sort((a, b) =>
+            a.sinceMs - b.sinceMs
+        );
+        into.bytes = largerSize(into.bytes, from.bytes);
+        into.knownBytes = Math.max(into.knownBytes, from.knownBytes);
+
+        entries.delete(from.id);
     }
 
     /**
@@ -374,6 +404,7 @@ export function createLedger(now = () => Date.now()) {
         findHold,
         retainHold,
         releaseHold,
+        foldHold,
         markGone,
         remove,
         heartbeat,

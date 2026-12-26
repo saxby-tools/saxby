@@ -133,6 +133,7 @@ Deno.test("ledger — each holder is one request, oldest first", () => {
     time.advance(500);
 
     assertEquals(ledger.retainHold(hold.id, "r2", GIB), {
+        holdId: hold.id,
         requestId: "r2",
         sinceMs: 1500,
         gone: false,
@@ -231,6 +232,70 @@ Deno.test("ledger — a hold keeps the largest size it ever knew", () => {
     const sized = ledger.addHold({ bytes: GIB, model: "n", requestId: "r5" });
 
     assertEquals(sized.knownBytes, GIB);
+});
+
+//  Two holds for one model become one. Every request keeps its share,
+//  its own time and its own release, and nothing counts as released.
+Deno.test("ledger — a folded hold keeps every request's share", () => {
+    const time = clock(1000);
+    const ledger = createLedger(time.now);
+    const older = ledger.addHold({ bytes: GIB, model: "m", requestId: "r1" });
+
+    time.advance(500);
+
+    const newer = ledger.addHold({ bytes: GIB, model: "m", requestId: "r2" });
+
+    time.advance(500);
+
+    const late = ledger.retainHold(older.id, "r3", GIB);
+    const [first] = older.holders;
+
+    ledger.foldHold(older, newer);
+
+    assertEquals(ledger.holds().map((hold) => hold.id), [newer.id]);
+    assertEquals(ledger.holdReleases(), 0);
+
+    //  Oldest first, whichever hold each came from.
+    assertEquals(
+        newer.holders.map((holder) => [holder.requestId, holder.sinceMs]),
+        [["r1", 1000], ["r2", 1500], ["r3", 2000]],
+    );
+
+    //  The hold that stays is as old as it was.
+    assertEquals(newer.createdMs, 1500);
+
+    //  Its old hold is gone, so a share is found where it is now.
+    assertEquals(ledger.releaseHold(older.id, first), null);
+    assertEquals(newer.holders.length, 3);
+
+    assertEquals(ledger.releaseHold(first.holdId, first), null);
+    assertEquals(ledger.releaseHold(late.holdId, late), null);
+    assertEquals(ledger.releaseHold(newer.id, newer.holders[0]), newer);
+    assertEquals(ledger.holds(), []);
+    assertEquals(ledger.holdReleases(), 1);
+});
+
+Deno.test("ledger — a folded hold counts at the larger size", () => {
+    const ledger = createLedger();
+
+    function hold(bytes) {
+        return ledger.addHold({ bytes, model: "m", requestId: "r" });
+    }
+
+    const large = hold(3 * GIB);
+    const small = hold(GIB);
+
+    ledger.foldHold(large, small);
+
+    assertEquals(small.bytes, 3 * GIB);
+    assertEquals(small.knownBytes, 3 * GIB);
+
+    const unsized = hold(null);
+
+    ledger.foldHold(small, unsized);
+
+    assertEquals(unsized.bytes, null);
+    assertEquals(unsized.knownBytes, 3 * GIB);
 });
 
 //  Marking a holder gone releases nothing. It is only what the sweep

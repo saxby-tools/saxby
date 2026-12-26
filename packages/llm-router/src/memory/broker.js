@@ -1203,20 +1203,22 @@ export function createBroker(options) {
     //  What a route keeps for one request's share of a hold.
     //
     //    release  lets this request's share go, once: a second call
-    //             finds no such holder and changes nothing.
+    //             finds no such holder and changes nothing. The share
+    //             is looked up where it is now, since the sweep may
+    //             have moved it to another hold (foldLongHold).
     //    watch    takes the promise the HTTP server settles when the
     //             request is over (Deno.serve's `completed`), however
     //             it ended. It releases nothing. It only marks the
     //             holder, so the sweep can tell a hold that was left
     //             behind from one a request still waits on.
-    function holdHandle(entry, holder) {
+    function holdHandle(holder) {
         function markGone() {
             ledger.markGone(holder);
         }
 
         return {
             release: () => {
-                ledger.releaseHold(entry.id, holder);
+                ledger.releaseHold(holder.holdId, holder);
             },
             watch: (ended) => {
                 //  Resolved or rejected, the request is over. A reason
@@ -1272,7 +1274,7 @@ export function createBroker(options) {
     function openHold(hold) {
         const entry = ledger.addHold(hold);
 
-        return holdHandle(entry, entry.holders[0]);
+        return holdHandle(entry.holders[0]);
     }
 
     //  The handle of a request that joins a hold another one opened.
@@ -1281,7 +1283,7 @@ export function createBroker(options) {
     function joinHold(entry, requestId, bytes) {
         const holder = ledger.retainHold(entry.id, requestId, bytes);
 
-        return holdHandle(entry, holder);
+        return holdHandle(holder);
     }
 
     //  The hold a request leaves the gate with, once the budget has
@@ -1629,10 +1631,46 @@ export function createBroker(options) {
         });
     }
 
+    //  Ends a double count. Requests for one model that reach the gate
+    //  together while a job is held are each judged before any of them
+    //  has a hold, so each opens one, and the one load counts once per
+    //  hold. Through v0.9.10 that ended at ten minutes, when every
+    //  hold was dropped. A hold has no such limit now, so once one is
+    //  that old its requests move to another hold for its model, when
+    //  there is one.
+    //
+    //  Not sooner, and not at the gate. Counted once from the start, a
+    //  load would leave room that was refused in those ten minutes, to
+    //  jobs and to other loads. At ten minutes the hold used to count
+    //  for nothing, so from then on once is never less than before.
+    //
+    //  The names must match exactly, as everywhere that a match makes
+    //  the broker count less (foldSizes).
+    function foldLongHold(entry) {
+        if (now() - entry.createdMs < HOLD_TTL_MS) {
+            return;
+        }
+
+        const other = ledger.holds().find((hold) => {
+            if (hold === entry) {
+                return false;
+            }
+
+            return hold.model === entry.model;
+        });
+
+        if (!other) {
+            return;
+        }
+
+        ledger.foldHold(entry, other);
+    }
+
     /**
      * Drops every reservation whose processes have all exited, and any
-     * load hold that was left behind (reapHold). Runs every heartbeat
-     * interval.
+     * load hold that was left behind (reapHold). Then puts the holds
+     * of one model together once they are ten minutes old
+     * (foldLongHold). Runs every heartbeat interval.
      */
     async function sweep() {
         if (sweeping) {
@@ -1646,6 +1684,10 @@ export function createBroker(options) {
 
             for (const entry of ledger.holds()) {
                 reapHold(entry);
+            }
+
+            for (const entry of ledger.holds()) {
+                foldLongHold(entry);
             }
         } finally {
             sweeping = false;
