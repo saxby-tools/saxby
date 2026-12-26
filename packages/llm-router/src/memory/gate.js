@@ -53,14 +53,26 @@ export const OUTCOME_REFUSED = "refused";
  * @param {Promise<unknown>} [ended] - Settles when the HTTP server is
  *     done with the request, however it ended: `completed` on the
  *     info Deno.serve hands a handler, which Hono passes on as
- *     `c.env`. It settles the same way with and without Deno's
- *     legacy abort. Left out, as in a test with no server, the hold
- *     is never taken for left behind.
+ *     `c.env`. It resolves when the response was sent and can REJECT
+ *     when it was not, as when the client left in the middle of it,
+ *     with and without Deno's legacy abort. Both mean the request is
+ *     over. Left out, as in a test with no server, the hold is never
+ *     taken for left behind.
  * @returns {{ take: (hold: HoldHandle | null) => void,
  *     release: () => void, taken: () => boolean }}
  */
 export function createLoadHold(ended) {
     let hold = null;
+
+    //  Not dead code: without this line a client that leaves can stop
+    //  saxbyd. A rejection nobody handles ends the process, so a route
+    //  that reads `completed` owes it a handler. The broker handles it
+    //  for each hold it is shown, but a request for a pinned model
+    //  takes no hold. Both routes come through here, so it is handled
+    //  here, once, for every request. Nothing is hidden by it: a hold
+    //  is shown the promise itself, and takes a rejection for the end
+    //  of the request (broker.js, holdHandle).
+    ended?.catch(() => {});
 
     function take(next) {
         hold = next;
