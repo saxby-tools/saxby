@@ -89,7 +89,9 @@ const MAX_CEILING_BYTES = 2 ** 46;
  * @property {ModelTerm[]} pinned
  * @property {ModelTerm[]} loaded - Not pinned.
  * @property {number} reservedBytes - Every job, plus every forwarded
- *     load of known size the backend does not list yet.
+ *     load the backend does not list yet, at its known size. A load in
+ *     `unknownLoads` may have a part here: the largest size any of the
+ *     requests sharing it was sized at.
  * @property {{ model: string, runner: string | null, alias?: string,
  *     profileSized?: boolean }[]} unknownLoads - Forwarded loads the
  *     backend does not list yet whose models have no known size.
