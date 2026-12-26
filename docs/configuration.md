@@ -1077,16 +1077,46 @@ Settings for the memory broker, which keeps heavy GPU jobs and model
 loads from overfilling GPU memory. The section is optional and the
 broker is always on.
 
-| Field                  | Default | Meaning                                                |
-| ---------------------- | ------- | ------------------------------------------------------ |
-| `margin_gib`           | `8`     | Kept free beyond every model and job                   |
-| `wait_timeout_s`       | `120`   | How long a job or model load waits for room            |
-| `heartbeat_interval_s` | `10`    | How often jobs check in and dead ones are dropped      |
-| `ceiling_gib`          | none    | The GPU's maximum, used only when it can't be measured |
+| Field                  | Default | Meaning                                                  |
+| ---------------------- | ------- | -------------------------------------------------------- |
+| `margin_gib`           | `8`     | Kept free beyond every model and job                     |
+| `wait_timeout_s`       | `120`   | How long a job or model load waits for room              |
+| `heartbeat_interval_s` | `10`    | How often jobs check in and dead ones are dropped        |
+| `ceiling_gib`          | none    | The GPU's maximum when unmeasured; on Linux, a lower one |
 
-On Linux, set `ceiling_gib`: the Linux probe measures no ceiling yet,
-and without one every job is refused. See
-[Memory broker](memory-broker.md).
+On Linux, the ceiling is measured only with one NVIDIA card, or one
+AMD card or shared-memory chip. With anything else, set
+`ceiling_gib`, or every job is refused.
+
+When the ceiling is measured, `ceiling_gib` can still lower it on
+Linux: the smaller of the two counts, and the config never raises a
+measured ceiling. saxbyd names both numbers when it starts, if they
+differ. On macOS a measured ceiling wins, and `ceiling_gib` only
+fills a gap.
+
+When a reading looks and gives no ceiling, `ceiling_gib` stands in
+for it, on every platform. On Linux it is then held to the last total
+saxbyd measured, if a reading has worked since it started. If none
+has, it counts as set, so do not set it above what the GPU holds.
+
+A reading that could not be made at all is never filled. On Linux
+that is while an `nvidia-smi` is stuck: jobs are refused until it is
+gone or saxbyd restarts, whatever `ceiling_gib` says. While a job
+holds memory, a request that has to load a model that is not pinned
+gets a 503 at once.
+
+A `ceiling_gib` above 65,536 is not used: the broker takes no more
+than that for one machine. Neither is a measured number that cannot
+be a ceiling, such as one that is infinite, and `ceiling_gib` does
+not take its place. While nothing else gives a ceiling, every job is
+refused.
+
+Lower `margin_gib` for a card: the default leaves a card of 8 GiB or
+less no room at all. saxbyd warns about that when it starts, and
+each refused job is told to set `memory.margin_gib`.
+
+The Linux readings have not run on real hardware yet. See
+[Memory broker](memory-broker.md#config).
 
 ## When the file is wrong
 

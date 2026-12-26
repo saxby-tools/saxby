@@ -20,8 +20,9 @@ deno install -g -n saxbyd \
     jsr:@saxby/llm-router
 ```
 
-On Linux, use `--allow-run=/usr/bin/kill` instead. Release binaries,
-a Homebrew tap, an AUR package and a Docker image are listed in
+On Linux, use `--allow-run=/usr/bin/kill,/usr/bin/nvidia-smi`
+instead. Release binaries, a Homebrew tap, an AUR package and a
+Docker image are listed in
 [Getting started](https://github.com/saxby-tools/saxby/blob/main/docs/getting-started.md).
 
 Installed this way, `saxbyd` runs in a terminal. It cannot run as a

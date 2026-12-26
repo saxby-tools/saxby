@@ -5,9 +5,10 @@
 //
 //    free = ceiling - margin - pinned - loaded - reserved
 //
-//    ceiling   the most the GPU may hold (the platform's memory probe,
-//              else memory.ceiling_gib). A number that cannot be a
-//              ceiling counts as no ceiling at all (checkCeiling)
+//    ceiling   the most the GPU may hold: the platform's memory probe
+//              and memory.ceiling_gib, as ceiling.js resolves them. A
+//              number that cannot be a ceiling counts as no ceiling
+//              at all (checkCeiling)
 //    margin    kept free beyond everything else (memory.margin_gib)
 //    pinned    every pinned model at full size, LOADED OR NOT, so a
 //              job can never take its space
@@ -28,6 +29,11 @@
 //  terms and decides what to do with the answer.
 
 import { formatGib, RUNNER_MLX } from "@saxby/core";
+import {
+    describeCeilingGap,
+    describeMarginGap,
+    findCeilingFault,
+} from "./ceiling.js";
 
 //  Why the backend's number is not taken for the size of a model on
 //  the MLX runner, and the one fix. A sentence about such a model
@@ -55,16 +61,6 @@ const MLX_GAP = `what Ollama reports for that runner may be only ` +
 const PROFILE_GAP = `the size_gib on its semantic profile counts only ` +
     `once the model is loaded, because that profile is not the active one`;
 
-//  The most the formula takes for a ceiling: 64 TiB. That is all the
-//  memory Linux maps on an x86-64 machine with four-level page tables
-//  ("direct mapping of all physical memory", 64 TB, in the kernel's
-//  Documentation/arch/x86/x86_64/mm.rst). GPU memory, on a card or
-//  shared with the CPU, is a small part of a machine's memory, so a
-//  ceiling above what a whole machine of that kind can hold was not
-//  measured: it is a counter that overflowed or a field read in the
-//  wrong unit. The bound is no check that a smaller number is right.
-const MAX_CEILING_BYTES = 2 ** 46;
-
 /**
  * One model as the budget counts it, pinned or loaded.
  * @typedef {Object} ModelTerm
@@ -85,6 +81,19 @@ const MAX_CEILING_BYTES = 2 ** 46;
  * @typedef {Object} BudgetTerms
  * @property {number | null} ceilingBytes
  * @property {string} ceilingSource
+ * @property {boolean} [ceilingTransient] - True when the ceiling is
+ *     unknown because one reading looked and failed, so the refusal
+ *     says to try again (ceiling.js).
+ * @property {boolean} [ceilingBlocked] - True when it is unknown
+ *     because a stuck program kept the probe from looking, so the
+ *     refusal says when it will be read again (ceiling.js).
+ * @property {boolean} [ceilingFromConfig] - True when the number is
+ *     memory.ceiling_gib's, so the boot line can say where to put a
+ *     broken one right (ceiling.js).
+ * @property {number | null} [lastCeilingBytes] - The last ceiling
+ *     there was a number for, read only while `ceilingBytes` is null,
+ *     and only to make a pinned model's load wait (findOverrun). It is
+ *     never a ceiling: `free` stays unknown (ceiling.js).
  * @property {number} marginBytes
  * @property {ModelTerm[]} pinned
  * @property {ModelTerm[]} loaded - Not pinned.
@@ -241,54 +250,31 @@ function describePinnedTargetGap(target) {
         `it once, whole, while no job holds memory` + describeAlias(target);
 }
 
-//  Why a number cannot be the ceiling, worded to end "a ceiling of N
-//  bytes ...", or null when it can be one.
-//
-//  Every test the formula makes is "is the request more than what is
-//  left?". Against NaN that is never true, and against Infinity or
-//  1e25 nothing is ever more, so a job of any size fits. A ceiling of
-//  zero or less refuses everything on its own arithmetic; it is named
-//  here all the same, so the refusal says the ceiling is the fault
-//  and not the size of the job.
-function findCeilingFault(bytes) {
-    if (typeof bytes !== "number") {
-        return "is not a number";
-    }
-
-    if (Number.isNaN(bytes)) {
-        return "is not a number";
-    }
-
-    if (!Number.isFinite(bytes)) {
-        return "is not finite";
-    }
-
-    if (bytes <= 0) {
-        return "is not above 0";
-    }
-
-    if (bytes > MAX_CEILING_BYTES) {
-        return `is more than ${formatGib(MAX_CEILING_BYTES)}, the most ` +
-            `the broker takes for one machine`;
-    }
-
-    return null;
-}
-
 //  The ceiling as the formula may use it. The broker hands over what
-//  the probe measured, or memory.ceiling_gib when the probe measured
-//  nothing. Either can be wrong in a way the formula would not
-//  notice, so this is the formula's own guard, whatever the source: a
-//  number that cannot be a ceiling becomes null, an unknown term, and
-//  the source says what was wrong with it.
+//  the probe measured or what memory.ceiling_gib says, as ceiling.js
+//  resolved the two. Either can be wrong in a way the formula would
+//  not notice, so this is the formula's own guard, whatever the
+//  source: a number that cannot be a ceiling becomes null, an unknown
+//  term, and the source says what was wrong with it.
 //
 //  memory.ceiling_gib does not stand in for a number the probe got
-//  wrong. It fills in for a probe that says it cannot measure, with a
-//  null. A probe that hands over a broken number is a broken probe,
-//  and the safe answer to that is no ceiling, not a second opinion.
+//  wrong, and on Linux, where it may lower a measured ceiling, it
+//  does not lower one either: ceiling.js hands such a number over as
+//  it came. The config fills in for a probe that says it cannot
+//  measure, with a null. A probe that hands over a broken number is a
+//  broken probe, and the safe answer to that is no ceiling, not a
+//  second opinion.
+//
+//  `ceilingBroken` marks such a number. The refusal needs no more than
+//  the sentence. The boot line also says what to do, and that differs
+//  from what to do about a ceiling nobody set (ceiling.js).
 function checkCeiling(terms) {
     if (terms.ceilingBytes === null) {
-        return { ceilingBytes: null, ceilingSource: terms.ceilingSource };
+        return {
+            ceilingBytes: null,
+            ceilingSource: terms.ceilingSource,
+            ceilingBroken: false,
+        };
     }
 
     const fault = findCeilingFault(terms.ceilingBytes);
@@ -297,6 +283,7 @@ function checkCeiling(terms) {
         return {
             ceilingBytes: terms.ceilingBytes,
             ceilingSource: terms.ceilingSource,
+            ceilingBroken: false,
         };
     }
 
@@ -304,6 +291,7 @@ function checkCeiling(terms) {
         ceilingBytes: null,
         ceilingSource: `a ceiling of ${String(terms.ceilingBytes)} bytes ` +
             `${fault}; it came from ${terms.ceilingSource}`,
+        ceilingBroken: true,
     };
 }
 
@@ -314,11 +302,16 @@ function checkCeiling(terms) {
 //  not answer may answer on the next poll, a load of unknown size ends
 //  with its request, and a loaded model the budget cannot count goes
 //  when the backend unloads it, so those are waited on.
+//
+//  A ceiling reading that failed this once, or that a stuck program
+//  blocked, is refused at once too, with the first kind. The probe
+//  has tried what it can by then, and each gets a sentence of its
+//  own that says what to do (ceiling.js).
 function findConfigGaps(terms) {
     const gaps = [];
 
     if (terms.ceilingBytes === null) {
-        gaps.push(`the memory ceiling is unknown: ${terms.ceilingSource}`);
+        gaps.push(describeCeilingGap(terms));
     }
 
     for (const term of terms.pinned) {
@@ -373,8 +366,8 @@ function findUnknowns(terms, configGaps) {
 
 /**
  * Applies the formula. The budget that comes back carries the ceiling
- * as it was counted: null, with the reason as its source, when the
- * number handed in could not be one.
+ * as it was counted: null, with the reason as its source and
+ * `ceilingBroken` true, when the number handed in could not be one.
  * @param {BudgetTerms} given
  */
 export function computeBudget(given) {
@@ -442,11 +435,31 @@ function formatFree(bytes) {
     return formatGib(bytes);
 }
 
+//  The ceiling the known terms are held against, or null with none:
+//  the one that counts, and while that is unknown, the last there was
+//  a number for (ceiling.js). Only for findOverrun, which can make a
+//  load wait and can admit nothing.
+function findHeldCeiling(budget) {
+    if (budget.ceilingBytes !== null) {
+        return budget.ceilingBytes;
+    }
+
+    return budget.lastCeilingBytes ?? null;
+}
+
+function describeCeilingTerm(budget) {
+    if (budget.ceilingBytes === null) {
+        return `last known ceiling ${formatGib(findHeldCeiling(budget))}`;
+    }
+
+    return `ceiling ${formatGib(budget.ceilingBytes)}`;
+}
+
 //  The terms of the formula as a refusal shows them, in its order.
 //  Pinned and loaded are the sums of the sizes that are known.
 function describeTerms(budget) {
     const terms = [
-        `ceiling ${formatGib(budget.ceilingBytes)}`,
+        describeCeilingTerm(budget),
         `margin ${formatGib(budget.marginBytes)}`,
         `pinned ${formatGib(budget.pinnedBytes)}`,
         `loaded ${formatGib(budget.loadedBytes)}`,
@@ -473,7 +486,7 @@ export function describeBudget(budget) {
 
 //  How far over the budget is, in bytes, counting only the terms that
 //  are known. Zero when what is known fits, and when there is no
-//  ceiling to be over.
+//  ceiling to be over (findHeldCeiling).
 //
 //  With every term known this is how far free is below zero. With a
 //  term unknown, free is null, and reading that as "not over" let a
@@ -488,12 +501,21 @@ export function describeBudget(budget) {
 //  over because a term is missing. That is why an overrun made only
 //  of loaded models goes unseen on a poll where the backend could not
 //  say what is loaded: nothing known says it is there.
+//
+//  The ceiling is a term too, and on Linux one reading of it can fail
+//  where the last one worked. Held to nothing then, a load that was
+//  waiting would go the moment nvidia-smi got stuck. So the known
+//  terms are held to the last ceiling there was a number for. macOS
+//  hands over none, and nothing is over there while its ceiling is
+//  unknown (ceiling.js).
 function findOverrun(budget) {
-    if (budget.ceilingBytes === null) {
+    const ceilingBytes = findHeldCeiling(budget);
+
+    if (ceilingBytes === null) {
         return 0;
     }
 
-    const left = budget.ceilingBytes - budget.marginBytes -
+    const left = ceilingBytes - budget.marginBytes -
         budget.pinnedBytes - budget.loadedBytes - budget.reservedBytes;
 
     if (left >= 0) {
@@ -506,7 +528,8 @@ function findOverrun(budget) {
 //  The reason a pinned model's load waits on an overrun. With every
 //  term known it gives the budget as any refusal does. With one
 //  unknown, the figure is a least, and the sentence shows the known
-//  terms it comes from before it says what is unknown.
+//  terms it comes from before it says what is unknown. When that is
+//  the ceiling, the terms name the last one known in its place.
 function describeOverrun(name, budget, overrun) {
     const over = formatExact(overrun);
 
@@ -522,6 +545,21 @@ function describeOverrun(name, budget, overrun) {
 
 function verdict(fits, reason, neverFits = false) {
     return { fits, neverFits, reason };
+}
+
+//  Why a request larger than the room can never fit. A margin that
+//  takes the whole ceiling is named, with the setting to change: no
+//  size fits under it, and "leaves -4.0 GiB" does not say which of
+//  three terms to look at (ceiling.js).
+function describeRoom(budget) {
+    const marginGap = describeMarginGap(budget);
+
+    if (marginGap !== null) {
+        return marginGap;
+    }
+
+    return `the ceiling less the margin and the pinned models leaves ` +
+        formatGib(budget.roomBytes);
 }
 
 /**
@@ -544,8 +582,7 @@ export function decideReservation(budget, bytes) {
     if (bytes > budget.roomBytes) {
         return verdict(
             false,
-            `${wanted} can never fit: the ceiling less the margin and ` +
-                `the pinned models leaves ${formatGib(budget.roomBytes)}`,
+            `${wanted} can never fit: ${describeRoom(budget)}`,
             true,
         );
     }
@@ -624,9 +661,8 @@ export function decideLoad(budget, target) {
     if (target.bytes > budget.roomBytes) {
         return verdict(
             false,
-            `${name} needs ${needed} and can never fit: the ceiling ` +
-                `less the margin and the pinned models leaves ` +
-                formatGib(budget.roomBytes),
+            `${name} needs ${needed} and can never fit: ` +
+                describeRoom(budget),
             true,
         );
     }

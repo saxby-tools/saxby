@@ -107,6 +107,9 @@ function harness(options = {}) {
     let probeReads = 0;
 
     const probe = {
+        //  True on the Linux GPU probes: memory.ceiling_gib may lower
+        //  what they measure (ceiling.js). macOS leaves it out.
+        configLowersCeiling: options.configLowersCeiling === true,
         read: () =>
             Promise.resolve({
                 ceilingBytes: options.ceilingBytes === undefined
@@ -359,23 +362,30 @@ Deno.test("broker — ceiling_gib does not fill in for a bad one", async () => {
     //  memory.ceiling_gib stands in for a probe that cannot measure.
     //  One that measured wrong is not that: with 96 GiB in the config
     //  a job would run against a number nothing checked.
-    for (const ceilingBytes of BROKEN_CEILINGS) {
-        const { broker } = harness({
-            ceilingBytes,
-            config: {
-                memory: {
-                    margin_gib: 8,
-                    wait_timeout_s: 10,
-                    heartbeat_interval_s: 10,
-                    ceiling_gib: 96,
+    //
+    //  True on Linux too, where the smaller of the two counts and the
+    //  config may lower a measured ceiling. 96 GiB is less than
+    //  Infinity and than 1.93e25 bytes, and it still does not count.
+    for (const configLowersCeiling of [false, true]) {
+        for (const ceilingBytes of BROKEN_CEILINGS) {
+            const { broker } = harness({
+                ceilingBytes,
+                configLowersCeiling,
+                config: {
+                    memory: {
+                        margin_gib: 8,
+                        wait_timeout_s: 10,
+                        heartbeat_interval_s: 10,
+                        ceiling_gib: 96,
+                    },
                 },
-            },
-        });
+            });
 
-        const got = await reserve(broker, 1);
+            const got = await reserve(broker, 1);
 
-        assertEquals(got.admitted, false);
-        assertStringIncludes(got.reason, "it came from fixture");
+            assertEquals(got.admitted, false);
+            assertStringIncludes(got.reason, "it came from fixture");
+        }
     }
 });
 
@@ -1514,9 +1524,18 @@ Deno.test("hold — a size lost to a saved config counts too", async () => {
 //  While a job holds memory, a request for a model that is loading
 //  joins its hold without the budget being asked, for the hold's first
 //  ten minutes. A hold that old used to be gone, and the request was
-//  judged as a load of its own. It still is, so a hold that now lives
-//  longer lets nothing through that was refused before. The model's
-//  own hold is left out of that one sum: it is the same load.
+//  judged as a load of its own. It still is, so a request that would
+//  not have fit then does not get through now by joining a hold that
+//  lives longer. The model's own hold is left out of that one sum: it
+//  is the same load.
+//
+//  That is one request, and not a promise about every one. Two that
+//  arrive together past ten minutes used to open a hold each, and the
+//  one load counted twice. Now both join the hold that is there, and
+//  the second, or a job, can be let in where the double count refused
+//  it. And a hold that lasts longer can refuse a job, so that a
+//  smaller one which asks next fits (docs/memory-broker.md, "How long
+//  a load is counted").
 //
 //  32 free - 10 held - 20 reserved = 2 here, and voxtral is 10 GiB.
 async function longHeld(control) {

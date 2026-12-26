@@ -26,7 +26,6 @@ import { registerCatchAll } from "./routes/catch-all.js";
 import {
     fetchSaxbyStatus,
     findMemoryProbe,
-    formatGib,
     getInstanceDir,
     instanceLabel,
     instancePhrase,
@@ -44,8 +43,10 @@ import { watchConfig } from "./config/watch.js";
 import { openDecisionLog } from "./log/db.js";
 import {
     describeBackendLine,
+    describeCeilingLine,
     describePinnedLine,
     describeUnsizedAtRest,
+    warnNoRoom,
     warnSizesUnavailable,
     warnUntilFixed,
     warnWhileLoaded,
@@ -219,9 +220,21 @@ function startBroker(config, log) {
  * about: pinning it was a choice, and every job is refused until it
  * is fixed, so it is better found now than at the first job. An
  * unmeasured ceiling is only noted, because on a Mac at the macOS
- * default and on every Linux box it is the normal state, and it only
- * matters to someone about to run `saxby reserve`. A backend that did
- * not answer is noted too; it is read again at every request.
+ * default, and on a Linux box with no one card or chip Saxby can
+ * read, it is the normal state, and it only matters to someone about
+ * to run `saxby reserve`. A backend that did not answer is noted too;
+ * it is read again at every request. So is a ceiling reading that
+ * failed this once, as when nvidia-smi gives no answer: that line
+ * says it is read again for every job, and names memory.ceiling_gib
+ * only for a failure that does not pass. A reading that a stuck
+ * program blocked says when it will be read again. A number that
+ * cannot be a ceiling gets advice by who gave it: the line says to
+ * set memory.ceiling_gib only when the number is that setting's own
+ * (memory/ceiling.js).
+ *
+ * A margin at or above the ceiling is warned about, like a pinned
+ * model with no size: every job is refused until it is lowered, and
+ * the default margin does this to a card of 8 GiB or less.
  *
  * A model on Ollama's MLX runner with no size_gib gets the same two
  * kinds of line. Pinned or loaded, it is refusing jobs now and is
@@ -229,21 +242,13 @@ function startBroker(config, log) {
  * it is how Ollama runs every safetensors model, so it is a normal
  * state, and nothing is refused until one of them loads beside a job.
  *
- * Every line under the first is worded in memory/boot-lines.js, where
- * each has a test.
+ * Every line is worded in memory/boot-lines.js, where each has a
+ * test.
  */
 async function announceBroker(broker) {
     const { budget, unsized } = await broker.snapshot();
 
-    const ceiling = budget.ceilingBytes === null
-        ? `unknown (${budget.ceilingSource}); set memory.ceiling_gib ` +
-            `before using saxby reserve`
-        : `${formatGib(budget.ceilingBytes)} (${budget.ceilingSource})`;
-
-    console.log(
-        `🧮 Memory broker: ceiling ${ceiling}, ` +
-            `margin ${formatGib(budget.marginBytes)}`,
-    );
+    console.log(describeCeilingLine(budget));
 
     const pinnedLine = describePinnedLine(budget.pinned);
 
@@ -259,6 +264,12 @@ async function announceBroker(broker) {
 
     for (const line of describeUnsizedAtRest(unsized)) {
         console.log(line);
+    }
+
+    const noRoom = warnNoRoom(budget);
+
+    if (noRoom !== null) {
+        console.warn(noRoom);
     }
 
     for (const term of budget.pinned) {

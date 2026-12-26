@@ -592,17 +592,119 @@ it finds running, since a job reserved there is invisible here; a
 shared ledger is post-v1 work. The gate is load-bearing; its log
 rows are not.
 
-**saxbyd may start exactly `kill`, `sysctl` and `vm_stat`, by absolute
-path.** It used to start nothing, so a bug in request handling could
-launch no program. The broker needs `kill -0` so that a job whose
-wrapper was force-killed stays counted until the job itself exits —
-the panic above is the case — plus `sysctl` and `vm_stat` to read the
-ceiling and wired memory. `Deno.kill(pid, 0)` would need unrestricted
-`--allow-run`, which is why a program list is used instead. Absolute
-paths, so a changed PATH can't swap one out; Linux needs only `kill`.
+**saxbyd may start exactly `kill`, `sysctl`, `vm_stat` and
+`nvidia-smi`, by absolute path.** It used to start nothing, so a bug
+in request handling could launch no program. The broker needs
+`kill -0` so that a job whose wrapper was force-killed stays counted
+until the job itself exits — the panic above is the case — plus
+`sysctl` and `vm_stat` to read the ceiling and wired memory on macOS,
+and `nvidia-smi` to read an NVIDIA card's total and used memory on
+Linux. No file holds those; the driver gives them out through its own
+tool, so without it every job on such a machine is refused until
+`memory.ceiling_gib` is set by hand (#36). AMD's numbers are sysfs
+files, and reading them starts nothing. `Deno.kill(pid, 0)` would
+need unrestricted `--allow-run`, which is why a program list is used
+instead. Absolute paths, so a changed PATH can't swap one out; Linux
+gets only `kill` and `nvidia-smi`, and a machine that keeps
+`nvidia-smi` anywhere but `/usr/bin` gets an unknown ceiling that
+names the path, never a PATH search. The maintainer approved the
+`nvidia-smi` entry on Dec. 25, 2026. An `nvidia-smi` that gives no
+answer in five seconds is stopped, not left: SIGTERM, then SIGKILL a
+second later, through the child's own handle, which needs no more
+than its entry on the list. saxbyd runs one at a time, and starts no
+other while one that outlived SIGKILL is still there, so a card that
+has dropped off the bus costs one stuck process and not one per job.
 **The list is closed**: adding a program needs a stated reason here.
 It lives in `SAXBYD_RUN` in [`scripts/build.js`](scripts/build.js),
 and `deno task dev` takes the same flags.
+
+**On Linux `memory.ceiling_gib` can lower a measured ceiling, and
+never raise one.** When the probe and the config both give a ceiling,
+the smaller counts
+([`memory/ceiling.js`](packages/llm-router/src/memory/ceiling.js)),
+and the boot line names both numbers when they differ. Until Dec. 25,
+2026, a measured ceiling always won: one read too high had no setting
+that brought it down, and a machine that had set `ceiling_gib` by
+hand moved to the measured total with no word of it. The config never
+raises a measured ceiling, because a number typed too high admits
+jobs into memory that is not there. **macOS is left as it was,
+measured wins**: PyTorch's cap is a ratio of the measured
+`iogpu.wired_limit_mb` and the reserve reply carries one ceiling, so
+a lowered one would turn the cap off, and an uncapped PyTorch job is
+the Oct. 27 panic. The probe says whether its ceiling may be lowered,
+so the broker still knows no platform. **A reading that looks and
+gives no ceiling is another matter: `memory.ceiling_gib` stands in
+for it**, as it always has, so such a job is refused for its ceiling
+only when the config sets none. The stand-in is held to the last
+total the probe measured, the smaller of the two. The kept total is
+never the ceiling by itself, only one side of a "smaller of": a kept
+number can outlive the card it was read from, and used this way a
+stale one can lower the ceiling and never raise it above what the
+config alone gives. Two cases are left where a config above
+the card counts for more than the card has, both after a look that
+failed: no reading has measured since saxbyd started, or the card was
+changed for a smaller one while saxbyd ran, so that the kept total is
+the old card's. **A reading that could not be made is never
+filled.** While a stuck `nvidia-smi` is in the way the card is not
+looked at, and the ceiling is unknown whatever the config says and
+whatever was measured before. Before the one-at-a-time rule a fresh
+`nvidia-smi` ran at every reading and might have measured less, and
+two reviews each found a draft admitting a job the code before it
+refused: first with nothing measured, then with a total kept from a
+card since swapped. So a reading that measured counts no more than
+it measured, one that looked and failed no more than the config, and
+one that did not look admits nothing. **A number that cannot be a
+ceiling is never replaced, on any platform**: one that is not finite,
+not above 0 or past 64 TiB is a fault in whatever gave it. On Linux
+the config is the smaller number beside an infinite one, so it is
+kept out before the two are compared. The boot line says to set
+`memory.ceiling_gib` for such a number only when the number is that
+setting's own. **On Linux a pinned model's load is still held back
+while the ceiling is unknown.** It passes on an unknown budget unless
+the known terms are over, and with no ceiling there is nothing to be
+over, so a stuck `nvidia-smi` would let go a load that was waiting.
+The known terms are held to the last ceiling there was a number for,
+the smaller of the config and the kept total. That can only make a
+load wait; it admits nothing.
+A reading that fails is tried once more. When nothing stands in for
+it, the job is refused at once, not waited on. Its reason says to
+try again and names `memory.ceiling_gib` for a failure that does not
+pass, such as a driver updated with no reboot; a blocked one says
+when it is read again, and never "try again".
+`memory.margin_gib` keeps its default of 8, which refuses every job
+on a card of 8 GiB or less. The boot and the refusal name the
+setting. No formula shrinks it, because what else holds memory on a
+card is nothing Saxby can see, and a guessed margin is a number the
+budget would then trust. Seven parts of this entry were picked by code
+on Dec. 25, 2026, while the maintainer was away, and are his to
+confirm: macOS left alone, the refusal at once, keeping the config as
+the stand-in for a failed reading, the kept total that holds it, that
+a blocked reading is never filled, that a pinned load is held to the
+last ceiling known, and that a number which cannot be a ceiling is
+never replaced. The fifth has a cost. While a stuck
+`nvidia-smi` is there every job is refused, and while a job holds
+memory, a chat request that has to load a model that is not pinned
+gets a 503 at once.
+
+**On Linux the RAM cap is for a shared-memory chip only, and nothing
+caps a GPU card.** `saxby reserve` can start a job under
+`systemd-run` with `MemoryMax` at the reservation's size and
+`MemorySwapMax=0`, so the cap is not dodged through swap. That size
+is GPU memory. On a chip such as Strix Halo, GPU memory is system
+RAM, and the number fits. On a machine with a card it is the wrong
+number for RAM: a job that reserves 3 GiB on a 4 GiB card can hold
+more RAM than that while doing nothing wrong, and the cap would slow
+it or stop it. It would also cap nothing on the card, whose memory is
+not charged to the job's cgroup. So on a card the limiter sets no cap
+and says so in one line, the ledger alone keeps the reservation, and
+the job is handed its size in `SAXBY_RESERVED_BYTES`. The limiter
+knows the machine by where the ceiling came from, as the PyTorch
+limiter does: no cap, said plainly, beats a cap that is wrong. The
+maintainer delegated the pick on Dec. 25, 2026. A chip whose GTT
+limit is set above the machine's RAM stays an unknown ceiling, by the
+same day's pick. That such a chip then gets no cap, its ceiling
+having come from the config, follows from the two and was not put to
+him.
 
 **The Docker image is the release's own binaries on a bare base, and
 every client of it needs the token.** `saxbytools/saxby` is
@@ -729,7 +831,12 @@ mlx-lm make no such call and take no flag for it.
 
 `Deno.kill(pid, 0)` needs unrestricted `--allow-run`; a list such as
 `--allow-run=/bin/kill` is not enough (Deno 2.9.8). `deno compile`
-with such a list still lets the binary run each listed program.
+with such a list still lets the binary run each listed program. A
+real signal sent by pid needs the same; SIGKILL was the one checked.
+A child the program started itself is different: `child.kill()` on
+its own handle works under a list that names only the child's
+program, and throws a `TypeError` once the child has exited (Deno
+2.9.8, on macOS).
 
 On macOS, `launchctl setenv` does not survive a reboot, and a
 LaunchAgent that re-runs it at login races the backend's own agent —

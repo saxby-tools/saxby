@@ -7,10 +7,13 @@ memory. Put `saxby reserve` in front of a heavy command:
 saxby reserve --gib 12 -- upscayl-bin -i in.png -o out.png
 ```
 
-The job waits until 12 GiB is free, then runs with PyTorch capped at
-12 GiB. It never takes the space of a model you marked as pinned. If
-it can't get the memory in time, it is refused with a reason. If
-saxbyd can't be asked at all, the job does not run.
+The job waits until 12 GiB is free, then runs. On macOS it runs with
+PyTorch capped at 12 GiB. On Linux nothing caps what a job holds on a
+GPU card; only a shared-memory chip gets a cap, on the job's RAM
+([The cap on Linux](#the-cap-on-linux)). It never takes the space of
+a model you marked as pinned. If it can't get the memory in time, it
+is refused with a reason. If saxbyd can't be asked at all, the job
+does not run.
 
 While a job holds memory, Saxby also makes requests wait before they
 load a model that would not fit, whether they come to its chat route
@@ -204,13 +207,16 @@ number and `size_gib`, with no check for MLX.
 
 **A request that can never fit is refused at once.** If N is more
 than the ceiling minus the margin and the pinned models, waiting
-would not help, so there is no wait.
+would not help, so there is no wait. When the margin alone is at or
+above the ceiling, nothing of any size fits, and the refusal names
+`memory.margin_gib` ([Config](#config)).
 
 **An unknown is never free memory.** If any term cannot be known,
 nothing is admitted. The refusal says which term:
 
-- the ceiling cannot be measured (see [Platforms](#platforms)), or
-  the number handed over cannot be a ceiling
+- the ceiling cannot be measured, or one reading of it failed (see
+  [Platforms](#platforms)), or the number handed over cannot be a
+  ceiling
 - the backend did not answer `/api/ps`, or `/api/tags`, which says
   which runner serves each model
 - a pinned model has no known size
@@ -219,17 +225,57 @@ nothing is admitted. The refusal says which term:
 - a model Saxby is loading has no known size
 
 A ceiling that cannot be measured and a pinned model with no size,
-on any runner, are config gaps: waiting cannot fill them, so a job is
-refused at once rather than after `wait_timeout_s`. The rest may
-clear in time, so a job waits for them. The backend may answer on the
-next poll, a loaded model goes when the backend unloads it, and a
-load ends with its request.
+on any runner, are treated as config gaps: a job is refused at once
+rather than after `wait_timeout_s`. On macOS waiting cannot fill
+either.
+
+On Linux a ceiling can also be unknown for one reading, when
+`nvidia-smi` fails or gives no answer. saxbyd runs it a second time
+before it gives up. If that fails too, and `memory.ceiling_gib` is
+not set, the job is refused at once all the same, but the reason is a
+different one:
+
+```
+the memory ceiling could not be read this time (try again; if it keeps failing, set memory.ceiling_gib): /usr/bin/nvidia-smi gave no answer in 5 s, tried twice
+```
+
+"Try again" means run the job again: the next job reads the card
+again. Some failures do not pass by themselves, such as a driver
+updated with no reboot since. For those the reason names the setting
+that gets jobs running in the meantime.
+
+A third reason is for an `nvidia-smi` that hung and could not be
+stopped. saxbyd starts no other beside it, so the next job would not
+read the card either, and the reason does not say to try again:
+
+```
+the memory ceiling cannot be read until a stuck program is gone or saxbyd restarts: /usr/bin/nvidia-smi was not started: the one before it gave no answer and is still running after SIGKILL
+```
+
+This one is refused with or without `memory.ceiling_gib`. The card
+was not looked at, so nothing says what is there now, and an unknown
+is never free memory. It reaches chat too. While a job holds memory,
+a request that has to load a model that is not pinned gets a 503 at
+once, for the same reason ([Model loads](#model-loads)). A request
+for a model that is already loaded passes, and with no job holding
+memory nothing is checked.
+
+A ceiling nobody set says "the memory ceiling is unknown", and that
+one needs the config.
+
+With `memory.ceiling_gib` set, a reading that looked and failed is
+not refused for its ceiling: the config stands in for it, held to the
+last total that was measured ([Config](#config)).
+
+The rest may clear in time, so a job waits for them. The backend may
+answer on the next poll, a loaded model goes when the backend unloads
+it, and a load ends with its request.
 
 **A ceiling that cannot be one is no ceiling.** The broker checks the
 number it is handed, from the probe or from `memory.ceiling_gib`. It
 must be a finite number above 0 and no more than 65,536 GiB (64 TiB).
-Anything else is an unknown ceiling, and the refusal says what was
-wrong with the number and where it came from:
+Anything else is an unknown ceiling, on every platform, and the
+refusal says what was wrong with the number and where it came from:
 
 ```
 1.0 GiB wanted, but free memory is unknown: the memory ceiling is unknown: a ceiling of Infinity bytes is not finite; it came from memory.ceiling_gib, because iogpu.wired_limit_mb is 0, the macOS default, which only Metal reports
@@ -244,20 +290,35 @@ is part of a machine's memory at most, so a larger ceiling was not
 measured. The bound catches a counter that overflowed or a field read
 in the wrong unit. It does not check that a smaller number is right.
 
+The boot line says what to do about it. When the number is
+`memory.ceiling_gib`'s own, it says to set that to what the GPU
+holds. When the probe gave the number, no setting replaces it, and
+the line says that instead:
+
+```
+🧮 Memory broker: ceiling unknown (a ceiling of Infinity bytes is not finite; it came from iogpu.wired_limit_mb); that reading is wrong, and memory.ceiling_gib does not replace it, so every job is refused until it reads right, margin 8.0 GiB
+```
+
+On macOS, set `iogpu.wired_limit_mb` right, with
+`saxby vram-guard-mac`. On Linux the fault is in Saxby or in the
+driver, so open an issue. `saxby reserve --no-broker` still runs a
+job in the meantime, with nothing to keep a model from loading on top
+of it ([When saxbyd cannot be asked](#when-saxbyd-cannot-be-asked)).
+
 ### Six refusals and what each one says
 
 Each state below can turn away a job or a load that releases through
 v0.9.10 let in. Three give a reason of their own. Three show only in
 the arithmetic, so the table says where to look.
 
-| State                                                                                              | Turned away                                           | What the reason says                                                                                                                                                                                                                             |
-| -------------------------------------------------------------------------------------------------- | ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| The ceiling handed over cannot be one                                                              | Every job, at once, and every load that is not pinned | `the memory ceiling is unknown: a ceiling of … bytes …; it came from …`, naming whichever gave the number, the probe's setting or `memory.ceiling_gib`. It does not say that a bad number from the probe is not replaced by `memory.ceiling_gib` |
-| A pinned model has no known size, and a request names it while a job holds memory                  | That request, at once                                 | `'x' is pinned, but no space is held for it: …`, then the fix                                                                                                                                                                                    |
-| The budget is over, and a request names a pinned model that is not loaded while a job holds memory | That request, after the wait                          | `'x' is pinned, but the budget is over by N GiB, so its space is not free; …`, then the arithmetic. `by at least N GiB` when a term is unknown, with the known terms and then the unknown one                                                    |
-| A pinned name is on two rows of `/api/ps`                                                          | A job or load that fit when one row was counted       | The arithmetic only. `pinned` holds the largest row and `loaded` each further one. Both rows are in `GET /saxby/v1/reservations`                                                                                                                 |
-| A `size_gib` sits under another spelling of a model that is loaded, loading or pinned              | A job or load that fit at the backend's number        | The arithmetic only. The model counts at the `size_gib`, and its entry in `pinned` or `loaded` reads `"source": "size_gib"`. The other spelling is named only when the size is unknown                                                           |
-| The active embedder is also a catalog key, and the catalog's `size_gib` is the larger of the two   | A job or load that fit at the profile's `size_gib`    | The arithmetic only. `pinned` counts the larger, and the embedder's entry reads `"source": "size_gib"`                                                                                                                                           |
+| State                                                                                              | Turned away                                           | What the reason says                                                                                                                                                                                                                                                 |
+| -------------------------------------------------------------------------------------------------- | ----------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The ceiling handed over cannot be one                                                              | Every job, at once, and every load that is not pinned | `the memory ceiling is unknown: a ceiling of … bytes …; it came from …`, naming whichever gave the number, the probe's setting or `memory.ceiling_gib`. It does not say that a bad number from the probe is not replaced by `memory.ceiling_gib`; the boot line does |
+| A pinned model has no known size, and a request names it while a job holds memory                  | That request, at once                                 | `'x' is pinned, but no space is held for it: …`, then the fix                                                                                                                                                                                                        |
+| The budget is over, and a request names a pinned model that is not loaded while a job holds memory | That request, after the wait                          | `'x' is pinned, but the budget is over by N GiB, so its space is not free; …`, then the arithmetic. `by at least N GiB` when a term is unknown, with the known terms and then the unknown one                                                                        |
+| A pinned name is on two rows of `/api/ps`                                                          | A job or load that fit when one row was counted       | The arithmetic only. `pinned` holds the largest row and `loaded` each further one. Both rows are in `GET /saxby/v1/reservations`                                                                                                                                     |
+| A `size_gib` sits under another spelling of a model that is loaded, loading or pinned              | A job or load that fit at the backend's number        | The arithmetic only. The model counts at the `size_gib`, and its entry in `pinned` or `loaded` reads `"source": "size_gib"`. The other spelling is named only when the size is unknown                                                                               |
+| The active embedder is also a catalog key, and the catalog's `size_gib` is the larger of the two   | A job or load that fit at the profile's `size_gib`    | The arithmetic only. `pinned` counts the larger, and the embedder's entry reads `"source": "size_gib"`                                                                                                                                                               |
 
 The current budget, in bytes:
 
@@ -380,6 +441,10 @@ that names a model before it is sent to the backend:
 - **The model is pinned and the budget is over:** it waits like any
   other load. With `free` below 0, more is counted than fits, so
   some of the pinned model's space is in use by something else.
+- **The model is not pinned and the ceiling is unknown:** HTTP 503 at
+  once. Nothing says there is room, and waiting is not what fills the
+  gap. On Linux this is also what a request meets while an
+  `nvidia-smi` is stuck, with `memory.ceiling_gib` set or not.
 - **Otherwise:** sent once its size fits in `free`. Until then it
   waits, up to `memory.wait_timeout_s`, then gets HTTP 503.
 
@@ -469,6 +534,16 @@ ceiling at all nothing is called over. One overrun goes unseen that
 way. When the backend cannot say what is loaded, the loaded models
 are out of the sum for that poll, so an overrun that only they make
 is missed, and the load goes through.
+
+**On Linux a ceiling that can't be read does not end the wait
+either.** There one reading can fail where the last one worked, or a
+stuck `nvidia-smi` can keep Saxby from looking. The sum is then held
+to the last ceiling there was a number for: the smaller of
+`memory.ceiling_gib` and the last total measured. The reason calls it
+the "last known ceiling". This only ever makes a pinned model's load
+wait. No job and no other load is let in against it. With neither
+number, and on macOS whenever its ceiling is unknown, nothing is
+called over.
 
 A pinned model that is already loaded always passes, since it holds
 its memory.
@@ -796,8 +871,9 @@ exits 69, when:
 - saxbyd answers but has no broker (a saxbyd older than the CLI)
 
 `--no-broker` runs the job anyway. It prints a warning and still sets
-the PyTorch cap if it can measure the ceiling itself. The job is
-invisible to saxbyd: model loads will not wait for it.
+the PyTorch cap if it can measure the ceiling itself, or on Linux the
+RAM cap if it reads a shared-memory chip itself. The job is invisible
+to saxbyd: model loads will not wait for it.
 
 If saxbyd restarts while a job runs, the wrapper registers the job
 again on its next heartbeat. Should saxbyd refuse that, the wrapper
@@ -821,13 +897,25 @@ The whole section is optional. The broker is always on.
 | `margin_gib`           | `8`     | Kept free beyond every model and job                 |
 | `wait_timeout_s`       | `120`   | How long a job or model load waits for room          |
 | `heartbeat_interval_s` | `10`    | How often wrappers check in and dead jobs are reaped |
-| `ceiling_gib`          | none    | The ceiling, used only when it can't be measured     |
+| `ceiling_gib`          | none    | The ceiling when unmeasured; on Linux, a lower one   |
 
 **The margin** is room for what the budget cannot see: memory the
 kernel wires for itself, and a model whose real size has drifted from
 its last report. Every log row stores the wired memory the system
 observed beside the budget, so the margin can be tuned against
 evidence later.
+
+A margin at or above the ceiling leaves no room for any job. The
+default of 8 is sized for a large machine and does that to a GPU of
+8 GiB or less. saxbyd warns about it when it starts, and every
+refusal names the same setting:
+
+```
+⚠️  Jobs will be refused until this is fixed: memory.margin_gib (8.0 GiB) is at or above the memory ceiling (4.0 GiB), which leaves no room for any job; set memory.margin_gib below the ceiling
+```
+
+Saxby does not shrink the default for a small GPU. How much to hold
+back depends on what else uses that GPU, which Saxby cannot see.
 
 **The wait** is long enough for a short job ahead to finish. It
 applies to model loads too, so a client waits this long before it
@@ -836,14 +924,83 @@ gets a 503.
 **The heartbeat** sets how long a dead job's memory stays held: at
 most one interval.
 
-**`ceiling_gib`** fills in only when the probe cannot measure the
-ceiling. A measured ceiling always wins. Set it to the GPU's real
-maximum; a guess that is too high lets the broker overfill the GPU.
-It is checked like a measured ceiling: above 65,536 GiB it is not
-used, and every job is refused ([The budget](#the-budget)). It does
-not stand in for a number the probe got wrong. It is for a machine
-that cannot measure, and a probe that hands over a broken number is a
-fault to fix, not a gap to fill.
+**`ceiling_gib`** fills in when the probe cannot measure the ceiling.
+Set it to the GPU's real maximum; a guess that is too high lets the
+broker overfill the GPU. It is checked like a measured ceiling. Above
+65,536 GiB it is not used, and while nothing else gives a ceiling,
+every job is refused ([The budget](#the-budget)).
+
+**It does not stand in for a number the probe got wrong, on any
+platform.** It is for a machine that cannot measure. A probe that
+hands over a broken number, such as one that is infinite or below 0,
+is a fault to fix, not a gap to fill, so every job is refused. On
+Linux the smaller of the two counts, as the next part says, and a
+broken number is left out of that too: `ceiling_gib` is less than
+infinity, and it still does not count. The Linux probes check their
+own readings first. A card that reports `[N/A]`, or more than 1 TiB,
+is reported as having no ceiling at all, and for that `ceiling_gib`
+does stand in ([Platforms](#platforms)).
+
+**On Linux it can also lower a ceiling that was measured.** When both
+are known, the smaller one counts. So the config can bring a ceiling
+down, and can never raise one. The boot line names both numbers when
+they differ:
+
+```
+🧮 Memory broker: ceiling 3.0 GiB (memory.ceiling_gib at 3.0 GiB, below the 4.0 GiB from nvidia-smi memory.total), margin 0.5 GiB
+🧮 Memory broker: ceiling 4.0 GiB (nvidia-smi memory.total; memory.ceiling_gib is 24.0 GiB, and the config can only lower a measured ceiling), margin 0.5 GiB
+```
+
+The second line is what a machine sees if it set `ceiling_gib` before
+Saxby could read its card, and set it higher than the card. The
+card's own size counts from then on.
+
+**When a reading looks and gives no ceiling, `ceiling_gib` stands in
+for it.** That was always so, and it is the one case where the
+config's number counts with no measurement taken beside it. On Linux
+Saxby holds it down with the last total it measured. Once a card has
+been read, a later reading that fails counts the smaller of that
+total and `ceiling_gib`:
+
+```
+nvidia-smi memory.total as last read, 4.0 GiB, because /usr/bin/nvidia-smi gave no answer in 5 s, tried twice; memory.ceiling_gib is 24.0 GiB, and the config can only lower a measured ceiling
+```
+
+That kept total is never the ceiling by itself. With no
+`ceiling_gib`, a reading that fails is refused, whatever was read
+before. Because it only ever lowers what the config would give, one
+that has gone out of date cannot let in more. It is dropped by the
+next reading that measures, and when saxbyd stops. If the machine
+changes so that no reading measures any more, as when a second card
+is added, the config stays held to the old total until saxbyd
+restarts.
+
+**A reading that could not be made is never filled.** While an
+`nvidia-smi` is stuck, Saxby starts no other and does not look at the
+card. `ceiling_gib` does not stand in then, with a kept total or
+without one, and jobs are refused until that program is gone or
+saxbyd restarts. While a job holds memory, so is a request that has
+to load a model that is not pinned: it gets a 503 at once. The card
+may not be the one that was read before, and only a look can say.
+
+That leaves two cases where a `ceiling_gib` set above what the GPU
+holds counts for more than the GPU has. Both need a reading that
+looked and failed:
+
+1. **No reading has measured since saxbyd started.** There is no
+   total to hold the config down, so it counts as set.
+2. **The card was changed for a smaller one while saxbyd ran.** The
+   kept total is the old card's, so it holds the config down only to
+   that. A total that is too high holds nothing down.
+
+Both end at the next reading that measures. They are why
+`ceiling_gib` should never be above what the GPU holds.
+
+**On macOS a measured ceiling still wins**, and `ceiling_gib` only
+fills a gap. PyTorch's cap is a ratio of the measured number
+([The cap inside a job](#the-cap-inside-a-job)), so a ceiling lowered
+in the config would turn that cap off. Lower it with
+`saxby vram-guard-mac`, which changes the number macOS reports.
 
 ## The API
 
@@ -878,7 +1035,8 @@ while saxbyd waits.
 ```
 
 `ceiling_source` says where the ceiling came from; the PyTorch cap
-is set only when it is `iogpu.wired_limit_mb`.
+is set only when it is `iogpu.wired_limit_mb`, and the RAM cap on
+Linux only when it names a shared-memory chip's GTT.
 
 503, refused, with `error.code` `memory_unavailable` and the whole
 `budget`. 400 for a bad body or a pid that is not this user's.
@@ -988,24 +1146,246 @@ logs it but has no API for it, so the broker calls the ceiling
 unknown and uses `memory.ceiling_gib`; the boot line says so, and
 the PyTorch cap is then not set (see [The cap inside a job](#the-cap-inside-a-job)). Usage is wired pages from `vm_stat`.
 
-saxbyd may start exactly three programs, by absolute path, for this:
-`/bin/kill`, `/usr/sbin/sysctl` and `/usr/bin/vm_stat`. It may start
-nothing else.
+On macOS, saxbyd may start exactly three programs, by absolute path,
+for this: `/bin/kill`, `/usr/sbin/sysctl` and `/usr/bin/vm_stat`. It
+may start nothing else there.
 
-**Linux** is minimal. The probe reads `/proc/meminfo` for usage but
-reports no ceiling, because nothing there is one. A GPU card's memory
-is separate, and Strix Halo's GPU share is set at boot. **Set
-`memory.ceiling_gib` on Linux, or every job is refused.** saxbyd may
-start only `/usr/bin/kill` there. That path has not been run on Linux
-yet.
+**Linux is built, and has not run on real hardware.** Everything in
+this part was written from documentation and tested on a Mac against
+made-up readings. No NVIDIA card, no AMD chip and no `systemd-run`
+has been part of a test, and neither has `kill -0` on Linux
+([#36](https://github.com/saxby-tools/saxby/issues/36)). Until that
+run, take what Saxby reports on Linux as unchecked.
 
-Not built yet:
+When saxbyd starts, it looks at the machine once and picks what to
+read. A driver that loads later is read only after a restart. In
+between, Saxby does not keep a reading from the wrong device. Once
+the NVIDIA driver is loaded, a ceiling that came from an AMD device
+turns unknown, and the reason says to restart saxbyd. A machine that
+had neither says the same.
 
-- an NVIDIA probe reading `nvidia-smi`
-- an AMD probe reading the `amdgpu` sysfs files, including Strix
-  Halo's GTT size
-- a Linux limiter that runs the job in a `systemd-run --scope` with
-  `MemoryMax`
+| The machine has                                        | The ceiling                           | Read from             |
+| ------------------------------------------------------ | ------------------------------------- | --------------------- |
+| The NVIDIA driver and one card                         | The card's total memory               | `nvidia-smi`          |
+| One AMD card, on the `amdgpu` driver                   | Its VRAM                              | `mem_info_vram_total` |
+| One AMD shared-memory chip, such as Strix Halo         | Its GTT size, if no more than the RAM | `mem_info_gtt_total`  |
+| More than one NVIDIA card, or more than one AMD device | Unknown                               | —                     |
+| Anything else                                          | Unknown                               | —                     |
+
+**An unknown ceiling means every job is refused until you set
+`memory.ceiling_gib`.** The boot line and every refusal say why it is
+unknown. Two kinds can end without it. A reading that failed this
+once is read again at the next job, and its message says to try
+again, and to set `memory.ceiling_gib` if it keeps failing. A reading
+blocked by a stuck `nvidia-smi` is read again once that program is
+gone ([The budget](#the-budget)).
+
+**`memory.ceiling_gib` can lower a measured ceiling on Linux, and
+never raises one.** When a reading looks and gives no ceiling, it
+stands in, held to the last total that was measured. When a reading
+could not be made, nothing stands in ([Config](#config)).
+
+**NVIDIA** is checked first, and only when `/proc/driver/nvidia`
+exists, so a machine without the driver never starts `nvidia-smi`.
+saxbyd runs `/usr/bin/nvidia-smi` and reads each card's total and
+used memory. It runs that path and no other. If your system keeps
+`nvidia-smi` somewhere else, the ceiling is unknown and the reason
+names the path. A driver that is not loaded, a card that reports
+`[N/A]` and an `nvidia-smi` that gives no answer in five seconds are
+unknowns too, never zero. So is a total too large to be a card: more
+than 1 TiB, or a number too long to be held exactly, which is what a
+driver's mistake looks like. The total includes what the driver keeps
+for itself, so the margin has to cover that.
+
+**A slow or failed `nvidia-smi` is run a second time, and is
+stopped, not left to pile up.** A card woken from sleep may need
+longer than five seconds once, so one failure is not the end of a
+reading. Whether the second run then answers has not been measured
+yet. Two failures in a row are the end, and the reason then says
+"tried twice". A total from an earlier reading is never the ceiling
+by itself; Saxby keeps the last one only to hold `memory.ceiling_gib`
+down when a later reading fails ([Config](#config)).
+
+An `nvidia-smi` out of time is sent `SIGTERM`, then `SIGKILL` a
+second later. saxbyd runs one at a time: readings that overlap share
+it. A program stuck inside the driver can outlive `SIGKILL`. While it
+does, saxbyd starts no other and says so in the reason, the card is
+not read, and every job is refused, with `memory.ceiling_gib` set or
+not. While a job holds memory, a request that has to load a model
+that is not pinned is refused too, with a 503 at once. So a card that
+has dropped off the bus costs one stuck process, not one per job. At
+worst a reading takes about 14 seconds to give up, and saxbyd's start
+waits for the first one.
+
+**AMD** is read when there is no NVIDIA driver and a device under
+`/sys/class/drm` has AMD's vendor id. Saxby reads the `amdgpu`
+driver's `mem_info_*` files, so saxbyd starts no program for it. A
+GPU card's ceiling is its VRAM. On a shared-memory chip the VRAM
+figure is a small carve-out, and the GPU's real share is its GTT
+size, which kernel parameters set at boot, so the ceiling is the GTT.
+An AMD device on another driver has none of those files, so its
+ceiling is unknown and the reason names the missing file. **This
+probe has never run on AMD hardware**; it follows the kernel's
+description of those files.
+
+Some readings are refused as unknown, because a ceiling read too high
+is wrong with nothing to say so:
+
+- A VRAM total of 0. A zero does not say whether the device is a card
+  or a chip. Set `memory.ceiling_gib` there.
+- A card's VRAM of more than 1 TiB, or any number too long to be held
+  exactly.
+- A chip's GTT that is more than the machine's own RAM, `MemTotal` in
+  `/proc/meminfo`. GTT is system RAM, so a figure above the RAM is a
+  limit, not memory the GPU could hold. If `MemTotal` cannot be read,
+  the GTT cannot be checked and is not used.
+- A card whose vendor cannot be read. It might be a second AMD
+  device.
+
+**A GTT limit set above the machine's RAM reads as unknown.** Of the
+four, this is the one a real machine is most likely to meet. The
+usual cause is a kernel parameter, `ttm.pages_limit` or
+`amdgpu.gttsize`, set to the size on the box: 128 GiB on a machine
+sold as 128 GB, where Linux counts a little less as RAM. On some
+kernels the file then shows the limit as it was set, and Saxby
+refuses it. On others the driver holds a chip's GTT to the RAM, and
+the reading is used. The refusal gives both sizes. If you get it, set
+`memory.ceiling_gib`, or set the limit at or under `MemTotal`.
+
+The files do not say which kind a device is, so Saxby goes by size: a
+device with less than 1 GiB of VRAM is read as a shared-memory chip.
+That gets two cases wrong:
+
+- A chip whose firmware sets aside 1 GiB or more is read as a card,
+  and its ceiling is that carve-out: too low, never too high.
+  `memory.ceiling_gib` cannot raise it, because the config can only
+  lower a measured ceiling. A smaller carve-out in the firmware's
+  settings can. Its usage in the log is low as well: only what sits
+  in the carve-out is counted, and what the chip holds in GTT is left
+  out. `saxby reserve` takes it for a card too, and sets no RAM cap.
+- A card with less than 1 GiB of VRAM would be read as a chip, and
+  its ceiling would be too high. Set `memory.ceiling_gib` to the
+  card's size to lower it.
+
+**More than one card is an unknown.** The broker keeps one budget.
+The cards' sum is too much for a job that uses one card, and one
+card's size is too little for a backend that spreads a model across
+them, so Saxby reports neither and lists each card's size in the
+reason. Set `memory.ceiling_gib` to one card's size, the smaller if
+they differ, unless every job and model you run can use all of them.
+On a machine with an NVIDIA card and an AMD device, only the NVIDIA
+card is read.
+
+**With neither**, such as an Intel chip or no GPU, the probe reads
+`/proc/meminfo` for usage and reports no ceiling. If Saxby cannot
+read `/proc` or `/sys` at all, as in some containers, the reason says
+it could not look, not that there is no GPU.
+
+**Lower the margin for a card.** `memory.margin_gib` defaults to 8,
+sized for a large machine. A card of 8 GiB or less has no room left
+under it, and every job is refused as one that can never fit. saxbyd
+warns about that when it starts, and each refusal names the setting
+([Config](#config)). Set it to what else holds memory on the card:
+the driver, the desktop, a browser. The budget cannot see those, and
+the `used_gib` column in [the log](#the-log) shows what the card held
+at each decision.
+
+Usage, logged beside every decision, is the card's used memory with
+NVIDIA, VRAM used with an AMD card, and VRAM plus GTT used with a
+shared-memory chip. With more than one card it is their sum.
+
+On Linux, saxbyd may start two programs, by absolute path:
+`/usr/bin/kill` and `/usr/bin/nvidia-smi`. It may start nothing else
+there.
+
+### The cap on Linux
+
+**Nothing caps what a job holds on a GPU card on Linux.** The ledger
+keeps the reservation: it decides whether the job may start. Once the
+job runs, Saxby does not stop it from growing on the card. The job is
+handed its size in `SAXBY_RESERVED_BYTES`, in whole bytes, and a job
+that can cap itself should use it
+([The cap inside a job](#the-cap-inside-a-job)).
+
+On a machine with a card, `saxby reserve` says so in one line and
+runs the job as it is:
+
+```
+⚠️  saxby reserve: systemd-run RAM cap not set: the ceiling came from nvidia-smi memory.total, and the RAM cap is set only when the ceiling was read from a shared-memory chip, where GPU memory is system RAM; nothing caps what the job holds on a GPU card.
+```
+
+**Only a shared-memory chip gets a cap, and it is a cap on system
+RAM.** There `saxby reserve` starts the job like this:
+
+```
+/usr/bin/systemd-run --user --scope --property=MemoryMax=<bytes> --property=MemorySwapMax=0 -- <command>
+```
+
+`MemoryMax` is a cgroup limit on system RAM, set to the reservation's
+size in bytes. That size is a number you chose for GPU memory. On a
+chip such as Strix Halo, GPU memory is system RAM, so it is the right
+number. On a machine with a card it is the wrong one. A job that
+reserves 3 GiB on a 4 GiB card can hold more than 3 GiB of RAM while
+doing nothing wrong, and the cap would slow it or stop it. It would
+also cap nothing on the card, whose memory is not counted against the
+job's cgroup. So Saxby sets no RAM cap there. An earlier draft set it
+on every Linux machine; this was changed on Dec. 25, 2026, before any
+release.
+
+Saxby knows the machine by where the ceiling came from. The cap is
+set when the ceiling was read from a chip's GTT, and stays set when
+`memory.ceiling_gib` lowers that ceiling. It is not set when the
+ceiling came from the config alone, as for a chip whose GTT limit is
+above the machine's RAM: nothing was read from the chip then. To get
+the cap on such a chip, set the GTT limit at or under `MemTotal`, so
+that Saxby reads the ceiling from the chip.
+
+Even on a chip, do not rely on the cap for GPU memory. Whether a
+chip's GPU memory is counted against the job's cgroup depends on the
+kernel and the driver, and this has not been checked on a real chip.
+What the cap does hold is the job's own RAM.
+
+**`MemorySwapMax=0` keeps the cap from being dodged through swap.**
+With `MemoryMax` alone and swap on, the kernel moves a job at its cap
+out to swap, and the job slows down and keeps growing there. With no
+swap allowed, a job at its cap is stopped by the kernel's
+out-of-memory killer. A job that would have got by on a little swap
+is stopped too.
+
+The cap is set only when all of these hold. Otherwise
+`saxby reserve` says which one failed and runs the job without the
+cap, still under its reservation:
+
+- The ceiling was read from a shared-memory chip, as above.
+- `/usr/bin/systemd-run` exists.
+- A systemd user manager is running: `XDG_RUNTIME_DIR` is set and
+  holds the manager's socket.
+- The memory controller is handed to that manager, which needs the
+  unified (v2) cgroup hierarchy. Without it systemd would make the
+  scope and the kernel would enforce nothing. This must list
+  `memory`:
+
+```bash
+cat /sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/cgroup.controllers
+```
+
+With `--scope`, `systemd-run` does not start the job as a child. It
+becomes the job. So the process `saxby reserve` holds, and saxbyd
+checks with `kill -0`, is the job itself, and its exit code and
+signals pass straight through, as on macOS. Where the cap is set,
+four things differ:
+
+- A command that cannot be started is reported by `systemd-run` with
+  its own exit code, not 127.
+- `systemd-run` itself can fail after the checks above pass, when the
+  user manager will not make the scope. The job then never runs, and
+  `saxby reserve` exits with `systemd-run`'s code, which reads as the
+  job's own. Only `systemd-run`'s message on stderr tells them apart.
+- `systemd-run` prints the scope's name before the job starts.
+- The scope belongs to your systemd user manager, which stops when
+  you log out of your last session. A job still running then is
+  stopped with it, unless lingering is on for your user
+  (`loginctl enable-linger`), as for [the service](services.md).
 
 There is no MLX cap to build: MLX takes its limit from a call, not
 the environment, so an MLX job sets it from `SAXBY_RESERVED_BYTES`
@@ -1114,8 +1494,10 @@ the environment, so an MLX job sets it from `SAXBY_RESERVED_BYTES`
 - **Waiters are not in line.** Each waiting job or load checks again
   once a second. A big job can be passed by smaller ones that fit
   sooner. [Issue #35](https://github.com/saxby-tools/saxby/issues/35).
-- **Linux is minimal**, as described under Platforms.
-  [Issue #36](https://github.com/saxby-tools/saxby/issues/36).
+- **Linux has not run on real hardware**, and nothing there caps
+  what a job holds on a GPU card, as described under Platforms. A
+  job on a card caps itself from `SAXBY_RESERVED_BYTES`, or not at
+  all. [Issue #36](https://github.com/saxby-tools/saxby/issues/36).
 - **Instances do not share a ledger.** Each instance's broker is its
   own, so a job reserved through the dev instance is invisible to the
   default instance's gate. Reserve through the instance your clients
