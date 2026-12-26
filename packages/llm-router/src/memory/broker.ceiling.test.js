@@ -74,10 +74,11 @@ function harness(options) {
             },
         },
         probe: probe ?? fixtureProbe,
-        //  A backend with nothing loaded, which names no runner.
+        //  A backend with nothing loaded unless the test says so,
+        //  which names no runner.
         backend: {
             canonicalName: (name) => name,
-            fetchResidency: () => Promise.resolve([]),
+            fetchResidency: () => Promise.resolve(options.loaded ?? []),
         },
         upstreamUrl: "http://ollama.test",
         isAlive: () => Promise.resolve(true),
@@ -549,6 +550,66 @@ Deno.test("broker — stuck with no config, nothing is admitted", async () => {
 
     assertEquals(got.admitted, false);
     assertStringIncludes(got.reason, "cannot be read until a stuck program");
+});
+
+//  ---------------------------------------------------------------------
+//  A chat request, while nvidia-smi is stuck
+//  ---------------------------------------------------------------------
+//  The cost of never filling a blocked reading is not the jobs' alone.
+//  docs/memory-broker.md says what a request meets.
+
+const CHAT = "fixture-chat:1b";
+
+const CHAT_CATALOG = { [CHAT]: { size_gib: 1 } };
+
+function loadChat(broker) {
+    return broker.gateLoad(CHAT, { requestId: "req_chat" });
+}
+
+Deno.test("broker — stuck beside a job, a chat load is refused", async () => {
+    //  A 1 GiB job is let in while the card answers. Then nvidia-smi
+    //  sticks. The config is right for the card, and does not help.
+    const { broker, later, sleeps } = harness({
+        catalog: CHAT_CATALOG,
+        probe: nvidiaProbe([ANSWERED, GOT_STUCK, NOT_STARTED]),
+        memory: { ceiling_gib: 4 },
+    });
+
+    assertEquals((await reserve(broker, 1)).admitted, true);
+
+    later();
+
+    const got = await loadChat(broker);
+
+    assertEquals(got.admitted, false);
+    assertEquals(got.code, "memory_unavailable");
+    assertStringIncludes(got.reason, `loading '${CHAT}' needs a budget`);
+    assertStringIncludes(got.reason, "cannot be read until a stuck program");
+
+    //  At once, not after the wait.
+    assertEquals(sleeps, []);
+});
+
+Deno.test("broker — stuck, a loaded model and an idle box pass", async () => {
+    const stuck = () => nvidiaProbe([ANSWERED, GOT_STUCK, NOT_STARTED]);
+
+    //  Loaded already: nothing to judge.
+    const busy = harness({
+        catalog: CHAT_CATALOG,
+        loaded: [{ name: CHAT, bytes: gibToBytes(1) }],
+        probe: stuck(),
+    });
+
+    assertEquals((await reserve(busy.broker, 1)).admitted, true);
+    busy.later();
+    assertEquals((await loadChat(busy.broker)).admitted, true);
+
+    //  No job holds memory: nothing is checked.
+    const idle = harness({ catalog: CHAT_CATALOG, probe: stuck() });
+
+    await idle.broker.snapshot();
+    idle.later();
+    assertEquals((await loadChat(idle.broker)).admitted, true);
 });
 
 //  ---------------------------------------------------------------------
