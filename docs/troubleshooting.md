@@ -76,7 +76,9 @@ a field anywhere else, each is an unknown field like any other.
 A key in `client_routes` or `client_defaults` must be a signature a
 client could have. `/saxby/v1/explain` shows the signature Saxby
 reads for a client; see
-[Requests go to the wrong model](#requests-go-to-the-wrong-model).
+[Requests go to the wrong model](#requests-go-to-the-wrong-model). A
+`client_names` key that breaks the same rule does not stop the boot;
+see [A client name no client can have](#a-client-name-no-client-can-have).
 
 ### The port is taken
 
@@ -128,6 +130,31 @@ working; if the entry carried a `size_gib`, move that to the profile.
 The warning is printed at every boot, and each time a saved config is
 applied, until the entry is gone. Saxby still runs.
 
+### A client name no client can have
+
+```
+⚠️  client_names.OpenClaw: a client signature holds only lowercase letters, digits, '_', '.' and '-', such as 'leantype'. No client matches this key, so its name is never used and the log shows the client's own signature. Write the key as the signature, or take the entry out.
+```
+
+A `client_names` key is matched against a client's signature, and a
+signature is lowercase: `OpenClaw/2026.6.11` in a `User-Agent` is
+`openclaw`. So the name under `"OpenClaw"` is never used. Write the
+key as the signature. `/saxby/v1/explain` shows the signature Saxby
+reads for a client, and the `client_signature` column of the decision
+log holds it for every past request.
+
+A key can break a second rule, about how it starts and ends, and the
+warning then says so:
+
+```
+⚠️  client_names.-agent: no client has this signature: none starts with '-', and only one that starts with a letter ends with '-'. No client matches this key, so its name is never used and the log shows the client's own signature. Write the key as the signature, or take the entry out.
+```
+
+The warning is printed at every boot, and each time a saved config is
+applied, until the key is fixed or gone. Saxby still runs. The same
+key in `client_routes` or `client_defaults` is an error, since a
+route or a default that never applies is not harmless.
+
 ### Tier 3 is off
 
 ```
@@ -147,9 +174,47 @@ ollama pull bge-m3
 The profile's `dim` does not match the model. Set it to the number
 the message reports.
 
+```
+⚠️  No persona exemplars configured; Tier 3 has nothing to match against.
+```
+
+No persona in the config has an `exemplars` entry. Add some; see
+[Configuration](configuration.md).
+
+```
+⚠️  Tier 3 needs the decision log for its vector cache; semantic routing disabled.
+```
+
+The decision log could not be opened, and Tier 3 keeps its vectors in
+it. When saxbyd started it printed `Decision log unavailable,
+continuing without it`, with the cause.
+
 Routing keeps working on Tiers 1 and 2 either way. A fix in the
 config applies when you save it. After a fix outside the config, such
 as pulling the model, restart.
+
+A request that falls to the global default while Tier 3 is off says
+so in `abstentions`, on `/saxby/v1/explain` and in the decision log.
+It gives one of two reasons:
+
+| Reason                                                                                  | Means                                          |
+| --------------------------------------------------------------------------------------- | ---------------------------------------------- |
+| `semantic not configured`                                                               | The config has no `semantic` block             |
+| `semantic configured but not running; see saxbyd's output from boot or the last reload` | The config asks for Tier 3 and none is running |
+
+The second reason does not say why. One of the warnings above was
+printed when saxbyd started, or when it last reloaded the config, and
+that output is the only place that says which. Under a service it is
+in the log; see [Services](services.md).
+
+`saxby probe` prints the same reason on each such row:
+
+```
+hello there                               tier fallback  (no score — Tier 3 is off: semantic not configured)
+```
+
+Through v0.9.10 both cases recorded `semantic not configured`, so an
+older row with that reason may be either one.
 
 ### A warning about request.signal
 
@@ -250,6 +315,18 @@ No model in this Saxby catalog fits a request of about 1500000 tokens. The large
 The whole conversation is bigger than any model's `max_context`.
 Start a new conversation, or have the client trim history.
 
+The message can end with one more sentence:
+
+```
+A model's own system_prefix is counted with the request, which makes it about 160 tokens for 'small-model'.
+```
+
+That model had room for the request and not for its own
+`system_prefix` as well, which is sent with every request to it.
+Shorten the prefix, or add a model with a larger window to the
+catalog. See
+[Fitting the context window](routing.md#fitting-the-context-window).
+
 ### 400, only a model kept out of routing has room
 
 ```
@@ -263,6 +340,10 @@ that name it. Ask for it by name, as `saxby/<model>`. To let routing
 use it, give it a tag or make it a default; see
 [The catalog](configuration.md#the-catalog).
 
+This message can end with the same sentence about a `system_prefix`
+as the one above, and it means the same: the model it names had room
+for the request and not for its own prefix as well.
+
 ### 400, a client route's model cannot take it
 
 ```
@@ -272,7 +353,9 @@ The client route client_routes.leantype sends this client to 'phi4-mini:latest' 
 The client has a `client_routes` entry, so one model is its only
 candidate. That model is too small for the request, or it does not
 claim `TAG_VISION` or `TAG_AUDIO` for an image or audio the request
-carries. Saxby refuses instead of moving the request to another
+carries. The size counts that model's own `system_prefix`, and the
+message then reads "about 7600 tokens with that model's
+system_prefix". Saxby refuses instead of moving the request to another
 model. Point the entry at a model that can take what this client
 sends, or remove it and the request is routed by its content. The
 code is `unmet_requirement`, as for the three above. See
@@ -653,6 +736,28 @@ the machine does not use systemd, or `PATH` does not reach it. On
 Linux, Saxby installs a `systemd --user` unit and nothing else.
 Without systemd, start `saxbyd` with whatever starts programs on that
 machine. In a container, see [Docker](docker.md).
+
+```
+❌ "/home/you/it's here/saxbyd" cannot run as a systemd service: its path holds an apostrophe.
+   systemd does not start a program whose path holds a quote, an apostrophe, a backslash or a control character, such as a tab or a line break.
+   Link or move the program to a path with none of them, and pass that path with --bin.
+```
+
+Linux only. The path to `saxbyd` holds a character systemd will not
+have in the path of a program it runs, however the unit file is
+written. So install stops before it writes one. The first line names
+the character it found. The path is printed the way JSON writes text,
+so a tab shows as `\t` and a line break as `\n`.
+
+Give systemd a path without the character. A link is enough:
+
+```bash
+ln -s "/home/you/it's here/saxbyd" ~/.local/bin/saxbyd
+saxby service install --bin ~/.local/bin/saxbyd
+```
+
+The same characters in `XDG_CONFIG_HOME` are fine.
+[Services](services.md) has the reasons.
 
 ```
 ❌ No service manager is supported on windows.

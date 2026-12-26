@@ -432,6 +432,83 @@ Deno.test("embedder — a save that is not applied names nothing", async () => {
 });
 
 //  =====================================================================
+//  A client_names key no client can have
+//  =====================================================================
+//  The second warning that takes this path. A friendly name under a
+//  key such as "OpenClaw" is never used, since a signature is
+//  lowercase. The file is applied all the same: a name that never
+//  applied is harmless, and refusing it would stop a deploy that ran
+//  before the check existed.
+
+const DEAD_NAME = { client_names: { OpenClaw: "my-agent" } };
+const LIVE_NAME = { client_names: { openclaw: "my-agent" } };
+
+Deno.test("client name — a key no client can have is named at boot", () => {
+    const h = harness({ config: testConfig(DEAD_NAME) });
+
+    assertEquals(h.warned.length, 1);
+    assert(h.warned[0].startsWith("⚠️  client_names.OpenClaw: "));
+    assertStringIncludes(h.warned[0], "only lowercase letters");
+    assertStringIncludes(h.warned[0], "its name is never used");
+});
+
+Deno.test("client name — a key a client can have boots with no word", () => {
+    const h = harness({ config: testConfig(LIVE_NAME) });
+
+    assertEquals(h.warned, []);
+});
+
+Deno.test("client name — a save adding one is applied and named", async () => {
+    const h = harness();
+
+    h.save(testConfig(DEAD_NAME));
+
+    const got = await h.reloader.reload();
+
+    //  Named, not refused: the edit is the running config.
+    assertEquals(got.outcome, RELOAD_APPLIED);
+    assertEquals(h.reloader.current().config.client_names, {
+        OpenClaw: "my-agent",
+    });
+
+    assertEquals(h.warned.length, 1);
+    assertStringIncludes(h.warned[0], "client_names.OpenClaw");
+});
+
+Deno.test("client name — each applied reload names it again", async () => {
+    const h = harness({ config: testConfig(DEAD_NAME) });
+
+    //  An edit that has nothing to do with client_names.
+    h.save(testConfig({ ...DEAD_NAME, log_prompts: true }));
+
+    await h.reloader.reload();
+
+    assertEquals(h.warned.length, 2);
+    assertStringIncludes(h.warned[1], "client_names.OpenClaw");
+});
+
+Deno.test("client name — the key written as a signature ends it", async () => {
+    const h = harness({ config: testConfig(DEAD_NAME) });
+
+    h.save(testConfig(LIVE_NAME));
+
+    const got = await h.reloader.reload();
+
+    assertEquals(got.outcome, RELOAD_APPLIED);
+    assertEquals(h.warned.length, 1);
+});
+
+Deno.test("client name — it is named beside an embedder, not for it", () => {
+    const h = harness({
+        config: testConfig({ ...EMBEDDER_IN_CATALOG, ...DEAD_NAME }),
+    });
+
+    assertEquals(h.warned.length, 2);
+    assertStringIncludes(h.warned[0], "Catalog model 'bge-m3'");
+    assertStringIncludes(h.warned[1], "client_names.OpenClaw");
+});
+
+//  =====================================================================
 //  Tier 3
 //  =====================================================================
 

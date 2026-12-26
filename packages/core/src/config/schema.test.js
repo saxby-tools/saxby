@@ -1,6 +1,7 @@
 import { assert, assertEquals, assertThrows } from "@std/assert";
 import {
     describeCatalogEmbedders,
+    describeDeadClientNames,
     hostTimeZone,
     validateConfig,
 } from "./schema.js";
@@ -448,7 +449,9 @@ Deno.test("config — a proxy with no host is refused", () => {
 //  A key in client_defaults or client_routes is a signature as the
 //  router's log/client.js spells one. The check takes every shape a
 //  header can give and no other, and says which rule a key broke: a
-//  key starting with a digit was once refused as "not lowercase".
+//  key starting with a digit was once refused as "not lowercase". A
+//  client_names key is held to the same rule by a warning ("Client
+//  names", below).
 
 const SIGNATURE_CHARACTERS = "a client signature holds only lowercase " +
     "letters, digits, '_', '.' and '-'";
@@ -516,6 +519,127 @@ Deno.test("config — a wrong character is refused for that alone", () => {
         assert(message.includes(SIGNATURE_CHARACTERS), key);
         assert(!message.includes(SIGNATURE_ENDS), key);
     }
+});
+
+//  =====================================================================
+//  Client names
+//  =====================================================================
+//  A friendly name is looked up by signature. Under a key no client
+//  can have it is never used, and the log goes on showing the
+//  signature. Through v0.9.10 such a key passed with nothing said.
+//  It still passes: a name that never applied is harmless, and a
+//  config that ran before an upgrade must run after it. It is warned
+//  about, by the rule that refuses the same key in the two maps
+//  above, where a route or a default that never applies is not
+//  harmless.
+
+const NEVER_USED = "No client matches this key, so its name is never " +
+    "used and the log shows the client's own signature. Write the key " +
+    "as the signature, or take the entry out.";
+
+function namesConfig(names) {
+    return validateConfig(config({ client_names: names }));
+}
+
+Deno.test("config — no client is renamed unless one is set", () => {
+    const parsed = validateConfig(config());
+
+    assertEquals(parsed.client_names, {});
+    assertEquals(describeDeadClientNames(parsed), []);
+});
+
+Deno.test("config — every shape a signature takes may be named", () => {
+    for (const key of SIGNATURES) {
+        const parsed = namesConfig({ [key]: "friendly" });
+
+        assertEquals(parsed.client_names, { [key]: "friendly" });
+        assertEquals(describeDeadClientNames(parsed), [], key);
+    }
+});
+
+Deno.test("config — a name no client can have still loads", () => {
+    //  Refusing it would stop a deploy over a label in the log.
+    for (const key of ["OpenClaw", "open claw", "", ...NEVER_SIGNATURES]) {
+        const parsed = namesConfig({ [key]: "my-agent" });
+
+        assertEquals(parsed.client_names, { [key]: "my-agent" });
+    }
+});
+
+Deno.test("config — a name no client can match is warned of", () => {
+    for (const key of ["OpenClaw", "OpenClaw/2026.6.11", "open claw", ""]) {
+        const parsed = namesConfig({ [key]: "my-agent" });
+
+        assertEquals(describeDeadClientNames(parsed), [
+            `client_names.${key}: ${SIGNATURE_CHARACTERS}, such as ` +
+            `'leantype'. ${NEVER_USED}`,
+        ]);
+    }
+});
+
+Deno.test("config — a name in a shape no header gives is warned of", () => {
+    for (const key of NEVER_SIGNATURES) {
+        const warnings = describeDeadClientNames(
+            namesConfig({ [key]: "my-agent" }),
+        );
+
+        assertEquals(warnings.length, 1, key);
+
+        assert(
+            warnings[0].startsWith(`client_names.${key}: ${SIGNATURE_ENDS}`),
+            `${key}: ${warnings[0]}`,
+        );
+
+        //  Its characters are fine, and the warning must not say
+        //  otherwise.
+        assert(!warnings[0].includes(SIGNATURE_CHARACTERS), key);
+        assert(warnings[0].endsWith(NEVER_USED), key);
+    }
+});
+
+Deno.test("config — each dead name is warned of, and no live one", () => {
+    const warnings = describeDeadClientNames(namesConfig({
+        "python-httpx": "my-script",
+        OpenClaw: "my-agent",
+        openclaw: "OpenClaw",
+        "-lead": "nobody",
+    }));
+
+    assertEquals(warnings.length, 2);
+    assert(warnings[0].startsWith("client_names.OpenClaw: "));
+    assert(warnings[1].startsWith("client_names.-lead: "));
+});
+
+Deno.test("config — the friendly name itself is not a signature", () => {
+    //  Only the key is matched against a client. The value is what
+    //  the log shows, in whatever case its author likes.
+    const parsed = namesConfig({ openclaw: "OpenClaw (work laptop)" });
+
+    assertEquals(parsed.client_names.openclaw, "OpenClaw (work laptop)");
+    assertEquals(describeDeadClientNames(parsed), []);
+});
+
+Deno.test("config — the same key is still refused where it routes", () => {
+    //  A dead route or default is not harmless, so those two maps
+    //  refuse what client_names is only warned about.
+    const routes = messageFor(config({
+        client_routes: { OpenClaw: "model-a" },
+    }));
+
+    const defaults = messageFor(config({
+        client_defaults: { OpenClaw: { reasoning_effort: "none" } },
+    }));
+
+    assert(routes.includes(`client_routes.OpenClaw: ${SIGNATURE_CHARACTERS}`));
+    assert(
+        defaults.includes(`client_defaults.OpenClaw: ${SIGNATURE_CHARACTERS}`),
+    );
+});
+
+Deno.test("config — a config with no client_names warns of none", () => {
+    //  saxbyd's reloader is handed configs in tests that were never
+    //  through validateConfig, and so hold no default.
+    assertEquals(describeDeadClientNames(config()), []);
 });
 
 //  =====================================================================

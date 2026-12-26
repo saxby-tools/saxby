@@ -412,6 +412,76 @@ Deno.test("explain — the estimate holds the system_prefix", async () => {
     );
 });
 
+//  The fit check charges each candidate its own prefix, and explain
+//  has to report the decision the chat route would make with it. A
+//  window of exactly the estimate takes the request. One token less,
+//  and the model's own prefix is what no longer fits: explain names
+//  the larger model and the skip, at the size that was weighed.
+//  Through v0.9.10 it reported the small model for a request that
+//  overflowed it. A client route to that model is refused, with the
+//  size and the prefix in the sentence a client would read.
+Deno.test("explain — the fit check weighs the system_prefix", async () => {
+    const prefix = "Be brief. ".repeat(40);
+    const prefixTokens = Math.ceil(prefix.length / CHARS_PER_TOKEN_PROSE);
+    const needed = HELLO_TOKENS + prefixTokens;
+    const curl = { "User-Agent": "curl/8.7.1" };
+
+    function prefixed(maxContext, overrides = {}) {
+        return weightConfig({
+            catalog: {
+                "small-model": {
+                    name: "small-model",
+                    max_context: maxContext,
+                    system_prefix: prefix,
+                },
+                "large-model": { name: "large-model", max_context: 32768 },
+            },
+            ...overrides,
+        });
+    }
+
+    const fits = await explain(app(prefixed(needed)), curl, {
+        messages: HELLO,
+    });
+
+    assertEquals(fits.decision.selected_model, "small-model");
+    assertEquals(fits.skipped, []);
+    assertEquals(fits.evidence.metrics.estimatedTokens, needed);
+
+    const over = await explain(app(prefixed(needed - 1)), curl, {
+        messages: HELLO,
+    });
+
+    assertEquals(over.decision.selected_model, "large-model");
+    assertEquals(over.decision.exhausted, true);
+    assertEquals(over.skipped, [{
+        modelId: "small-model",
+        reason: `context ${needed - 1} < needed ${needed}`,
+    }]);
+
+    //  The model it names has no prefix, so the estimate holds none.
+    assertEquals(over.evidence.metrics.estimatedTokens, HELLO_TOKENS);
+
+    const routed = prefixed(needed - 1, {
+        client_routes: { grammarcheck: "small-model" },
+    });
+
+    const refused = await explain(
+        app(routed),
+        { "User-Agent": CHECKER },
+        { messages: HELLO },
+    );
+
+    assertEquals(refused.decision.tier, "refused");
+    assertEquals(refused.decision.selected_model, null);
+    assertStringIncludes(
+        refused.decision.refusal,
+        `This request is about ${needed} tokens with that model's ` +
+            `system_prefix, and that model's context window is ` +
+            `${needed - 1}.`,
+    );
+});
+
 //  explain sizes the note and adds nothing: the prompt it reports is
 //  the one the client sent.
 Deno.test("explain — the prompt it reports carries no note", async () => {

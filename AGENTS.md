@@ -190,8 +190,9 @@ turn, and an earlier turn that goes upstream in a new order discards
 the backend's prefix cache from that message on. The move runs LAST,
 after the `/command` strip, `system_prefix` and the time note,
 because the note on a message that is audio alone is a new text part
-at the front. Text parts keep their own order, so the prompt hash,
-the conversation key and `message_seen` do not change. The row
+at the front. Text parts keep their own order, and the time note's
+hash of a message sorts its other parts, so the prompt hash, the
+conversation key and `message_seen` do not change. The row
 stores a count, `audio_moved`, and nothing from a message: 0 is
 nothing moved, NULL a row older than the column. Two known costs:
 one audio model was measured, and a message that puts text between

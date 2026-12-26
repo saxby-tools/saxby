@@ -239,6 +239,32 @@ needed, that model's window and the route's name. It does not move
 the request to a bigger model: the route says where this client's
 requests go, and a quiet move would undo it without anyone seeing.
 
+A model's own `system_prefix` counts against its own window. It is
+sent with every request to that model and to no other, so Saxby adds
+it model by model: each candidate is weighed as the request plus its
+own prefix. A model that has room for the request and not for its
+prefix as well is skipped like any other, and the reason gives the
+size it was weighed at:
+
+```
+context 150 < needed 160
+```
+
+The last resort and a client route are held to the same sum. A
+refusal names the request's size without any prefix, since the
+models it turned down each have their own. If a prefix is what ruled
+a model out, the refusal ends by naming that model and its size:
+
+```
+No model in this Saxby catalog fits a request of about 60 tokens. The largest context window in the catalog is 150. A model's own system_prefix is counted with the request, which makes it about 160 tokens for 'small-model'.
+```
+
+A client route has one model, so its refusal gives the one size,
+prefix included, and says so: "This request is about 160 tokens with
+that model's system_prefix, and that model's context window is 150."
+Through v0.9.10 the check left the prefix out, and a request within a
+prefix's length of a model's window was sent to that model.
+
 The estimate reads three things in the request: the text of every
 message, the `tools` array, and the name and arguments of every tool
 call. Then it adds what Saxby itself will add before the request is
@@ -248,11 +274,12 @@ sent:
   one note for each user message, and the line it puts in the system
   prompt. That is about 100 tokens on a request with one user
   message, and about 15 more for each further one. The note is sized
-  before a model is picked, so the fit check weighs it.
-- The picked model's `system_prefix`. It is added once a model is
-  picked, so it is in the logged estimate but **the fit check does
-  not weigh it**. A request within a prefix's length of a model's
-  window can still be sent to that model.
+  before a model is picked, so the fit check weighs it for every
+  candidate.
+- A model's `system_prefix`, at four characters per token. The fit
+  check adds each candidate's own, as said above. The logged estimate
+  holds the prefix of the model that was picked, so for that model it
+  is the size the check weighed.
 
 Nothing else adds to it:
 
@@ -296,6 +323,42 @@ the order that failed. The result was the same straight to Ollama's
 this change, when it passed the parts on in the client's order.
 Ollama's own `/api/chat` put the clip first by itself and transcribed
 it.
+
+It was measured again on Dec. 25, 2026, with the move in place. The
+backend was Ollama build `0.40.26+saxby.421d5fe9`, a newer patched
+build; stock Ollama was not tested this time either. The model was
+the same Voxtral Mini 3B, at `Q4_K_M`. Twenty clips of one spoken
+sentence each, 9 to 11 words and 2.8 to 3.6 seconds long, were sent
+as a stock client sends them: the text "Transcribe this audio.", then
+the clip. Every request was non-streaming, at temperature 0, one at a
+time, with the reply capped at 64 tokens. A reply passed when it held
+at least 90% of the sentence's words, a rule fixed before the first
+request.
+
+| The same 20 messages, text then audio | Prompt tokens | Passed   |
+| ------------------------------------- | ------------- | -------- |
+| through Saxby, which moved each clip  | 393           | 18 of 20 |
+| straight to `/v1/chat/completions`    | 392           | 0 of 20  |
+
+All 20 replies to the direct requests said the model could not
+transcribe audio. A second pass through Saxby scored 17 of 20. In
+both passes the model used the words of every clip, and the misses
+were replies that answered or reworded the sentence instead of
+writing it down.
+
+The same run checked a message that is a clip and nothing else with
+the [time note](configuration.md#message-prefix) on. The clip then
+goes out ahead of a text part that holds only the note, an order that
+had not been measured. Twenty spoken questions, each 1.5 to 2.4
+seconds, were answered 19 times of 20 with the note on and 19 of 20
+with it off, and both missed the same clip. A message that holds text
+and a clip did worse with the note on; see
+[Message prefix](configuration.md#message-prefix).
+
+The limits of that run: the speech was synthetic, one clean voice in
+English, every clip under four seconds; one model; and one run for
+each case. The one repeat moved a count by one, so read each count as
+give or take one.
 
 How it works:
 
@@ -447,6 +510,11 @@ could not score the prompt, as when the embedder is down or the
 prompt is empty; or the row's tier is `refused`, even if Tier 3 had
 scored the prompt first.
 
+`prompt_tokens` and `completion_tokens` are NULL when the backend
+sent no count, and when what it sent is not a whole number, zero or
+more. Saxby stores the backend's count or nothing. It does not round
+a fraction or read a number out of a string.
+
 A request for `saxby/<model>`, or for any other model by name, is not
 routed, so nothing in it is measured. Its row, tier `bypass` or
 `raw`, holds zeros and empty values in every column above, except the
@@ -499,7 +567,12 @@ leaves no such row.
 So a stopped row's estimate still counts the time note, and the
 picked model's `system_prefix` when a model was picked, though the
 row says neither was added. It is the size the request would have
-gone out at, and the number a refusal for size names.
+gone out at. A refused row has no picked model, so its estimate holds
+no prefix. That is the size a refusal names for the request. The one
+exception is a client route to a model with a `system_prefix`: its
+refusal names the size with the prefix, and the row's `skipped`
+column holds that number while `est_tokens` holds the request
+without it.
 
 ### Checking the estimate
 

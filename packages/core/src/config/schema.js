@@ -154,7 +154,8 @@ function hasSignatureEnds(key) {
     return SIGNATURE_FROM_TITLE.test(key);
 }
 
-//  A key of client_defaults or client_routes.
+//  A key of client_defaults or client_routes. A client_names key is
+//  held to the same rule, as a warning (describeDeadClientNames).
 const ClientSignatureSchema = v.pipe(
     v.string(),
     v.regex(
@@ -432,6 +433,12 @@ export const SaxbyConfigSchema = v.strictObject({
     //  backend that meters per user can be given them. One switch for
     //  every route that forwards to the backend.
     forward_user_headers: v.optional(v.boolean(), false),
+    //  Keyed by client signature. The name is what the decision log
+    //  shows for that client. Any key is taken: under one no client
+    //  can have, the name is never used, which is warned about and
+    //  not refused (describeDeadClientNames). A dead key in the two
+    //  maps below is refused, since a route or a default that never
+    //  applies is not harmless.
     client_names: v.optional(v.record(v.string(), v.string()), {}),
     //  Keyed by client signature, as client_names is. A client that
     //  cannot be told to send a field itself, such as a phone
@@ -654,8 +661,22 @@ function describeIssue(issue) {
 
 /**
  * Validates a raw config object against schema and integrity rules.
- * Prints nothing; throws one Error listing every problem, one per
+ * Prints nothing; throws one Error with its problems listed, one per
  * line, for the loader to attach the file path to.
+ *
+ * It is not always the whole list. The checks run in three rounds,
+ * and a round that finds a problem throws before the next one runs:
+ *
+ *   shape        every wrong value, each with its path, and one
+ *                unknown field for each object that has any: valibot
+ *                names the first it meets in an object and no more
+ *   names        every key the validator would leave out
+ *                (findUntakenKeys)
+ *   references   the first name that points at something missing,
+ *                such as a model the catalog does not hold
+ *                (validateReferentialIntegrity)
+ *
+ * So fixing one message can bring up the next.
  */
 export function validateConfig(rawConfig) {
     const result = v.safeParse(SaxbyConfigSchema, rawConfig);
@@ -735,6 +756,46 @@ export function describeCatalogEmbedders(config) {
                 `sent one, by name or by routing. If '${model}' is an ` +
                 `embedding model, take it out of the catalog. If it is ` +
                 `a chat model, point the profile at an embedding model.`,
+        );
+    }
+
+    return warnings;
+}
+
+/**
+ * Names each `client_names` key that no client can have, one warning
+ * per key, with the rule the key breaks.
+ *
+ * A friendly name is looked up by client signature, and a signature
+ * is lowercase: under a key such as "OpenClaw" the name is never
+ * used, and the log goes on showing the signature. Nothing said so.
+ * The rule is the one a `client_routes` or `client_defaults` key is
+ * refused by, and each line starts the way that refusal does.
+ *
+ * Returns warnings and refuses nothing, for the reason
+ * describeCatalogEmbedders gives: a config with such a key ran
+ * before this check, and an upgrade must not stop it. A name that
+ * never applied also costs nothing but a label in the log, where a
+ * route or a default that never applies does. The lines are for
+ * saxbyd to print each time it starts serving a config.
+ * @param {Object} config - A validated config.
+ * @returns {string[]} human-readable warnings
+ */
+export function describeDeadClientNames(config) {
+    const warnings = [];
+
+    for (const key of Object.keys(config.client_names ?? {})) {
+        const result = v.safeParse(ClientSignatureSchema, key);
+
+        if (result.success) {
+            continue;
+        }
+
+        warnings.push(
+            `client_names.${key}: ${result.issues[0].message}. No ` +
+                `client matches this key, so its name is never used ` +
+                `and the log shows the client's own signature. Write ` +
+                `the key as the signature, or take the entry out.`,
         );
     }
 
