@@ -206,6 +206,13 @@ function known(ceilingBytes, ceilingSource) {
     };
 }
 
+//  memory.ceiling_gib as the ceiling. Marked as the config's number,
+//  so that one the formula throws out is named as something the
+//  operator can put right (describeBootCeiling).
+function configured(ceilingBytes, ceilingSource) {
+    return { ...known(ceilingBytes, ceilingSource), ceilingFromConfig: true };
+}
+
 //  An unknown ceiling, with the reading's own account of what kind.
 function unknown(reading) {
     return {
@@ -257,15 +264,15 @@ function standIn(reading, configBytes, bound) {
     //  kept total it would read as a config that counts, and the kept
     //  total would be the ceiling with nothing beside it.
     if (findCeilingFault(configBytes) !== null) {
-        return known(configBytes, filled);
+        return configured(configBytes, filled);
     }
 
     if (bound === null) {
-        return known(configBytes, filled);
+        return configured(configBytes, filled);
     }
 
     if (configBytes <= bound.bytes) {
-        return known(configBytes, filled);
+        return configured(configBytes, filled);
     }
 
     const sizes = describeBoth(configBytes, bound.bytes);
@@ -292,10 +299,12 @@ function standIn(reading, configBytes, bound) {
  *     down when this reading looked and gave none, and only on a
  *     probe the config may lower. Never used for a blocked reading.
  * @returns {{ ceilingBytes: number | null, ceilingSource: string,
- *     ceilingTransient: boolean, ceilingBlocked: boolean }} The two
- *     marks are true only for an unknown ceiling: the first when a
- *     look failed and the next may not, the second when a stuck
- *     program kept the probe from looking.
+ *     ceilingTransient: boolean, ceilingBlocked: boolean,
+ *     ceilingFromConfig?: boolean }} The first two marks are true only
+ *     for an unknown ceiling: one when a look failed and the next may
+ *     not, one when a stuck program kept the probe from looking. The
+ *     third is there, and true, when the number is
+ *     memory.ceiling_gib's.
  */
 export function resolveCeiling(
     reading,
@@ -341,7 +350,7 @@ export function resolveCeiling(
     const sizes = describeBoth(configBytes, measuredBytes);
 
     if (configBytes < measuredBytes) {
-        return known(
+        return configured(
             configBytes,
             `memory.ceiling_gib at ${sizes.config}, below the ` +
                 `${sizes.measured} from ${reading.ceilingSource}`,
@@ -461,17 +470,39 @@ export function describeCeilingGap(terms) {
     return `the memory ceiling is unknown: ${terms.ceilingSource}`;
 }
 
+//  What to do about a number the formula threw out. Only one that
+//  came from the config is put right there. memory.ceiling_gib does
+//  not stand in for a number the probe got wrong, so to name it for
+//  that one would send the operator to a setting that changes nothing.
+function describeBrokenAdvice(budget) {
+    if (budget.ceilingFromConfig) {
+        return `set memory.ceiling_gib to what the GPU holds before ` +
+            `using saxby reserve`;
+    }
+
+    return `that reading is wrong, and memory.ceiling_gib does not ` +
+        `replace it, so every job is refused until it reads right`;
+}
+
 /**
  * The ceiling as the boot line gives it: the number and where it came
  * from, or why there is none and what to do about it, by which of
- * the three kinds of unknown it is.
+ * the three kinds of unknown it is. A number the formula threw out
+ * is a fourth kind here, since what to do about it differs again.
  * @param {{ ceilingBytes: number | null, ceilingSource: string,
- *     ceilingTransient?: boolean, ceilingBlocked?: boolean }} budget
+ *     ceilingTransient?: boolean, ceilingBlocked?: boolean,
+ *     ceilingBroken?: boolean, ceilingFromConfig?: boolean }} budget -
+ *     As computeBudget returns it.
  * @returns {string}
  */
 export function describeBootCeiling(budget) {
     if (budget.ceilingBytes !== null) {
         return `${formatGib(budget.ceilingBytes)} (${budget.ceilingSource})`;
+    }
+
+    if (budget.ceilingBroken) {
+        return `unknown (${budget.ceilingSource}); ` +
+            describeBrokenAdvice(budget);
     }
 
     if (budget.ceilingBlocked) {

@@ -87,6 +87,9 @@ const PROFILE_GAP = `the size_gib on its semantic profile counts only ` +
  * @property {boolean} [ceilingBlocked] - True when it is unknown
  *     because a stuck program kept the probe from looking, so the
  *     refusal says when it will be read again (ceiling.js).
+ * @property {boolean} [ceilingFromConfig] - True when the number is
+ *     memory.ceiling_gib's, so the boot line can say where to put a
+ *     broken one right (ceiling.js).
  * @property {number | null} [lastCeilingBytes] - The last ceiling
  *     there was a number for, read only while `ceilingBytes` is null,
  *     and only to make a pinned model's load wait (findOverrun). It is
@@ -261,9 +264,17 @@ function describePinnedTargetGap(target) {
 //  measure, with a null. A probe that hands over a broken number is a
 //  broken probe, and the safe answer to that is no ceiling, not a
 //  second opinion.
+//
+//  `ceilingBroken` marks such a number. The refusal needs no more than
+//  the sentence. The boot line also says what to do, and that differs
+//  from what to do about a ceiling nobody set (ceiling.js).
 function checkCeiling(terms) {
     if (terms.ceilingBytes === null) {
-        return { ceilingBytes: null, ceilingSource: terms.ceilingSource };
+        return {
+            ceilingBytes: null,
+            ceilingSource: terms.ceilingSource,
+            ceilingBroken: false,
+        };
     }
 
     const fault = findCeilingFault(terms.ceilingBytes);
@@ -272,6 +283,7 @@ function checkCeiling(terms) {
         return {
             ceilingBytes: terms.ceilingBytes,
             ceilingSource: terms.ceilingSource,
+            ceilingBroken: false,
         };
     }
 
@@ -279,6 +291,7 @@ function checkCeiling(terms) {
         ceilingBytes: null,
         ceilingSource: `a ceiling of ${String(terms.ceilingBytes)} bytes ` +
             `${fault}; it came from ${terms.ceilingSource}`,
+        ceilingBroken: true,
     };
 }
 
@@ -353,8 +366,8 @@ function findUnknowns(terms, configGaps) {
 
 /**
  * Applies the formula. The budget that comes back carries the ceiling
- * as it was counted: null, with the reason as its source, when the
- * number handed in could not be one.
+ * as it was counted: null, with the reason as its source and
+ * `ceilingBroken` true, when the number handed in could not be one.
  * @param {BudgetTerms} given
  */
 export function computeBudget(given) {

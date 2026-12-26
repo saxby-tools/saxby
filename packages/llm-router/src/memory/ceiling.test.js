@@ -115,6 +115,7 @@ Deno.test("ceiling — the config fills an unknown", () => {
             "and no AMD device was found",
         ceilingTransient: false,
         ceilingBlocked: false,
+        ceilingFromConfig: true,
     });
 });
 
@@ -139,6 +140,7 @@ Deno.test("ceiling — a lower config lowers a measured ceiling", () => {
             "4.0 GiB from nvidia-smi memory.total",
         ceilingTransient: false,
         ceilingBlocked: false,
+        ceilingFromConfig: true,
     });
 });
 
@@ -309,6 +311,7 @@ Deno.test("ceiling — a config below the last total stands in as set", () => {
                 "/usr/bin/nvidia-smi gave no answer in 5 s, tried twice",
             ceilingTransient: false,
             ceilingBlocked: false,
+            ceilingFromConfig: true,
         },
     );
 });
@@ -736,6 +739,30 @@ Deno.test("ceiling — a blocked reading at boot says when it is read", () => {
             "restart",
     );
     assertEquals(line.includes("for every job"), false);
+});
+
+Deno.test("ceiling — a number read wrong is not told the setting", () => {
+    //  The formula has thrown the number out by the time the boot line
+    //  is written, and marked it (budget.js, checkCeiling). Whether
+    //  the config gave it decides what the line says to do.
+    const thrownOut = {
+        ceilingBytes: null,
+        ceilingSource: "a ceiling of NaN bytes is not a number",
+        ceilingBroken: true,
+    };
+
+    assertEquals(
+        describeBootCeiling(thrownOut),
+        "unknown (a ceiling of NaN bytes is not a number); that reading " +
+            "is wrong, and memory.ceiling_gib does not replace it, so " +
+            "every job is refused until it reads right",
+    );
+    assertEquals(
+        describeBootCeiling({ ...thrownOut, ceilingFromConfig: true }),
+        "unknown (a ceiling of NaN bytes is not a number); set " +
+            "memory.ceiling_gib to what the GPU holds before using " +
+            "saxby reserve",
+    );
 });
 
 //  =====================================================================

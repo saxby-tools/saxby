@@ -147,6 +147,7 @@ Deno.test("budget — a ceiling that cannot be one is unknown", () => {
 
         //  Never carried on as a number: the views and the log read it.
         assertEquals(budget.ceilingBytes, null);
+        assertEquals(budget.ceilingBroken, true);
         assertEquals(budget.ceilingSource, `${fault}; it came from fixture`);
 
         assertEquals(budget.freeBytes, null);
