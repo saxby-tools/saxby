@@ -657,7 +657,7 @@ one that did not look admits nothing. **A number that cannot be a
 ceiling is never replaced, on any platform**: one that is not finite,
 not above 0 or past 64 TiB is a fault in whatever gave it. On Linux
 the config is the smaller number beside an infinite one, so it is
-kept out before the two are compared. The boot line names
+kept out before the two are compared. The boot line says to set
 `memory.ceiling_gib` for such a number only when the number is that
 setting's own. **On Linux a pinned model's load is still held back
 while the ceiling is unknown.** It passes on an unknown budget unless
@@ -675,12 +675,13 @@ when it is read again, and never "try again".
 on a card of 8 GiB or less. The boot and the refusal name the
 setting. No formula shrinks it, because what else holds memory on a
 card is nothing Saxby can see, and a guessed margin is a number the
-budget would then trust. Six parts of this entry were picked by code
+budget would then trust. Seven parts of this entry were picked by code
 on Dec. 25, 2026, while the maintainer was away, and are his to
 confirm: macOS left alone, the refusal at once, keeping the config as
 the stand-in for a failed reading, the kept total that holds it, that
-a blocked reading is never filled, and that a pinned load is held to
-the last ceiling known. The fifth has a cost. While a stuck
+a blocked reading is never filled, that a pinned load is held to the
+last ceiling known, and that a number which cannot be a ceiling is
+never replaced. The fifth has a cost. While a stuck
 `nvidia-smi` is there every job is refused, and while a job holds
 memory, a chat request that has to load a model that is not pinned
 gets a 503 at once.
