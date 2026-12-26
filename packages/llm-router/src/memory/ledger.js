@@ -13,7 +13,9 @@
 //           different models could load at once on the same free
 //           space, and a job could start in the space of a model the
 //           backend has not listed yet. A hold's size may be unknown;
-//           the broker treats that as an unknown term, never as free.
+//           the broker treats that as an unknown term, never as free,
+//           and counts beside it the largest size any of its requests
+//           did know (knownBytes).
 //
 //  A hold has no time limit. A request can wait hours for its first
 //  byte, and the load it stands for is still coming the whole time.
@@ -36,7 +38,11 @@ const KIND_JOB = "job";
 const KIND_HOLD = "hold";
 
 //  The larger of two sizes, where null is a size nobody knows and
-//  stands above any number: an unknown is never counted as less.
+//  stands above any number, so one request that could not be sized
+//  makes the hold unknown. That is all it does. The number it hides is
+//  kept in knownBytes, because an unknown is not always the larger
+//  answer: it refuses every job, but a pinned model's load is judged
+//  by what is known, and there null alone would count as nothing.
 function largerSize(a, b) {
     if (a === null) {
         return null;
@@ -63,8 +69,11 @@ function largerSize(a, b) {
  * @typedef {Object} LedgerEntry
  * @property {string} id
  * @property {"job" | "hold"} kind
- * @property {number | null} bytes - Null for a hold whose model has
- *     no known size.
+ * @property {number | null} bytes - Null for a hold when any of its
+ *     requests could not be sized.
+ * @property {number} [knownBytes] - Holds: the largest size any of
+ *     its requests was sized at, whether or not `bytes` is null. 0
+ *     when none of them could be sized.
  * @property {string | null} label - Jobs: the command's name.
  * @property {number | null} pid - Jobs: the wrapper.
  * @property {number | null} childPid - Jobs: the command it runs.
@@ -150,6 +159,7 @@ export function createLedger(now = () => Date.now()) {
             id: crypto.randomUUID(),
             kind: KIND_HOLD,
             bytes: hold.bytes,
+            knownBytes: hold.bytes ?? 0,
             label: null,
             pid: null,
             childPid: null,
@@ -198,8 +208,9 @@ export function createLedger(now = () => Date.now()) {
      * hold can outlive what was known when it was opened: a larger
      * load of the model gets measured, or a saved config changes its
      * size_gib. Had the later request opened a hold of its own, that
-     * hold would have had the later size, so the shared one is never
-     * counted at less.
+     * hold would have had the later size. So the largest size known is
+     * kept beside an unknown one, and neither a request that knew less
+     * nor one that knew nothing makes the hold count for less.
      * @param {string} id - The hold's.
      * @param {string} requestId - The request joining it.
      * @param {number | null} bytes - The model's size as the joining
@@ -222,6 +233,7 @@ export function createLedger(now = () => Date.now()) {
 
         entry.holders.push(holder);
         entry.bytes = largerSize(entry.bytes, bytes);
+        entry.knownBytes = Math.max(entry.knownBytes, bytes ?? 0);
 
         return holder;
     }

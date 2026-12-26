@@ -838,7 +838,10 @@ export function createBroker(options) {
     //  Jobs, plus the holds for loads the backend does not list yet.
     //  A hold whose model the backend lists is counted as loaded and
     //  not again here; a pinned model's space is already held. A hold
-    //  with no known size is an unknown term.
+    //  with no known size is an unknown term, and the largest size any
+    //  of its requests did know is still summed: a pinned model's load
+    //  is judged by the known terms alone (budget.js, findOverrun),
+    //  and to it an unknown with no number beside it is free memory.
     //
     //  A hold's bytes were worked out when it was taken, on the path
     //  that may not ask the backend, so with no runner in hand. Each
@@ -877,6 +880,7 @@ export function createBroker(options) {
 
             if (hold.bytes === null) {
                 unknownLoads.push(unknownLoad(hold.model, runner));
+                reservedBytes += hold.knownBytes;
                 continue;
             }
 
