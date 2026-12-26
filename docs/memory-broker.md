@@ -254,7 +254,11 @@ the memory ceiling cannot be read until a stuck program is gone or saxbyd restar
 
 This one is refused with or without `memory.ceiling_gib`. The card
 was not looked at, so nothing says what is there now, and an unknown
-is never free memory.
+is never free memory. It reaches chat too. While a job holds memory,
+a request that has to load a model that is not pinned gets a 503 at
+once, for the same reason ([Model loads](#model-loads)). A request
+for a model that is already loaded passes, and with no job holding
+memory nothing is checked.
 
 A ceiling nobody set says "the memory ceiling is unknown", and that
 one needs the config.
@@ -422,6 +426,10 @@ that names a model before it is sent to the backend:
 - **The model is pinned and the budget is over:** it waits like any
   other load. With `free` below 0, more is counted than fits, so
   some of the pinned model's space is in use by something else.
+- **The model is not pinned and the ceiling is unknown:** HTTP 503 at
+  once. Nothing says there is room, and waiting is not what fills the
+  gap. On Linux this is also what a request meets while an
+  `nvidia-smi` is stuck, with `memory.ceiling_gib` set or not.
 - **Otherwise:** sent once its size fits in `free`. Until then it
   waits, up to `memory.wait_timeout_s`, then gets HTTP 503.
 
@@ -511,6 +519,16 @@ ceiling at all nothing is called over. One overrun goes unseen that
 way. When the backend cannot say what is loaded, the loaded models
 are out of the sum for that poll, so an overrun that only they make
 is missed, and the load goes through.
+
+**On Linux a ceiling that can't be read does not end the wait
+either.** There one reading can fail where the last one worked, or a
+stuck `nvidia-smi` can keep Saxby from looking. The sum is then held
+to the last ceiling there was a number for: the smaller of
+`memory.ceiling_gib` and the last total measured. The reason calls it
+the "last known ceiling". This only ever makes a pinned model's load
+wait. No job and no other load is let in against it. With neither
+number, and on macOS whenever its ceiling is unknown, nothing is
+called over.
 
 A pinned model that is already loaded always passes, since it holds
 its memory.
@@ -946,8 +964,9 @@ restarts.
 `nvidia-smi` is stuck, Saxby starts no other and does not look at the
 card. `ceiling_gib` does not stand in then, with a kept total or
 without one, and jobs are refused until that program is gone or
-saxbyd restarts. The card may not be the one that was read before,
-and only a look can say.
+saxbyd restarts. While a job holds memory, so is a request that has
+to load a model that is not pinned: it gets a 503 at once. The card
+may not be the one that was read before, and only a look can say.
 
 That leaves two cases where a `ceiling_gib` set above what the GPU
 holds counts for more than the GPU has. Both need a reading that
@@ -1177,9 +1196,11 @@ second later. saxbyd runs one at a time: readings that overlap share
 it. A program stuck inside the driver can outlive `SIGKILL`. While it
 does, saxbyd starts no other and says so in the reason, the card is
 not read, and every job is refused, with `memory.ceiling_gib` set or
-not. So a card that has dropped off the bus costs one stuck process,
-not one per job. At worst a reading takes about 14 seconds to give
-up, and saxbyd's start waits for the first one.
+not. While a job holds memory, a request that has to load a model
+that is not pinned is refused too, with a 503 at once. So a card that
+has dropped off the bus costs one stuck process, not one per job. At
+worst a reading takes about 14 seconds to give up, and saxbyd's start
+waits for the first one.
 
 **AMD** is read when there is no NVIDIA driver and a device under
 `/sys/class/drm` has AMD's vendor id. Saxby reads the `amdgpu`
