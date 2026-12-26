@@ -1700,6 +1700,25 @@ Deno.test("hold — one that moved can still be left behind", async () => {
     assertEquals((await heldFor(broker)).holds, 0);
 });
 
+//  Two models are two loads, however old their holds are. A name in
+//  another case is another model here too: to match the two would make
+//  the broker count less (foldSizes). That one has no size under its
+//  own spelling, so it adds no bytes to the sum.
+Deno.test("hold — two models' old holds stay apart", async () => {
+    const control = harness();
+
+    track(control.broker, "voxtral:32k", "req_1");
+    track(control.broker, "other:7b", "req_2");
+    track(control.broker, "Voxtral:32K", "req_3");
+
+    await sweepAfter(control, HOUR_MS);
+
+    assertEquals(await heldFor(control.broker), {
+        holds: 3,
+        reservedBytes: gibToBytes(10 + 5),
+    });
+});
+
 //  A saved config can pin a model while it loads. Its hold stops
 //  counting, since a pinned model's space is held anyway, but a
 //  request for it still joins the hold, as one did before the hold's
