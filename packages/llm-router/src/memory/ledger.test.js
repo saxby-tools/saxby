@@ -204,6 +204,35 @@ Deno.test("ledger — a shared hold takes its largest request's size", () => {
     assertEquals(ledger.holds()[0].bytes, null);
 });
 
+//  Unknown hides the number from a job and must not lose it: what is
+//  known still counts where only the known terms are summed.
+Deno.test("ledger — a hold keeps the largest size it ever knew", () => {
+    const ledger = createLedger();
+
+    const unsized = ledger.addHold({
+        bytes: null,
+        model: "m",
+        requestId: "r1",
+    });
+
+    assertEquals(unsized.knownBytes, 0);
+
+    ledger.retainHold(unsized.id, "r2", 2 * GIB);
+
+    assertEquals(unsized.bytes, null);
+    assertEquals(unsized.knownBytes, 2 * GIB);
+
+    ledger.retainHold(unsized.id, "r3", GIB);
+    ledger.retainHold(unsized.id, "r4", null);
+
+    assertEquals(unsized.bytes, null);
+    assertEquals(unsized.knownBytes, 2 * GIB);
+
+    const sized = ledger.addHold({ bytes: GIB, model: "n", requestId: "r5" });
+
+    assertEquals(sized.knownBytes, GIB);
+});
+
 //  Marking a holder gone releases nothing. It is only what the sweep
 //  reads to tell a hold left behind from one still waited on.
 Deno.test("ledger — a holder marked gone still holds", () => {
