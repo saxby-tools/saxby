@@ -1592,6 +1592,114 @@ Deno.test("hold — under ten minutes a sharer is not asked", async () => {
     assertStringIncludes(control.events.at(-1).reason, "sharing its hold");
 });
 
+//  Requests for one cold model that reach the gate together, with a
+//  job held, are each judged before any of them has a hold. Each then
+//  opens one, and one load counts once per request. Through v0.9.10
+//  that ended at ten minutes, when the sweep dropped them all. With no
+//  time limit it would last as long as the requests wait, so at ten
+//  minutes the sweep puts them in one hold. Not sooner: a job that was
+//  refused in those ten minutes still is.
+//
+//  32 free - 2 for the job - 10 for each hold of voxtral.
+async function arriveTogether(control, count) {
+    assert((await reserve(control.broker, 2)).admitted);
+
+    const got = await Promise.all(
+        Array.from(
+            { length: count },
+            (_, index) =>
+                control.broker.gateLoad("voxtral:32k", {
+                    requestId: `req_${index + 1}`,
+                }),
+        ),
+    );
+
+    assertEquals(got.map((one) => one.admitted), got.map(() => true));
+
+    return got.map((one) => one.hold);
+}
+
+Deno.test("hold — loads that arrive together count once in time", async () => {
+    const control = harness();
+    const { broker } = control;
+
+    await arriveTogether(control, 3);
+
+    assertEquals(await heldFor(broker), {
+        holds: 3,
+        reservedBytes: gibToBytes(32),
+    });
+
+    await sweepAfter(control, TEN_MINUTES_MS - 1000);
+
+    assertEquals((await heldFor(broker)).holds, 3);
+    assertEquals(
+        (await reserve(broker, 15, { timeoutMs: 0 })).admitted,
+        false,
+    );
+
+    await sweepAfter(control, 1000);
+
+    const { budget, holds } = await broker.snapshot();
+
+    assertEquals(holds.length, 1);
+    assertEquals(
+        holds[0].holders.map((holder) => holder.requestId),
+        ["req_1", "req_2", "req_3"],
+    );
+    assertEquals(budget.reservedBytes, gibToBytes(12));
+    assert((await reserve(broker, 15, { timeoutMs: 0 })).admitted);
+});
+
+Deno.test("hold — one that moved is freed by its own requests", async () => {
+    const control = harness();
+    const { broker } = control;
+    const [first, second, third] = await arriveTogether(control, 3);
+
+    await sweepAfter(control, TEN_MINUTES_MS);
+
+    first.release();
+    first.release();
+    third.release();
+
+    assertEquals(await heldFor(broker), {
+        holds: 1,
+        reservedBytes: gibToBytes(12),
+    });
+
+    second.release();
+
+    assertEquals(await heldFor(broker), {
+        holds: 0,
+        reservedBytes: gibToBytes(2),
+    });
+});
+
+//  Moved, a request is still watched, and still has its own ten
+//  minutes. One left behind is collected, one that waits keeps the
+//  hold.
+Deno.test("hold — one that moved can still be left behind", async () => {
+    const control = harness();
+    const { broker } = control;
+    const [lost, waiting] = await arriveTogether(control, 2);
+    const lostEnd = requestEnd();
+    const waitingEnd = requestEnd();
+
+    lost.watch(lostEnd.ended);
+    waiting.watch(waitingEnd.ended);
+
+    await sweepAfter(control, TEN_MINUTES_MS);
+    await lostEnd.finish();
+    await sweepAfter(control, HOUR_MS);
+
+    assertEquals((await heldFor(broker)).holds, 1);
+
+    await waitingEnd.finish();
+    await broker.sweep();
+
+    assertEquals((await heldFor(broker)).holds, 0);
+});
+
 //  A saved config can pin a model while it loads. Its hold stops
 //  counting, since a pinned model's space is held anyway, but a
 //  request for it still joins the hold, as one did before the hold's
