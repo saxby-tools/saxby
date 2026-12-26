@@ -234,7 +234,7 @@ async function forwardLoad(c) {
     }
 
     const tracer = startTrace("proxy");
-    const loadHold = createLoadHold();
+    const loadHold = createLoadHold(c.env?.completed);
 
     //  While a job holds a reservation, the load must fit first
     //  (docs/memory-broker.md). The same gate as the chat route
@@ -276,9 +276,11 @@ async function forwardLoad(c) {
     try {
         upstreamRes = await forward(c, text);
     } catch (err) {
-        //  The hold would be reaped after its TTL; freeing it now is
-        //  the only thing this path does that the streaming one does
-        //  not. The error goes on to the same 500 as before.
+        //  Left here, the hold would count until the broker's sweep
+        //  found it, ten minutes after it was taken at the soonest.
+        //  Freeing it now is the only thing this path does that the
+        //  streaming one does not. The error goes on to the same 500
+        //  as before.
         loadHold.release();
 
         throw err;

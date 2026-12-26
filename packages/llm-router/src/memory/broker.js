@@ -16,6 +16,8 @@
 //            Every forwarded load is still noted in the ledger, at
 //            its known size, until the backend lists the model: a
 //            load the backend has not listed yet is not free memory.
+//            The note stays for as long as a request waits on the
+//            load, with no time limit (HOLD_TTL_MS).
 //    sizes   a model counts at the larger of what the backend reports
 //            and its size_gib. A model on Ollama's MLX runner counts
 //            only once it has a size_gib: the backend's number for it
@@ -51,8 +53,20 @@ const PROBE_REUSE_MS = POLL_MS;
 //  because a model can be pulled again on another runner at any time.
 const RUNNERS_REUSE_MS = POLL_MS;
 
-//  A load hold normally ends at the request's first byte. This only
-//  catches a hold some path forgot to release.
+//  How long a request's share of a hold must have been held before
+//  the sweep may take it for left behind, and age is not enough: the
+//  request must also be over (isLeftBehind). A hold ends when its last
+//  request lets go, at the first byte or at the request's end, so the
+//  sweep only catches a hold some path forgot to release.
+//
+//  Through v0.9.10 age alone dropped a hold. In six weeks on the
+//  reference machine that dropped 18, every one with a request still
+//  waiting on it: requests for one model waited up to 2.8 hours for
+//  a first byte. Two of the 18 were dropped after the request that
+//  opened them had been answered, because later requests had joined
+//  and a hold's age is its first request's. One sharer had joined 3
+//  seconds before. Once dropped, the model's space read as free
+//  until the backend listed it.
 const HOLD_TTL_MS = 10 * 60 * 1000;
 
 //  A hold ends at its request's first byte, when the backend has the
@@ -438,6 +452,30 @@ function seconds(ms) {
     return `${Math.round(ms / MS_PER_S)} s`;
 }
 
+//  True for a share of a hold that some path forgot to release. Both
+//  tests must pass.
+//
+//  The request must be over, as the HTTP server reports it. One that
+//  still waits keeps its share however long it has waited, because
+//  the load it stands for is still coming. One that nobody watches is
+//  never known to be over, so its share stays until it is released or
+//  saxbyd stops: unknown is kept, as for a job whose processes cannot
+//  be checked.
+//
+//  And the share must be ten minutes old. Releases through v0.9.10
+//  dropped a hold at that age and asked nothing else, so with this
+//  second test no request's share ends sooner than it did then. The
+//  age is the share's own, not the hold's: a hold is as old as its
+//  first request, and a request that joins late has not had its ten
+//  minutes.
+function isLeftBehind(holder, nowMs) {
+    if (!holder.gone) {
+        return false;
+    }
+
+    return nowMs - holder.sinceMs >= HOLD_TTL_MS;
+}
+
 //  ---------------------------------------------------------------------
 //  Broker
 //  ---------------------------------------------------------------------
@@ -800,13 +838,19 @@ export function createBroker(options) {
     //  Jobs, plus the holds for loads the backend does not list yet.
     //  A hold whose model the backend lists is counted as loaded and
     //  not again here; a pinned model's space is already held. A hold
-    //  with no known size is an unknown term.
+    //  with no known size is an unknown term, and the largest size any
+    //  of its requests did know is still summed: a pinned model's load
+    //  is judged by the known terms alone (budget.js, findOverrun),
+    //  and to it an unknown with no number beside it is free memory.
     //
     //  A hold's bytes were worked out when it was taken, on the path
     //  that may not ask the backend, so with no runner in hand. Each
     //  hold is judged here with the runners read for this decision:
     //  bytes remembered from an MLX runner never count.
-    function reservedFrom(loadedByName, runners) {
+    //
+    //  `apart` is one hold to leave out, for the one decision that
+    //  asks whether that hold's own model fits (gateLoad).
+    function reservedFrom(loadedByName, runners, apart) {
         let reservedBytes = 0;
         const unknownLoads = [];
 
@@ -815,6 +859,10 @@ export function createBroker(options) {
         }
 
         for (const hold of ledger.holds()) {
+            if (hold === apart) {
+                continue;
+            }
+
             if (loadedByName.has(hold.model)) {
                 continue;
             }
@@ -832,6 +880,7 @@ export function createBroker(options) {
 
             if (hold.bytes === null) {
                 unknownLoads.push(unknownLoad(hold.model, runner));
+                reservedBytes += hold.knownBytes;
                 continue;
             }
 
@@ -843,8 +892,9 @@ export function createBroker(options) {
 
     //  Synchronous. Callers read the machine, then call this and change
     //  the ledger with no await between, so the reserved term is never
-    //  stale when a decision is made.
-    function budgetFrom(machine) {
+    //  stale when a decision is made. Every caller but one counts
+    //  every hold (reservedFrom).
+    function budgetFrom(machine, apart = null) {
         const loadedByName = loadedMap(machine);
         const runners = runnerMap(machine);
         const loaded = machine.loaded ?? [];
@@ -871,7 +921,7 @@ export function createBroker(options) {
             marginBytes,
             pinned: pinnedTerms,
             loaded: others,
-            ...reservedFrom(loadedByName, runners),
+            ...reservedFrom(loadedByName, runners, apart),
             residencyError: machine.residencyError,
             runnersError: machine.runnersError,
             usedBytes: machine.reading.usedBytes,
@@ -1132,16 +1182,145 @@ export function createBroker(options) {
         return { pinned: false, ...noteProfile(term) };
     }
 
-    function holdHandle(entry) {
-        if (!entry) {
-            return null;
+    //  A model's size by its name alone, for a load the backend does
+    //  not list: the largest measured with the catalog's size_gib as
+    //  its floor, in whatever case the catalog spells the name, or
+    //  null with neither. No backend is asked and no runner is known,
+    //  so the number says nothing about the MLX runner; every decision
+    //  judges a hold again with the runners it reads (reservedFrom).
+    function sizeByName(name) {
+        const sized = sizeModel(
+            name,
+            catalogSizes.get(name),
+            NO_RUNNER,
+            NOTHING_LOADED,
+            options.sizes,
+        );
+
+        return finishTerm(name, NO_RUNNER, sized, namedFloors).bytes;
+    }
+
+    //  What a route keeps for one request's share of a hold.
+    //
+    //    release  lets this request's share go, once: a second call
+    //             finds no such holder and changes nothing. The share
+    //             is looked up where it is now, since the sweep may
+    //             have moved it to another hold (foldLongHold).
+    //    watch    takes the promise the HTTP server settles when the
+    //             request is over (Deno.serve's `completed`), however
+    //             it ended. It releases nothing. It only marks the
+    //             holder, so the sweep can tell a hold that was left
+    //             behind from one a request still waits on.
+    function holdHandle(holder) {
+        function markGone() {
+            ledger.markGone(holder);
         }
 
         return {
             release: () => {
-                ledger.releaseHold(entry.id);
+                ledger.releaseHold(holder.holdId, holder);
+            },
+            watch: (ended) => {
+                //  Resolved or rejected, the request is over. A reason
+                //  handled here is not an unhandled rejection.
+                ended.then(markGone, markGone);
             },
         };
+    }
+
+    //  The hold for a model, when it is one a request may join
+    //  without the budget being asked: under ten minutes old.
+    //
+    //  A hold used to be dropped at that age, so a request that came
+    //  later found none and was judged as a load of its own. A hold
+    //  now lives as long as a request waits on it, and joining one
+    //  with no check at any age would let through requests that were
+    //  refused before. So the gate keeps the old line: past ten
+    //  minutes the budget is asked again (findLongHold).
+    function findRecentHold(name) {
+        const hold = ledger.findHold(name);
+
+        if (!hold) {
+            return null;
+        }
+
+        if (now() - hold.createdMs >= HOLD_TTL_MS) {
+            return null;
+        }
+
+        return hold;
+    }
+
+    //  The hold for a model, when it is ten minutes old or more. A
+    //  request for that model is judged against the budget like a
+    //  first request for it, with this hold left out of the sum: the
+    //  hold is the same load, not a second one. When it fits, the
+    //  request joins the hold, so the model still counts once.
+    function findLongHold(name) {
+        const hold = ledger.findHold(name);
+
+        if (!hold) {
+            return null;
+        }
+
+        if (now() - hold.createdMs < HOLD_TTL_MS) {
+            return null;
+        }
+
+        return hold;
+    }
+
+    //  A new hold, and the handle of the request that opened it.
+    function openHold(hold) {
+        const entry = ledger.addHold(hold);
+
+        return holdHandle(entry.holders[0]);
+    }
+
+    //  The handle of a request that joins a hold another one opened.
+    //  `bytes` is the model's size as this request was sized: the
+    //  hold counts at the largest of its requests (ledger.retainHold).
+    function joinHold(entry, requestId, bytes) {
+        const holder = ledger.retainHold(entry.id, requestId, bytes);
+
+        return holdHandle(holder);
+    }
+
+    //  The hold a request leaves the gate with, once the budget has
+    //  said its model fits.
+    //
+    //  A model that has a hold already is joined to it, whatever the
+    //  config says of the model now. A saved config can pin a model
+    //  while it loads, and a request for it that found the hold under
+    //  ten minutes old joined it then, too. Otherwise a pinned model
+    //  needs none, since its space is already out of `free`, and any
+    //  other model opens one.
+    function holdAfterFit(longHold, target, context) {
+        if (longHold) {
+            return joinHold(longHold, context.requestId, target.bytes);
+        }
+
+        if (target.pinned) {
+            return null;
+        }
+
+        return openHold({
+            bytes: target.bytes,
+            model: target.model,
+            requestId: context.requestId,
+        });
+    }
+
+    //  Why the load fits, for the log row. A request that joins a hold
+    //  ten minutes old was judged by a budget without that hold, so
+    //  the row says whose hold it is and that the sum left it out.
+    function describeFit(decision, longHold) {
+        if (!longHold) {
+            return decision.reason;
+        }
+
+        return `${decision.reason}; sharing the hold of request ` +
+            `${longHold.requestId}, which that sum leaves out`;
     }
 
     /**
@@ -1216,10 +1395,16 @@ export function createBroker(options) {
             //  Another request is loading this same model. The backend
             //  loads it once, so its hold counts the size once; this
             //  request joins the hold instead of being charged again.
-            const shared = ledger.findHold(name);
+            //  A hold ten minutes old is joined further down, once the
+            //  budget has been asked (findRecentHold).
+            const shared = findRecentHold(name);
 
             if (shared) {
-                ledger.retainHold(shared.id);
+                const hold = joinHold(
+                    shared,
+                    context.requestId,
+                    sizeByName(name),
+                );
 
                 const waitMs = now() - startedMs;
 
@@ -1232,11 +1417,7 @@ export function createBroker(options) {
                     waitMs,
                 });
 
-                return {
-                    admitted: true,
-                    hold: holdHandle(shared),
-                    waitedMs: waitMs,
-                };
+                return { admitted: true, hold, waitedMs: waitMs };
             }
 
             const [reading, inventory] = await Promise.all([
@@ -1264,7 +1445,10 @@ export function createBroker(options) {
                 machine.residencyError = STALE_READS;
             }
 
-            const budget = budgetFrom(machine);
+            //  Looked up here, after the last await, so the hold is
+            //  one the ledger has at the moment of the decision.
+            const longHold = findLongHold(name);
+            const budget = budgetFrom(machine, longHold);
             const runners = runnerMap(machine);
             const target = describeTarget(
                 name,
@@ -1275,33 +1459,19 @@ export function createBroker(options) {
             const decision = decideLoad(budget, target);
 
             if (decision.fits) {
-                //  A pinned model's space is already out of `free`, so
-                //  it needs no hold.
-                let hold = null;
-
-                if (!target.pinned) {
-                    hold = ledger.addHold({
-                        bytes: target.bytes,
-                        model: name,
-                        requestId: context.requestId,
-                    });
-                }
-
+                const hold = holdAfterFit(longHold, target, context);
+                const reason = describeFit(decision, longHold);
                 const waitMs = now() - startedMs;
 
                 log({
                     ...subject,
                     event: "admit",
-                    reason: decision.reason,
+                    reason,
                     bytes: target.bytes,
                     waitMs,
                 }, budget);
 
-                return {
-                    admitted: true,
-                    hold: holdHandle(hold),
-                    waitedMs: waitMs,
-                };
+                return { admitted: true, hold, waitedMs: waitMs };
             }
 
             const outOfTime = now() >= deadline;
@@ -1357,11 +1527,13 @@ export function createBroker(options) {
      * MLX runner: every decision judges the hold again with the
      * runners it reads, and counts a model on that runner with no
      * size_gib as unknown whatever the hold says (reservedFrom). A
-     * model loading for another request shares its hold. A pinned
-     * model needs none.
+     * model loading for another request shares its hold, and raises
+     * it to this request's size when that is larger or not known. A
+     * pinned model needs none.
      * @param {string} model - The model the request will be sent to.
      * @param {{ requestId: string }} context
-     * @returns {{ release: () => void } | null}
+     * @returns {{ release: () => void,
+     *     watch: (ended: Promise<unknown>) => void } | null}
      */
     function trackLoad(model, context) {
         const name = model ? backend.canonicalName(model) : "";
@@ -1374,31 +1546,14 @@ export function createBroker(options) {
             return null;
         }
 
+        const bytes = sizeByName(name);
         const shared = ledger.findHold(name);
 
         if (shared) {
-            ledger.retainHold(shared.id);
-
-            return holdHandle(shared);
+            return joinHold(shared, context.requestId, bytes);
         }
 
-        const sized = sizeModel(
-            name,
-            catalogSizes.get(name),
-            NO_RUNNER,
-            NOTHING_LOADED,
-            options.sizes,
-        );
-
-        const size = finishTerm(name, NO_RUNNER, sized, namedFloors);
-
-        const entry = ledger.addHold({
-            bytes: size.bytes,
-            model: name,
-            requestId: context.requestId,
-        });
-
-        return holdHandle(entry);
+        return openHold({ bytes, model: name, requestId: context.requestId });
     }
 
     //  ---- Reaping ---------------------------------------------------
@@ -1444,8 +1599,21 @@ export function createBroker(options) {
         });
     }
 
+    //  Collects a hold that was left behind: one no route released,
+    //  though every request sharing it is over (isLeftBehind). It is
+    //  a leak guard. One request that still waits keeps the hold for
+    //  all of them.
+    //
+    //  The row names the oldest request that left it behind, not the
+    //  one that opened it, which may have let go long before.
     function reapHold(entry) {
-        if (now() - entry.createdMs < HOLD_TTL_MS) {
+        const nowMs = now();
+
+        const waitedOn = entry.holders.some((holder) =>
+            !isLeftBehind(holder, nowMs)
+        );
+
+        if (waitedOn) {
             return;
         }
 
@@ -1454,17 +1622,55 @@ export function createBroker(options) {
         log({
             subject: SUBJECT_LOAD,
             event: "reap",
-            reason: `the load hold outlived ${seconds(HOLD_TTL_MS)} ` +
-                `without being released`,
+            reason: `every request sharing the load hold ` +
+                `(${entry.holders.length}) ended without releasing it; ` +
+                `collected after ${seconds(HOLD_TTL_MS)}`,
             model: entry.model,
-            requestId: entry.requestId,
+            requestId: entry.holders[0].requestId,
             bytes: entry.bytes,
         });
     }
 
+    //  Ends a double count. Requests for one model that reach the gate
+    //  together while a job is held are each judged before any of them
+    //  has a hold, so each opens one, and the one load counts once per
+    //  hold. Through v0.9.10 that ended at ten minutes, when every
+    //  hold was dropped. A hold has no such limit now, so once one is
+    //  that old its requests move to another hold for its model, when
+    //  there is one.
+    //
+    //  Not sooner, and not at the gate. Counted once from the start, a
+    //  load would leave room that was refused in those ten minutes, to
+    //  jobs and to other loads. At ten minutes the hold used to count
+    //  for nothing, so from then on once is never less than before.
+    //
+    //  The names must match exactly, as everywhere that a match makes
+    //  the broker count less (foldSizes).
+    function foldLongHold(entry) {
+        if (now() - entry.createdMs < HOLD_TTL_MS) {
+            return;
+        }
+
+        const other = ledger.holds().find((hold) => {
+            if (hold === entry) {
+                return false;
+            }
+
+            return hold.model === entry.model;
+        });
+
+        if (!other) {
+            return;
+        }
+
+        ledger.foldHold(entry, other);
+    }
+
     /**
      * Drops every reservation whose processes have all exited, and any
-     * load hold past its TTL. Runs every heartbeat interval.
+     * load hold that was left behind (reapHold). Then puts the holds
+     * of one model together once they are ten minutes old
+     * (foldLongHold). Runs every heartbeat interval.
      */
     async function sweep() {
         if (sweeping) {
@@ -1478,6 +1684,10 @@ export function createBroker(options) {
 
             for (const entry of ledger.holds()) {
                 reapHold(entry);
+            }
+
+            for (const entry of ledger.holds()) {
+                foldLongHold(entry);
             }
         } finally {
             sweeping = false;

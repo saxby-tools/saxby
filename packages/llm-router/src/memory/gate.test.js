@@ -103,3 +103,63 @@ Deno.test("hold — an empty hold releases nothing", () => {
     hold.take(null);
     hold.release();
 });
+
+//  The broker's sweep collects only a hold whose request is over, and
+//  it knows a request is over from the promise the route was handed.
+//  Every hold a request takes must be shown it, the gate's and the
+//  fast path's alike.
+Deno.test("hold — each hold taken is shown the request's end", () => {
+    const ended = Promise.resolve();
+    const shown = [];
+    const hold = createLoadHold(ended);
+
+    function handle() {
+        return {
+            release: () => {},
+            watch: (promise) => shown.push(promise),
+        };
+    }
+
+    hold.take(null);
+
+    assertEquals(shown, []);
+    assertEquals(hold.taken(), false);
+
+    hold.take(handle());
+
+    assertEquals(shown.length, 1);
+    assertEquals(shown[0], ended);
+    assertEquals(hold.taken(), true);
+});
+
+//  With no server there is no such promise: a test that calls the
+//  route by hand, or a caller that has none. The hold is kept and
+//  released as before, and the broker never takes it for left behind.
+Deno.test("hold — with no end to show, a hold is only kept", () => {
+    let released = 0;
+    let shown = 0;
+    const hold = createLoadHold();
+
+    hold.take({ release: () => released++, watch: () => shown++ });
+    hold.release();
+
+    assertEquals(shown, 0);
+    assertEquals(released, 1);
+});
+
+//  Deno rejects `completed` when a response was not sent, and a
+//  rejection nobody handles ends the process. The broker handles it
+//  for a hold it is shown. A request for a pinned model takes none,
+//  so nothing but this file is left to. Deno's test runner fails on
+//  an unhandled rejection, which is the whole of this test. The same
+//  under a real server is in routes/client-leaves.test.js.
+Deno.test("hold — an end that fails is handled with no hold", async () => {
+    const hold = createLoadHold(Promise.reject(new Error("not sent")));
+
+    hold.take(null);
+
+    //  An unhandled rejection is reported a turn later.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    assertEquals(hold.taken(), false);
+});

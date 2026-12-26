@@ -517,7 +517,7 @@ export function registerChatRoutes(app) {
         //  The memory broker's note of this request's model load. Freed
         //  at the first byte, when the backend lists the model and its
         //  size counts as loaded instead, or when the request ends.
-        const loadHold = createLoadHold();
+        const loadHold = createLoadHold(c.env?.completed);
 
         function closeRow(outcome) {
             loadHold.release();
@@ -751,9 +751,10 @@ export function registerChatRoutes(app) {
                 receivedAt,
             });
         } catch (err) {
-            //  Nothing below runs, so nothing else would free the hold
-            //  before its TTL or close the row. The error goes on to
-            //  the same 500 as before.
+            //  Nothing below runs, so nothing else would close the row.
+            //  The hold would count until the broker's sweep found it,
+            //  ten minutes after it was taken at the soonest. The error
+            //  goes on to the same 500 as before.
             closeRow(OUTCOME_ROUTER_ERROR);
 
             throw err;

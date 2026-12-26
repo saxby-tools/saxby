@@ -42,6 +42,14 @@ import { initTracing, isVerbose } from "./observability/trace.js";
 import { createReloader } from "./config/reload.js";
 import { watchConfig } from "./config/watch.js";
 import { openDecisionLog } from "./log/db.js";
+import {
+    describeBackendLine,
+    describePinnedLine,
+    describeUnsizedAtRest,
+    warnSizesUnavailable,
+    warnUntilFixed,
+    warnWhileLoaded,
+} from "./memory/boot-lines.js";
 import { createBroker } from "./memory/broker.js";
 import { describeLoadedGap, describePinnedGap } from "./memory/budget.js";
 import { isProcessAlive } from "./memory/liveness.js";
@@ -171,7 +179,7 @@ function readModelSizes(log) {
     try {
         return log.loadModelSizes();
     } catch (error) {
-        console.warn(`⚠️  Model sizes unavailable: ${error.message}`);
+        console.warn(warnSizesUnavailable(error));
         return [];
     }
 }
@@ -206,24 +214,6 @@ function startBroker(config, log) {
     return broker;
 }
 
-function describePinned(term) {
-    if (term.bytes === null) {
-        return `${term.model} (size unknown)`;
-    }
-
-    return `${term.model} ${formatGib(term.bytes)} (${term.source})`;
-}
-
-//  A model on the MLX runner with no size_gib that is refusing
-//  nothing yet: not pinned, and not loaded.
-function isUnsizedAtRest(entry) {
-    if (entry.pinned) {
-        return false;
-    }
-
-    return !entry.loaded;
-}
-
 /**
  * Prints the budget at boot. A pinned model with no size is warned
  * about: pinning it was a choice, and every job is refused until it
@@ -238,6 +228,9 @@ function isUnsizedAtRest(entry) {
  * warned about. Otherwise it is only noted, for the ceiling's reason:
  * it is how Ollama runs every safetensors model, so it is a normal
  * state, and nothing is refused until one of them loads beside a job.
+ *
+ * Every line under the first is worded in memory/boot-lines.js, where
+ * each has a test.
  */
 async function announceBroker(broker) {
     const { budget, unsized } = await broker.snapshot();
@@ -252,29 +245,20 @@ async function announceBroker(broker) {
             `margin ${formatGib(budget.marginBytes)}`,
     );
 
-    if (budget.pinned.length > 0) {
-        console.log(
-            `   pinned: ${budget.pinned.map(describePinned).join(", ")}`,
-        );
+    const pinnedLine = describePinnedLine(budget.pinned);
+
+    if (pinnedLine !== null) {
+        console.log(pinnedLine);
     }
 
-    //  Both questions go to the one backend, so one line covers both.
-    const unanswered = budget.residencyError ?? budget.runnersError;
+    const backendLine = describeBackendLine(budget);
 
-    if (unanswered !== null) {
-        console.log(`   backend not answering yet: ${unanswered}`);
+    if (backendLine !== null) {
+        console.log(backendLine);
     }
 
-    const atRest = unsized.filter(isUnsizedAtRest);
-
-    if (atRest.length > 0) {
-        const names = atRest.map((entry) => entry.model).join(", ");
-
-        console.log(`   on Ollama's MLX runner with no size_gib: ${names}`);
-        console.log(
-            `   jobs are refused while one of them is loaded; give each ` +
-                `size_gib (docs/memory-broker.md)`,
-        );
+    for (const line of describeUnsizedAtRest(unsized)) {
+        console.log(line);
     }
 
     for (const term of budget.pinned) {
@@ -282,10 +266,7 @@ async function announceBroker(broker) {
             continue;
         }
 
-        console.warn(
-            `⚠️  Jobs will be refused until this is fixed: ` +
-                describePinnedGap(term),
-        );
+        console.warn(warnUntilFixed(describePinnedGap(term)));
     }
 
     for (const term of budget.loaded) {
@@ -293,10 +274,7 @@ async function announceBroker(broker) {
             continue;
         }
 
-        console.warn(
-            `⚠️  Jobs will be refused while this is loaded: ` +
-                describeLoadedGap(term),
-        );
+        console.warn(warnWhileLoaded(describeLoadedGap(term)));
     }
 }
 

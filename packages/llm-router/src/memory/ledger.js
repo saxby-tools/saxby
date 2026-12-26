@@ -5,13 +5,24 @@
 //
 //    job    a `saxby reserve` wrapper and its child. Lives until the
 //           wrapper releases it or every one of its processes has died.
-//    hold   a model load the chat route forwarded. Lives until the
-//           first byte comes back, when the backend lists the model
-//           and its size counts as loaded instead. Without it, two
+//    hold   a model load a route forwarded. Each request for the
+//           model is one holder of it, and the hold lives until the
+//           last holder lets go: at its first byte, when the backend
+//           lists the model and its size counts as loaded instead, or
+//           when its request ends any other way. Without it, two
 //           different models could load at once on the same free
 //           space, and a job could start in the space of a model the
 //           backend has not listed yet. A hold's size may be unknown;
-//           the broker treats that as an unknown term, never as free.
+//           the broker treats that as an unknown term, never as free,
+//           and counts beside it the largest size any of its requests
+//           did know (knownBytes).
+//
+//  A hold has no time limit. A request can wait hours for its first
+//  byte, and the load it stands for is still coming the whole time.
+//  Each holder carries when it joined and one flag, `gone`, set when
+//  the HTTP server says its request is over. The broker's sweep reads
+//  both to find a hold that some path forgot to release, and never
+//  drops one a request still waits on.
 //
 //  A saxbyd restart empties the ledger. Every live wrapper notices on
 //  its next heartbeat (404) and registers again with the same id, so
@@ -26,19 +37,53 @@
 const KIND_JOB = "job";
 const KIND_HOLD = "hold";
 
+//  The larger of two sizes, where null is a size nobody knows and
+//  stands above any number, so one request that could not be sized
+//  makes the hold unknown. That is all it does. The number it hides is
+//  kept in knownBytes, because an unknown is not always the larger
+//  answer: it refuses every job, but a pinned model's load is judged
+//  by what is known, and there null alone would count as nothing.
+function largerSize(a, b) {
+    if (a === null) {
+        return null;
+    }
+
+    if (b === null) {
+        return null;
+    }
+
+    return Math.max(a, b);
+}
+
+/**
+ * One request's share of a hold.
+ * @typedef {Object} Holder
+ * @property {string} holdId - The hold it is in now. It changes when
+ *     that hold is folded into another (foldHold).
+ * @property {string} requestId
+ * @property {number} sinceMs - When the request took its share.
+ * @property {boolean} gone - True once the HTTP server has said the
+ *     request is over. False until then, and for a request nobody
+ *     watches, which is never taken for gone.
+ */
+
 /**
  * @typedef {Object} LedgerEntry
  * @property {string} id
  * @property {"job" | "hold"} kind
- * @property {number | null} bytes - Null for a hold whose model has
- *     no known size.
+ * @property {number | null} bytes - Null for a hold when any of its
+ *     requests could not be sized.
+ * @property {number} [knownBytes] - Holds: the largest size any of
+ *     its requests was sized at, whether or not `bytes` is null. 0
+ *     when none of them could be sized.
  * @property {string | null} label - Jobs: the command's name.
  * @property {number | null} pid - Jobs: the wrapper.
  * @property {number | null} childPid - Jobs: the command it runs.
  * @property {string | null} model - Holds: the model being loaded.
  * @property {string | null} requestId - Holds: the request that
  *     opened it.
- * @property {number | null} holders - Holds: requests sharing it.
+ * @property {Holder[]} [holders] - Holds: the requests sharing it,
+ *     oldest first. Never empty: the hold goes with its last holder.
  * @property {string} createdAt - ISO8601.
  * @property {number} createdMs
  * @property {string} lastHeartbeatAt - ISO8601.
@@ -50,8 +95,8 @@ const KIND_HOLD = "hold";
  * land in one synchronous step.
  * @param {() => number} [now] - Milliseconds; injected by tests.
  * @returns {Object} The ledger's methods: addJob, addHold, get,
- *     findHold, retainHold, releaseHold, remove, heartbeat, list,
- *     jobs, holds, hasJobs and holdReleases.
+ *     findHold, retainHold, releaseHold, foldHold, markGone, remove,
+ *     heartbeat, list, jobs, holds, hasJobs and holdReleases.
  */
 export function createLedger(now = () => Date.now()) {
     /** @type {Map<string, LedgerEntry>} */
@@ -94,23 +139,37 @@ export function createLedger(now = () => Date.now()) {
     }
 
     /**
+     * @param {string} holdId
+     * @param {string} requestId
+     * @param {number} sinceMs
+     * @returns {Holder}
+     */
+    function newHolder(holdId, requestId, sinceMs) {
+        return { holdId, requestId, sinceMs, gone: false };
+    }
+
+    /**
+     * Opens a hold. The request that opens it is its first holder,
+     * `holders[0]` of the entry returned.
      * @param {{ bytes: number | null, model: string,
      *     requestId: string }} hold
      * @returns {LedgerEntry}
      */
     function addHold(hold) {
         const at = stamp();
+        const id = crypto.randomUUID();
 
         const entry = {
-            id: crypto.randomUUID(),
+            id,
             kind: KIND_HOLD,
             bytes: hold.bytes,
+            knownBytes: hold.bytes ?? 0,
             label: null,
             pid: null,
             childPid: null,
             model: hold.model,
             requestId: hold.requestId,
-            holders: 1,
+            holders: [newHolder(id, hold.requestId, at.ms)],
             createdAt: at.iso,
             createdMs: at.ms,
             lastHeartbeatAt: at.iso,
@@ -147,9 +206,23 @@ export function createLedger(now = () => Date.now()) {
      * A second request for a model that is loading joins its hold
      * rather than adding one: the backend loads the model once, so its
      * size counts once. The hold stays until every holder releases it.
-     * @returns {LedgerEntry | null}
+     *
+     * The size it counts at is the largest any of its requests was
+     * sized at, and unknown once one of them could not be sized. A
+     * hold can outlive what was known when it was opened: a larger
+     * load of the model gets measured, or a saved config changes its
+     * size_gib. Had the later request opened a hold of its own, that
+     * hold would have had the later size. So the largest size known is
+     * kept beside an unknown one, and neither a request that knew less
+     * nor one that knew nothing makes the hold count for less.
+     * @param {string} id - The hold's.
+     * @param {string} requestId - The request joining it.
+     * @param {number | null} bytes - The model's size as the joining
+     *     request was sized, null when it has no known size.
+     * @returns {Holder | null} The new holder, or null when no hold
+     *     has that id.
      */
-    function retainHold(id) {
+    function retainHold(id, requestId, bytes) {
         const entry = get(id);
 
         if (!entry) {
@@ -160,16 +233,26 @@ export function createLedger(now = () => Date.now()) {
             return null;
         }
 
-        entry.holders += 1;
+        const holder = newHolder(id, requestId, now());
 
-        return entry;
+        entry.holders.push(holder);
+        entry.bytes = largerSize(entry.bytes, bytes);
+        entry.knownBytes = Math.max(entry.knownBytes, bytes ?? 0);
+
+        return holder;
     }
 
     /**
+     * Lets one holder go. A holder that is not in the hold, because
+     * it let go before or the hold was swept away, changes nothing,
+     * so a release that lands twice never takes another request's
+     * share.
+     * @param {string} id - The hold's.
+     * @param {Holder} holder
      * @returns {LedgerEntry | null} The hold once the last holder
      *     lets go, else null.
      */
-    function releaseHold(id) {
+    function releaseHold(id, holder) {
         const entry = get(id);
 
         if (!entry) {
@@ -180,9 +263,15 @@ export function createLedger(now = () => Date.now()) {
             return null;
         }
 
-        entry.holders -= 1;
+        const at = entry.holders.indexOf(holder);
 
-        if (entry.holders > 0) {
+        if (at === -1) {
+            return null;
+        }
+
+        entry.holders.splice(at, 1);
+
+        if (entry.holders.length > 0) {
             return null;
         }
 
@@ -190,6 +279,42 @@ export function createLedger(now = () => Date.now()) {
         holdsReleased += 1;
 
         return entry;
+    }
+
+    /**
+     * Moves every request of one hold into another hold for the same
+     * model, and drops the first. The two stand for one load, so from
+     * here its size counts once, at the larger of the two, as when a
+     * request joins (retainHold). The hold that stays keeps its own
+     * age, and each request keeps the time it took its share.
+     *
+     * Not counted as a release: the model is held all along, so no
+     * answer from the backend is out of date because of it.
+     * @param {LedgerEntry} from - A hold in the ledger.
+     * @param {LedgerEntry} into - Another, for the same model.
+     */
+    function foldHold(from, into) {
+        for (const holder of from.holders) {
+            holder.holdId = into.id;
+        }
+
+        into.holders = [...from.holders, ...into.holders].sort((a, b) =>
+            a.sinceMs - b.sinceMs
+        );
+        into.bytes = largerSize(into.bytes, from.bytes);
+        into.knownBytes = Math.max(into.knownBytes, from.knownBytes);
+
+        entries.delete(from.id);
+    }
+
+    /**
+     * Notes that a holder's request is over. It releases nothing: a
+     * route releases its own hold, and this only tells the sweep that
+     * a holder still here was left behind.
+     * @param {Holder} holder
+     */
+    function markGone(holder) {
+        holder.gone = true;
     }
 
     /**
@@ -279,6 +404,8 @@ export function createLedger(now = () => Date.now()) {
         findHold,
         retainHold,
         releaseHold,
+        foldHold,
+        markGone,
         remove,
         heartbeat,
         list,
