@@ -26,7 +26,6 @@ import { registerCatchAll } from "./routes/catch-all.js";
 import {
     fetchSaxbyStatus,
     findMemoryProbe,
-    formatGib,
     getInstanceDir,
     instanceLabel,
     instancePhrase,
@@ -44,15 +43,16 @@ import { watchConfig } from "./config/watch.js";
 import { openDecisionLog } from "./log/db.js";
 import {
     describeBackendLine,
+    describeCeilingLine,
     describePinnedLine,
     describeUnsizedAtRest,
+    warnNoRoom,
     warnSizesUnavailable,
     warnUntilFixed,
     warnWhileLoaded,
 } from "./memory/boot-lines.js";
 import { createBroker } from "./memory/broker.js";
 import { describeLoadedGap, describePinnedGap } from "./memory/budget.js";
-import { describeBootCeiling, describeMarginGap } from "./memory/ceiling.js";
 import { isProcessAlive } from "./memory/liveness.js";
 import { announceNeighbours } from "./memory/neighbours.js";
 import { createSizeCache } from "./memory/sizes.js";
@@ -227,8 +227,10 @@ function startBroker(config, log) {
  * failed this once, as when nvidia-smi gives no answer: that line
  * says it is read again for every job, and names memory.ceiling_gib
  * only for a failure that does not pass. A reading that a stuck
- * program blocked says when it will be read again
- * (memory/ceiling.js).
+ * program blocked says when it will be read again. A number that
+ * cannot be a ceiling is told where to be put right, and
+ * memory.ceiling_gib is named for it only when the number is that
+ * setting's own (memory/ceiling.js).
  *
  * A margin at or above the ceiling is warned about, like a pinned
  * model with no size: every job is refused until it is lowered, and
@@ -240,16 +242,13 @@ function startBroker(config, log) {
  * it is how Ollama runs every safetensors model, so it is a normal
  * state, and nothing is refused until one of them loads beside a job.
  *
- * Every line under the first is worded in memory/boot-lines.js, where
- * each has a test.
+ * Every line is worded in memory/boot-lines.js, where each has a
+ * test.
  */
 async function announceBroker(broker) {
     const { budget, unsized } = await broker.snapshot();
 
-    console.log(
-        `🧮 Memory broker: ceiling ${describeBootCeiling(budget)}, ` +
-            `margin ${formatGib(budget.marginBytes)}`,
-    );
+    console.log(describeCeilingLine(budget));
 
     const pinnedLine = describePinnedLine(budget.pinned);
 
@@ -267,12 +266,10 @@ async function announceBroker(broker) {
         console.log(line);
     }
 
-    const marginGap = describeMarginGap(budget);
+    const noRoom = warnNoRoom(budget);
 
-    if (marginGap !== null) {
-        console.warn(
-            `⚠️  Jobs will be refused until this is fixed: ${marginGap}`,
-        );
+    if (noRoom !== null) {
+        console.warn(noRoom);
     }
 
     for (const term of budget.pinned) {

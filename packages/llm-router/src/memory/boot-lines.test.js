@@ -1,23 +1,30 @@
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertStringIncludes } from "@std/assert";
 import { gibToBytes, RUNNER_MLX } from "@saxby/core";
 import {
     describeBackendLine,
+    describeCeilingLine,
     describePinnedLine,
     describeUnsizedAtRest,
+    warnNoRoom,
     warnSizesUnavailable,
     warnUntilFixed,
     warnWhileLoaded,
 } from "./boot-lines.js";
-import { describeLoadedGap, describePinnedGap } from "./budget.js";
+import {
+    computeBudget,
+    describeLoadedGap,
+    describePinnedGap,
+} from "./budget.js";
+import { createCeilingResolver } from "./ceiling.js";
 
 //  =====================================================================
 //  The broker's boot lines
 //  =====================================================================
-//  Each line saxbyd prints about the memory budget at boot, except the
-//  first, which main.js builds. A line is pinned here whole: its
-//  wording is what an operator searches the docs for, and the two
-//  warnings are the only notice that every job will be refused. The
-//  docs quote these lines (docs/memory-broker.md, "Pinned models").
+//  Each line saxbyd prints about the memory budget at boot. A line is
+//  pinned here whole: its wording is what an operator searches the
+//  docs for, and the warnings are the only notice that every job will
+//  be refused. The docs quote these lines (docs/memory-broker.md,
+//  "Pinned models" and "Config").
 
 function pinnedTerm(model, gib, source) {
     return { model, bytes: gibToBytes(gib), source, runner: null };
@@ -40,6 +47,154 @@ function atRest(model, overrides = {}) {
         ...overrides,
     };
 }
+
+//  ---------------------------------------------------------------------
+//  the ceiling and the margin
+//  ---------------------------------------------------------------------
+
+//  A budget as the broker's first snapshot has it: one reading, put
+//  through the resolver and then the formula, with nothing loaded.
+function bootBudget(reading, options = {}) {
+    const resolve = createCeilingResolver(
+        options.memory ?? {},
+        options.lowers === true,
+    );
+
+    return computeBudget({
+        ...resolve(reading),
+        marginBytes: gibToBytes(options.marginGib ?? 8),
+        pinned: [],
+        loaded: [],
+        reservedBytes: 0,
+        unknownLoads: [],
+        residencyError: null,
+        runnersError: null,
+        usedBytes: null,
+        usedSource: "fixture",
+    });
+}
+
+function read(ceilingBytes, ceilingSource, marks = {}) {
+    return { ceilingBytes, ceilingSource, ...marks };
+}
+
+const CARD = read(gibToBytes(4), "nvidia-smi memory.total");
+
+const WIRED = "iogpu.wired_limit_mb";
+
+const DEFAULT_WIRED = read(null, `${WIRED} is 0, the macOS default`);
+
+Deno.test("boot — the first line gives the ceiling and margin", () => {
+    assertEquals(
+        describeCeilingLine(bootBudget(read(gibToBytes(96), WIRED))),
+        "🧮 Memory broker: ceiling 96.0 GiB (iogpu.wired_limit_mb), " +
+            "margin 8.0 GiB",
+    );
+});
+
+Deno.test("boot — a ceiling nobody set is told the setting", () => {
+    assertEquals(
+        describeCeilingLine(bootBudget(DEFAULT_WIRED)),
+        "🧮 Memory broker: ceiling unknown (iogpu.wired_limit_mb is 0, " +
+            "the macOS default); set memory.ceiling_gib before using " +
+            "saxby reserve, margin 8.0 GiB",
+    );
+});
+
+Deno.test("boot — a number read wrong is not told the setting", () => {
+    //  memory.ceiling_gib does not stand in for one, on macOS or on
+    //  Linux, so "set memory.ceiling_gib" would change nothing. Set or
+    //  not, the line is the same.
+    for (const lowers of [false, true]) {
+        for (const memory of [{}, { ceiling_gib: 96 }]) {
+            const line = describeCeilingLine(
+                bootBudget(read(Infinity, WIRED), { memory, lowers }),
+            );
+
+            assertEquals(
+                line,
+                "🧮 Memory broker: ceiling unknown (a ceiling of " +
+                    "Infinity bytes is not finite; it came from " +
+                    "iogpu.wired_limit_mb); that reading is wrong, and " +
+                    "memory.ceiling_gib does not replace it, so every " +
+                    "job is refused until it reads right, margin 8.0 GiB",
+            );
+        }
+    }
+});
+
+Deno.test("boot — a config that cannot be one is told to fix it", () => {
+    for (const lowers of [false, true]) {
+        const line = describeCeilingLine(
+            bootBudget(DEFAULT_WIRED, {
+                memory: { ceiling_gib: Infinity },
+                lowers,
+            }),
+        );
+
+        assertEquals(
+            line,
+            "🧮 Memory broker: ceiling unknown (a ceiling of Infinity " +
+                "bytes is not finite; it came from memory.ceiling_gib, " +
+                "because iogpu.wired_limit_mb is 0, the macOS default); " +
+                "set memory.ceiling_gib to what the GPU holds before " +
+                "using saxby reserve, margin 8.0 GiB",
+        );
+    }
+});
+
+Deno.test("boot — a config that rounds to nothing is told too", () => {
+    //  Above 0, so the schema takes it, and 0 whole bytes. It is the
+    //  smaller of the two on Linux, so it is the number that counts.
+    const line = describeCeilingLine(
+        bootBudget(CARD, { memory: { ceiling_gib: 1e-12 }, lowers: true }),
+    );
+
+    assertStringIncludes(line, "a ceiling of 0 bytes is not above 0");
+    assertStringIncludes(line, "set memory.ceiling_gib to what the GPU holds");
+});
+
+Deno.test("boot — a failed and a blocked reading say what is next", () => {
+    const failed = read(null, "nvidia-smi exited 9, tried twice", {
+        ceilingTransient: true,
+    });
+
+    const blocked = read(null, "nvidia-smi was not started", {
+        ceilingBlocked: true,
+    });
+
+    const options = { lowers: true, marginGib: 0.5 };
+
+    assertEquals(
+        describeCeilingLine(bootBudget(failed, options)),
+        "🧮 Memory broker: ceiling not read this time (nvidia-smi exited " +
+            "9, tried twice); it is read again for every job, and if it " +
+            "keeps failing, set memory.ceiling_gib, margin 0.5 GiB",
+    );
+    assertEquals(
+        describeCeilingLine(bootBudget(blocked, options)),
+        "🧮 Memory broker: ceiling not read (nvidia-smi was not started); " +
+            "it is read again once the stuck program is gone, or after a " +
+            "restart, margin 0.5 GiB",
+    );
+});
+
+Deno.test("boot — a margin with no room under it is warned about", () => {
+    assertEquals(
+        warnNoRoom(bootBudget(CARD, { lowers: true })),
+        "⚠️  Jobs will be refused until this is fixed: memory.margin_gib " +
+            "(8.0 GiB) is at or above the memory ceiling (4.0 GiB), which " +
+            "leaves no room for any job; set memory.margin_gib below the " +
+            "ceiling",
+    );
+});
+
+Deno.test("boot — a margin that leaves room gets no warning", () => {
+    assertEquals(warnNoRoom(bootBudget(CARD, { marginGib: 0.5 })), null);
+
+    //  With no ceiling there is nothing to judge a margin by.
+    assertEquals(warnNoRoom(bootBudget(DEFAULT_WIRED)), null);
+});
 
 //  ---------------------------------------------------------------------
 //  pinned

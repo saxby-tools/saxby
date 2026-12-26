@@ -10,18 +10,32 @@
 //  Each function builds one line, or one group of lines, and returns
 //  the text alone: null, or an empty list, when there is nothing to
 //  say. Which of console.log and console.warn prints it is main.js's
-//  call. The first line, the ceiling and the margin, is built in
-//  main.js and not here.
+//  call. What the first line says of the ceiling is worded in
+//  ceiling.js, beside the refusal's own sentences about it.
 //
 //  Two kinds of line. A note is a normal state worth reading at boot.
 //  A warning starts with ⚠️ and names a state that refuses jobs now.
 
 import { formatGib } from "@saxby/core";
+import { describeBootCeiling, describeMarginGap } from "./ceiling.js";
 
 //  Every line under the first is indented to sit beneath it.
 const INDENT = "   ";
 
 const WARNING = "⚠️  ";
+
+/**
+ * The first line: the ceiling, or why there is none and what to do
+ * about it, and the margin. A note, whatever the ceiling: on a
+ * machine nothing can measure, unknown is the normal state.
+ * @param {ReturnType<typeof import("./budget.js").computeBudget>}
+ *     budget
+ * @returns {string}
+ */
+export function describeCeilingLine(budget) {
+    return `🧮 Memory broker: ceiling ${describeBootCeiling(budget)}, ` +
+        `margin ${formatGib(budget.marginBytes)}`;
+}
 
 function describePinned(term) {
     if (term.bytes === null) {
@@ -112,6 +126,25 @@ export function describeUnsizedAtRest(unsized) {
  */
 export function warnUntilFixed(gap) {
     return `${WARNING}Jobs will be refused until this is fixed: ${gap}`;
+}
+
+/**
+ * The warning for a margin at or above the ceiling, which refuses
+ * every job until it is lowered. The default margin does this to a
+ * card of 8 GiB or less.
+ * @param {ReturnType<typeof import("./budget.js").computeBudget>}
+ *     budget
+ * @returns {string | null} Null when the margin leaves room, or when
+ *     there is no ceiling to judge it by.
+ */
+export function warnNoRoom(budget) {
+    const gap = describeMarginGap(budget);
+
+    if (gap === null) {
+        return null;
+    }
+
+    return warnUntilFixed(gap);
 }
 
 /**
